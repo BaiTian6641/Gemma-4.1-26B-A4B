@@ -455,6 +455,65 @@ class TestGemma41Phase1Engine(unittest.TestCase):
         self.assertLess(float((h1.grad.float() - h2.grad.float()).norm() / h1.grad.float().norm()), 5e-3)
         self.assertLess(float((w1.grad.float() - w2.grad.float()).norm() / w1.grad.float().norm()), 5e-3)
 
+    def test_colab_all_hbm_and_sm80_ampere_compat(self) -> None:
+        import copy
+        from gemma41.turbo_engine import (
+            Batched3DExpertApolloOptimizer,
+            ContiguousLayerExpertBank,
+            DoubleBufferedPCIePrefetcher,
+        )
+
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(777)
+        num_e, inter_dim, hid_dim = 6, 128, 256
+        ref_m = {
+            (e, p): Block16FP8MasterMatrix.from_float(
+                torch.randn(inter_dim if p != "down_proj" else hid_dim, hid_dim if p != "down_proj" else inter_dim) * 0.05
+            )
+            for e in range(num_e)
+            for p in ("gate_proj", "up_proj", "down_proj")
+        }
+        hbm_m = copy.deepcopy(ref_m)
+
+        prev_flag = os.environ.get("GEMMA41_FORCE_SM80_COMPAT")
+        os.environ["GEMMA41_FORCE_SM80_COMPAT"] = "1"
+        try:
+            ref_mod = SplitMemoryMoEExpertModule(0, num_e, ref_m, DDR5ExpertBankOptimizer(rank=16, lr=1e-4), nvfp4_qat=True).train()
+            cb = ContiguousLayerExpertBank.allocate_empty(0, num_e, inter_dim, hid_dim, pin_memory=False, resident_device=dev)
+            for e in range(num_e):
+                cb.gu_q_fp8[e, :inter_dim].copy_(hbm_m[(e, "gate_proj")].q_fp8.to(dev))
+                cb.gu_scale_f32[e, :inter_dim].copy_(hbm_m[(e, "gate_proj")].scale_f32.to(dev))
+                cb.gu_q_fp8[e, inter_dim:].copy_(hbm_m[(e, "up_proj")].q_fp8.to(dev))
+                cb.gu_scale_f32[e, inter_dim:].copy_(hbm_m[(e, "up_proj")].scale_f32.to(dev))
+                cb.dn_q_fp8[e].copy_(hbm_m[(e, "down_proj")].q_fp8.to(dev))
+                cb.dn_scale_f32[e].copy_(hbm_m[(e, "down_proj")].scale_f32.to(dev))
+            pref = DoubleBufferedPCIePrefetcher([cb], dev)
+            if dev.type == "cuda":
+                self.assertTrue(pref.all_hbm_resident)
+                self.assertEqual(len(pref._slots), 0)
+            tur_mod = SplitMemoryMoEExpertModule(0, num_e, {}, DDR5ExpertBankOptimizer(rank=16, lr=1e-4), nvfp4_qat=True).train()
+            tur_mod.attach_turbo_engine(cb, pref, Batched3DExpertApolloOptimizer(rank=16, lr=1e-4))
+
+            x1 = (torch.randn(48, hid_dim, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+            x2 = x1.detach().clone().requires_grad_(True)
+            topk = torch.randint(0, num_e, (48, 4), device=dev)
+            rw1 = torch.softmax(torch.randn(48, 4, device=dev), dim=-1).to(torch.bfloat16).requires_grad_(True)
+            rw2 = rw1.detach().clone().requires_grad_(True)
+
+            y1 = ref_mod.forward_routed(x1, topk, rw1)
+            y2 = tur_mod.forward_routed(x2, topk, rw2)
+            self.assertLess(float((y1.float() - y2.float()).norm() / y1.float().norm()), 8e-3)
+            go = torch.randn_like(y1) * 0.1
+            (y1 * go).sum().backward()
+            (y2 * go).sum().backward()
+            tur_mod.apply_accumulated_expert_step(compute_device=dev)
+            self.assertLess(float((x1.grad.float() - x2.grad.float()).norm() / x1.grad.float().norm()), 8e-3)
+        finally:
+            if prev_flag is None:
+                os.environ.pop("GEMMA41_FORCE_SM80_COMPAT", None)
+            else:
+                os.environ["GEMMA41_FORCE_SM80_COMPAT"] = prev_flag
+
 
 if __name__ == "__main__":
     unittest.main()

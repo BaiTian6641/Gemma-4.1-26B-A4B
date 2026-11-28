@@ -65,7 +65,7 @@ def main() -> None:
     payload = sys.stdin.buffer.read()
     py_bin = str(REPO_ROOT / ".venv-train" / "bin" / "python")
     env = dict(os.environ)
-    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    env["PYTORCH_CUDA_ALLOC_CONF"] = "garbage_collection_threshold:0.8,max_split_size_mb:128"
     env["TRITON_DEFAULT_FP_FUSION"] = "0"
     env["PYTHONUNBUFFERED"] = "1"
 

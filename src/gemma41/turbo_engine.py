@@ -60,6 +60,16 @@ except Exception:
     HAS_TRITON = False
 
 
+def _cuda_supports_triton_fp8(dev: torch.device) -> bool:
+    """True on Ada/Hopper/Blackwell (`SM89+`); False on Ampere `A100` (`SM80`) where `tl.float8e4nv` fails PTX JIT."""
+    if not (HAS_TRITON and dev.type == "cuda" and torch.cuda.is_available()):
+        return False
+    if os.environ.get("GEMMA41_FORCE_SM80_COMPAT") == "1":
+        return False
+    major, minor = torch.cuda.get_device_capability(dev)
+    return (major, minor) >= (8, 9)
+
+
 # ---------------------------------------------------------------------------
 # 1. Fused 3D Triton `Block16FP8Master -> Block-16 NVFP4 E2M1 Tie-to-Even STE`
 # ---------------------------------------------------------------------------
@@ -215,7 +225,7 @@ def fused_master_to_nvfp4_ste_3d(
             out_deq[e0:e1] = w_sub.reshape(e1 - e0, rows, cols).to(out_dtype)
         return out_deq
 
-    if HAS_TRITON and q_fp8_3d.is_cuda and out_dtype == torch.bfloat16:
+    if HAS_TRITON and q_fp8_3d.is_cuda and out_dtype == torch.bfloat16 and _cuda_supports_triton_fp8(q_fp8_3d.device):
         q_c = q_fp8_3d.contiguous()
         s_c = scale_f32_3d.contiguous()
         total_blk = rows * num_blocks_row
@@ -239,27 +249,36 @@ def fused_master_to_nvfp4_ste_3d(
         )
         return out
 
-    # Vectorized zero-scalar-alloc fallback (CPU / non-BF16 tests)
-    blocks = (q_fp8_3d.float().reshape(num_e, rows, num_blocks_row, NVFP4_BLOCK_SIZE) * scale_f32_3d.unsqueeze(-1)).to(out_dtype).float()
-    block_amax = blocks.abs().amax(dim=-1)  # [E, R, B]
-    ws2 = (block_amax.amax(dim=(1, 2), keepdim=True) / (E2M1_MAX * FP8_E4M3_MAX)).clamp_min(1e-12)
-    ws_fp8 = (block_amax / (E2M1_MAX * ws2)).clamp(0.0, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-    eff_scale = (ws_fp8.float() * ws2).unsqueeze(-1).clamp_min(1e-30)
-    ax = torch.where(block_amax.unsqueeze(-1) > 0, (blocks.abs() / eff_scale).clamp(0.0, E2M1_MAX), torch.zeros_like(blocks))
-    q_mag = torch.zeros_like(ax)
-    for thresh, inclusive, val in (
-        (0.25, False, 0.5),
-        (0.75, True, 1.0),
-        (1.25, False, 1.5),
-        (1.75, True, 2.0),
-        (2.50, False, 3.0),
-        (3.50, True, 4.0),
-        (5.00, False, 6.0),
-    ):
-        cond = (ax >= thresh) if inclusive else (ax > thresh)
-        q_mag = torch.where(cond, val, q_mag)
-    q_signed = torch.where(blocks < 0.0, -q_mag, q_mag) * eff_scale
-    return q_signed.reshape(num_e, rows, cols).to(out_dtype)
+    # Vectorized chunked fallback (`A100 SM80` HBM / CPU / non-BF16 tests — `< 480 MiB` peak VRAM!)
+    out_ste = torch.empty((num_e, rows, cols), dtype=out_dtype, device=q_fp8_3d.device)
+    step_e = 32 if q_fp8_3d.is_cuda else num_e
+    for e0 in range(0, num_e, max(1, step_e)):
+        e1 = min(num_e, e0 + max(1, step_e))
+        ce = e1 - e0
+        blocks = (
+            q_fp8_3d[e0:e1].float().reshape(ce, rows, num_blocks_row, NVFP4_BLOCK_SIZE)
+            * scale_f32_3d[e0:e1].unsqueeze(-1)
+        ).to(out_dtype).float()
+        block_amax = blocks.abs().amax(dim=-1)
+        ws2 = (block_amax.amax(dim=(1, 2), keepdim=True) / (E2M1_MAX * FP8_E4M3_MAX)).clamp_min(1e-12)
+        ws_fp8 = (block_amax / (E2M1_MAX * ws2)).clamp(0.0, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        eff_scale = (ws_fp8.float() * ws2).unsqueeze(-1).clamp_min(1e-30)
+        ax = torch.where(block_amax.unsqueeze(-1) > 0, (blocks.abs() / eff_scale).clamp(0.0, E2M1_MAX), torch.zeros_like(blocks))
+        q_mag = torch.zeros_like(ax)
+        for thresh, inclusive, val in (
+            (0.25, False, 0.5),
+            (0.75, True, 1.0),
+            (1.25, False, 1.5),
+            (1.75, True, 2.0),
+            (2.50, False, 3.0),
+            (3.50, True, 4.0),
+            (5.00, False, 6.0),
+        ):
+            cond = (ax >= thresh) if inclusive else (ax > thresh)
+            q_mag = torch.where(cond, val, q_mag)
+        q_signed = torch.where(blocks < 0.0, -q_mag, q_mag) * eff_scale
+        out_ste[e0:e1] = q_signed.reshape(ce, rows, cols).to(out_dtype)
+    return out_ste
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +695,18 @@ class ContiguousLayerExpertBank:
         hid_dim: int,
         *,
         pin_memory: bool = True,
+        resident_device: torch.device | str = "cpu",
     ) -> ContiguousLayerExpertBank:
+        rdev = torch.device(resident_device)
+        if rdev.type == "cuda":
+            gu_q = torch.empty((num_experts, inter_dim * 2, hid_dim), dtype=torch.float8_e4m3fn, device=rdev)
+            gu_s = torch.empty((num_experts, inter_dim * 2, hid_dim // 16), dtype=torch.float32, device=rdev)
+            dn_q = torch.empty((num_experts, hid_dim, inter_dim), dtype=torch.float8_e4m3fn, device=rdev)
+            dn_s = torch.empty((num_experts, hid_dim, inter_dim // 16), dtype=torch.float32, device=rdev)
+            gu_in = torch.ones((num_experts, 2), dtype=torch.float32)
+            dn_in = torch.ones((num_experts,), dtype=torch.float32)
+            return cls(layer_idx, num_experts, gu_q, gu_s, gu_in, dn_q, dn_s, dn_in)
+
         layer_bytes = num_experts * ((inter_dim * 2 * hid_dim) + (hid_dim * inter_dim)) * 5 // 4
         do_pin = bool(pin_memory and cls._can_pin_more_ram(layer_bytes, reserve_free_gib=24.0))
         try:
@@ -799,12 +829,13 @@ class DoubleBufferedPCIePrefetcher:
         self.banks = banks
         self.device = device
         self.enabled = device.type == "cuda" and len(banks) > 0
-        self.h2d_stream = torch.cuda.Stream(device=device) if self.enabled else None
+        self.all_hbm_resident = self.enabled and all(b.gu_q_fp8.is_cuda for b in banks)
+        self.h2d_stream = torch.cuda.Stream(device=device) if (self.enabled and not self.all_hbm_resident) else None
         self.opt_stream = torch.cuda.Stream(device=device) if self.enabled else None
         self._in_backward = False
         self._dirty_from_opt = False
         self._slots: list[dict[str, Any]] = []
-        if self.enabled:
+        if self.enabled and not self.all_hbm_resident:
             b0 = banks[0]
             for _ in range(2):
                 self._slots.append(
@@ -838,7 +869,7 @@ class DoubleBufferedPCIePrefetcher:
         self._dirty_from_opt = False
 
     def ensure_vram_buffers(self) -> None:
-        if not self.enabled or self._slots:
+        if not self.enabled or self.all_hbm_resident or self._slots:
             return
         b0 = self.banks[0]
         for _ in range(2):
@@ -856,11 +887,13 @@ class DoubleBufferedPCIePrefetcher:
     def prefetch_async(self, layer_idx: int) -> None:
         if not self.enabled or layer_idx < 0 or layer_idx >= len(self.banks):
             return
+        bank = self.banks[layer_idx]
+        if bank.gu_q_fp8.is_cuda:
+            return
         self.ensure_vram_buffers()
         slot = self._slots[layer_idx % 2]
         if slot["layer_idx"] == layer_idx:
             return
-        bank = self.banks[layer_idx]
         cur_stream = torch.cuda.current_stream(self.device)
         assert self.h2d_stream is not None
         # Wait until previous consumer of `slot` and any `opt_stream` master update finish!
@@ -887,12 +920,15 @@ class DoubleBufferedPCIePrefetcher:
         if is_backward:
             self._in_backward = True
 
-        self.ensure_vram_buffers()
-        slot = self._slots[layer_idx % 2]
-        if slot["layer_idx"] != layer_idx:
-            self.prefetch_async(layer_idx)
-        torch.cuda.current_stream(self.device).wait_event(slot["event"])
-        out = (slot["gu_q"], slot["gu_s"], slot["dn_q"], slot["dn_s"])
+        if bank.gu_q_fp8.is_cuda:
+            out = (bank.gu_q_fp8, bank.gu_scale_f32, bank.dn_q_fp8, bank.dn_scale_f32)
+        else:
+            self.ensure_vram_buffers()
+            slot = self._slots[layer_idx % 2]
+            if slot["layer_idx"] != layer_idx:
+                self.prefetch_async(layer_idx)
+            torch.cuda.current_stream(self.device).wait_event(slot["event"])
+            out = (slot["gu_q"], slot["gu_s"], slot["dn_q"], slot["dn_s"])
 
         # During activation-checkpoint recompute (`not is_backward` while `self._in_backward` is True),
         # do NOT prefetch `L + 1` so `slot` stays resident across both recompute-fwd and bwd (`-32%` PCIe traffic)!
@@ -1089,7 +1125,7 @@ class Batched3DExpertApolloOptimizer:
         self._sync_dict_to_pinned_cpu(st.exp_avg_sq_fp8, self.codec.encode(exp_avg_sq_all, signed=False), is_cuda)
         del exp_avg_all, exp_avg_sq_all
 
-        if HAS_TRITON and is_cuda and grad_3d_gpu.dtype == torch.bfloat16:
+        if HAS_TRITON and is_cuda and grad_3d_gpu.dtype == torch.bfloat16 and _cuda_supports_triton_fp8(dev):
             total_blk = rows * n_blk
             q_out_gpu = torch.empty_like(q_fp8_gpu_cur)
             s_out_gpu = torch.empty_like(scale_f32_gpu_cur)
@@ -1186,18 +1222,24 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                 nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training),
                 out_dtype=dt,
             ).reshape(num_e, gu_q.shape[1], gu_q.shape[2])
-            w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training), out_dtype=dt)
-
             gu_perm = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=tile_meta)
+            del w_gu, x_perm
+
             g_pre, u_pre = gu_perm.chunk(2, dim=-1)
             act = F.gelu(g_pre, approximate="tanh") * u_pre
+            del gu_perm, g_pre, u_pre
+
+            w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training), out_dtype=dt)
             y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=tile_meta)
+            del w_dn, act
 
             rw_f = top_k_weights.reshape(-1).index_select(0, perm).float().unsqueeze(-1)
             out_f32 = torch.zeros((num_tokens, hid_dim), dtype=torch.float32, device=dev)
-            out_f32.index_add_(0, token_idx, y_perm.float() * rw_f)
+            for r0 in range(0, y_perm.shape[0], 16384):
+                r1 = min(y_perm.shape[0], r0 + 16384)
+                out_f32.index_add_(0, token_idx[r0:r1], y_perm[r0:r1].float() * rw_f[r0:r1])
             out = out_f32.to(dt)
-            del out_f32, y_perm, act, gu_perm, w_gu, w_dn, x_perm
+            del out_f32, y_perm, rw_f
 
         xq, xs, xshape, xdtype, xnumel = quantize_activation_per_group_fp8(hidden_flat, group_size=16)
         ctx.save_for_backward(xq, xs, perm, offs, top_k_weights)
@@ -1242,13 +1284,13 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                 nvfp4_qat=moe_mod.nvfp4_qat,
                 out_dtype=dt,
             ).reshape(num_e, gu_q.shape[1], gu_q.shape[2])
-            w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=moe_mod.nvfp4_qat, out_dtype=dt)
-
             gu_perm = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=tile_meta)
+            del w_gu
             g_pre, u_pre = gu_perm.chunk(2, dim=-1)
             gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_pre)
             act = (gelu_g * u_pre.float()).to(dt).contiguous()
 
+            w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=moe_mod.nvfp4_qat, out_dtype=dt)
             grad_topk_w = None
             if ctx.needs_input_grad[2]:
                 y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=tile_meta)
@@ -1281,12 +1323,21 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
 
             grad_hidden = None
             if ctx.needs_input_grad[0]:
+                w_gu = fused_master_to_nvfp4_ste_3d(
+                    gu_q.reshape(num_e * 2, inter_dim, gu_q.shape[2]),
+                    gu_s.reshape(num_e * 2, inter_dim, gu_s.shape[2]),
+                    nvfp4_qat=moe_mod.nvfp4_qat,
+                    out_dtype=dt,
+                ).reshape(num_e, gu_q.shape[1], gu_q.shape[2])
                 dx_perm = grouped_linear_nn(d_gu, w_gu, offs, tile_meta=tile_meta)
+                del w_gu
                 grad_h_f32 = torch.zeros(hidden_flat.shape, dtype=torch.float32, device=dev)
-                grad_h_f32.index_add_(0, token_idx, dx_perm.float())
+                for r0 in range(0, dx_perm.shape[0], 16384):
+                    r1 = min(dx_perm.shape[0], r0 + 16384)
+                    grad_h_f32.index_add_(0, token_idx[r0:r1], dx_perm[r0:r1].float())
                 grad_hidden = grad_h_f32.to(dt)
                 del grad_h_f32, dx_perm
-            del w_gu, hidden_flat
+            del hidden_flat
 
             # 2. Sequenced Grouped `dW` + Batched 3D Zero-Sync `APOLLO` (`dw_dn` freed before `dw_gu` -> `-484 MiB` peak VRAM!)
             bank = moe_mod.contiguous_bank

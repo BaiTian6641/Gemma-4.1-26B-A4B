@@ -243,6 +243,9 @@ def run_stage1_shuffled_sft(
             cur_lbl = b["labels"]
             cur_pos = b["position_ids"]
             cur_seg = b["segment_ids"]
+            raw_loss = None
+            loss = None
+            input_ids = labels = pos_ids = attn_mask = None
             try:
                 input_ids = torch.tensor([cur_ids], dtype=torch.long, device=dev)
                 labels = torch.tensor([cur_lbl], dtype=torch.long, device=dev)
@@ -259,9 +262,15 @@ def run_stage1_shuffled_sft(
                 loss = raw_loss / len(interleaved)
                 loss.backward()
                 step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
+                del raw_loss, loss, input_ids, labels, pos_ids, attn_mask
             except torch.cuda.OutOfMemoryError:
-                # Graceful long-context OOM fallback to `4096` so an outlier bin never aborts a multi-hour campaign!
-                del input_ids, labels, pos_ids, attn_mask
+                # Release full computation graph (`raw_loss`/`loss`) & partial grads before `4096`-token fallback!
+                raw_loss = None
+                loss = None
+                input_ids = labels = pos_ids = attn_mask = None
+                bundle.model.zero_grad(set_to_none=True)
+                if bundle.prefetcher is not None:
+                    bundle.prefetcher.synchronize_and_invalidate()
                 gc.collect()
                 torch.cuda.empty_cache()
                 fb_len = min(4096, len(cur_ids))
@@ -279,6 +288,8 @@ def run_stage1_shuffled_sft(
                     )
                     (raw_loss / len(interleaved)).backward()
                     step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
+                    del raw_loss
+                del input_ids, labels, pos_ids, attn_mask
 
         diag = opt.step(max_grad_norm=0.8)
         updated_exp = bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)

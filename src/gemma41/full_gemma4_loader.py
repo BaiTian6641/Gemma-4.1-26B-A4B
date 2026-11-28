@@ -244,6 +244,7 @@ def load_split_memory_gemma4_nvfp4(
     pin_ddr5_experts: bool = True,
     gradient_checkpointing: bool = True,
     use_turbo_grouped_engine: bool = True,
+    hbm_resident_layers: int | str = "auto",
 ) -> LoadedSplitGemma4Bundle:
     """Load all 26B parameters of `nvidia/Gemma-4-26B-A4B-NVFP4` into Split-Memory (`~5.5 GB` Blackwell VRAM
     + `~28.55 GB` DDR5 `Block16FP8MasterMatrix` expert bank) with zero dense 50 GB BF16 allocation spike!
@@ -295,11 +296,31 @@ def load_split_memory_gemma4_nvfp4(
     layer_expert_dicts: list[dict[tuple[int, str], Block16FP8MasterMatrix]] = [{} for _ in range(num_layers)]
     contiguous_banks: list[ContiguousLayerExpertBank] = []
     if use_turbo_grouped_engine:
-        emit_event("allocating_3d_turbo_expert_banks", layers=num_layers, experts_per_layer=num_experts)
+        if hbm_resident_layers == "auto":
+            if dev.type == "cuda" and torch.cuda.is_available():
+                total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+                if total_vram_gib >= 65.0:
+                    num_hbm = num_layers  # A100 80GB / H100 80GB: 100% HBM residency (0 PCIe traffic!)
+                elif total_vram_gib >= 36.0:
+                    num_hbm = min(num_layers, 18)  # A100 40GB: 18/30 layers in HBM + 12 double-buffered in RAM
+                else:
+                    num_hbm = 0  # 24GB Blackwell SFF: 0 permanent HBM expert banks, 30 pinned DDR5 banks
+            else:
+                num_hbm = 0
+        else:
+            num_hbm = max(0, min(num_layers, int(hbm_resident_layers)))
+
+        emit_event(
+            "allocating_3d_turbo_expert_banks",
+            layers=num_layers,
+            experts_per_layer=num_experts,
+            hbm_resident_layers=num_hbm,
+        )
         for l_idx in range(num_layers):
+            res_dev: torch.device | str = dev if l_idx < num_hbm else "cpu"
             contiguous_banks.append(
                 ContiguousLayerExpertBank.allocate_empty(
-                    l_idx, num_experts, moe_inter_dim, hid_dim, pin_memory=pin_ddr5_experts
+                    l_idx, num_experts, moe_inter_dim, hid_dim, pin_memory=pin_ddr5_experts, resident_device=res_dev
                 )
             )
 
@@ -360,8 +381,14 @@ def load_split_memory_gemma4_nvfp4(
         batched_opt = Batched3DExpertApolloOptimizer(rank=apollo_rank, lr=expert_lr)
         for l_idx, s_mod in enumerate(expert_modules):
             s_mod.attach_turbo_engine(contiguous_banks[l_idx], prefetcher, batched_opt)
-        pinned_layers = sum(1 for b in contiguous_banks if b.gu_q_fp8.is_pinned())
-        emit_event("attached_3d_turbo_expert_banks", layers=num_layers, pinned_layers=pinned_layers)
+        pinned_layers = sum(1 for b in contiguous_banks if (not b.gu_q_fp8.is_cuda) and b.gu_q_fp8.is_pinned())
+        hbm_layers = sum(1 for b in contiguous_banks if b.gu_q_fp8.is_cuda)
+        emit_event(
+            "attached_3d_turbo_expert_banks",
+            layers=num_layers,
+            hbm_resident_layers=hbm_layers,
+            pinned_layers=pinned_layers,
+        )
         ddr5_expert_gb = round(sum(b.nbytes() for b in contiguous_banks) / (1024**3), 2)
     else:
         ddr5_expert_gb = round(
@@ -371,6 +398,14 @@ def load_split_memory_gemma4_nvfp4(
     # Tie lm_head.weight to model.language_model.embed_tokens.weight as specified by Gemma-4 tie_word_embeddings=True
     if getattr(cfg, "tie_word_embeddings", True):
         model.lm_head.weight = model.model.language_model.embed_tokens.weight
+
+    # Stage non-language multimodal towers off Blackwell (`-2.2 GiB` VRAM of weights + grads; preserved in checkpoints & export!)
+    if dev.type == "cuda":
+        for child_name, child_mod in model.model.named_children():
+            if child_name != "language_model":
+                child_mod.to(device="cpu")
+                child_mod.requires_grad_(False)
+        torch.cuda.empty_cache()
 
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
