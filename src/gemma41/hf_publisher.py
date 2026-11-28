@@ -28,17 +28,20 @@ def build_gemma41_model_card(
     repo_id: str,
     baseline_eval: dict[str, Any] | None,
     final_eval: dict[str, Any] | None,
+    final_with_guard_eval: dict[str, Any] | None = None,
     guard_summary: dict[str, Any] | None,
 ) -> str:
     b_tr = (baseline_eval or {}).get("tracks") or {}
     f_tr = (final_eval or {}).get("tracks") or {}
+    g_tr = (final_with_guard_eval or final_eval or {}).get("tracks") or {}
     b_feel = (baseline_eval or {}).get("conversational_feel_5axis") or {}
     f_feel = (final_eval or {}).get("conversational_feel_5axis") or {}
 
     def _row(label: str, key: str, metric_field: str) -> str:
         vb = (b_tr.get(key) or {}).get(metric_field)
         vf = (f_tr.get(key) or {}).get(metric_field)
-        return f"| {label} | {_fmt_pct(vb)} | **{_fmt_pct(vf)}** |"
+        vg = (g_tr.get(key) or {}).get(metric_field)
+        return f"| {label} | {_fmt_pct(vb)} | **{_fmt_pct(vf)}** | **{_fmt_pct(vg)}** |"
 
     return f"""---
 license: gemma
@@ -76,8 +79,8 @@ tags:
 
 ## Zero-Contamination 8-Track Held-Out Evaluation
 
-| Held-Out Benchmark Suite | Base `nvidia/Gemma-4-26B-A4B-NVFP4` | **`Gemma 4.1 26B-A4B NVFP4`** |
-| :--- | :---: | :---: |
+| Held-Out Benchmark Suite | Base `nvidia/Gemma-4-26B-A4B-NVFP4` | **`Gemma 4.1 26B-A4B NVFP4` (Standalone)** | **`Gemma 4.1` + GUARD Harness** |
+| :--- | :---: | :---: | :---: |
 {_row("1. Terminal-Bench 4.1 (CLI/Systems)", "1_terminal_bench_4_1", "accuracy")}
 {_row("2. HLE-Verified & HLE-Rolling", "2_hle_verified_and_rolling", "accuracy")}
 {_row("3. SWE-bench Verified", "3_swe_bench_verified", "score")}
@@ -86,7 +89,8 @@ tags:
 {_row("6. DeepSWE", "6_deep_swe", "score")}
 {_row("7. HDL (CVDP & VerilogEval v2 Verilator+Yosys)", "7_hdl_cvdp_and_verilogeval_v2", "verilator_yosys_pass_rate")}
 {_row("8. Aesthetic Suite (Playwright/SVG RLRF)", "8_aesthetic_artifacts_svg_suite", "mean_rendered_q_aesthetic")}
-| **8-Track Macro Average** | {_fmt_pct((baseline_eval or {}).get("macro_8track_score"))} | **{_fmt_pct((final_eval or {}).get("macro_8track_score"))}** |
+| **8-Track Macro Average** | {_fmt_pct((baseline_eval or {}).get("macro_8track_score"))} | **{_fmt_pct((final_eval or {}).get("macro_8track_score"))}** | **{_fmt_pct((final_with_guard_eval or final_eval or {}).get("macro_8track_score"))}** |
+| *Post-Cutoff 2025-2026 World Knowledge Probe* | {_fmt_pct(((baseline_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))} | **{_fmt_pct(((final_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))}** | **{_fmt_pct(((final_with_guard_eval or final_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))}** |
 
 ## 5-Axis Conversational Feel Telemetry (Zero Teacher Distillation)
 
@@ -112,6 +116,7 @@ def publish_nvfp4_release_to_hf(
     private: bool = False,
     baseline_eval: dict[str, Any] | None = None,
     final_eval: dict[str, Any] | None = None,
+    final_with_guard_eval: dict[str, Any] | None = None,
     guard_harness: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from huggingface_hub import HfApi
@@ -131,13 +136,18 @@ def publish_nvfp4_release_to_hf(
     if baseline_eval is not None or final_eval is not None:
         atomic_write_json(
             edir / "benchmarks" / "FRONTIER_8TRACK_SCORECARD.json",
-            {"baseline_nvfp4": baseline_eval, "gemma41_nvfp4_final": final_eval},
+            {
+                "baseline_nvfp4": baseline_eval,
+                "gemma41_nvfp4_final_standalone": final_eval,
+                "gemma41_nvfp4_final_with_guard_harness": final_with_guard_eval,
+            },
         )
 
     card = build_gemma41_model_card(
         repo_id=repo_id,
         baseline_eval=baseline_eval,
         final_eval=final_eval,
+        final_with_guard_eval=final_with_guard_eval,
         guard_summary=guard_harness,
     )
     (edir / "README.md").write_text(card, encoding="utf-8")

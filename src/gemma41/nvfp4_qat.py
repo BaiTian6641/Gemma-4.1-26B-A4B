@@ -36,12 +36,20 @@ FP8_MASTER_SCALE_TARGET = 384.0
 NVFP4_BLOCK_SIZE = 16
 
 
+_E2M1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
 def _get_e2m1_lut(device: torch.device) -> torch.Tensor:
-    lut = [
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    ]
-    return torch.tensor(lut, dtype=torch.float32, device=device)
+    cached = _E2M1_LUT_CACHE.get(device)
+    if cached is not None:
+        return cached
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device=device,
+    )
+    _E2M1_LUT_CACHE[device] = lut
+    return lut
 
 
 def unpack_modelopt_nvfp4_weight(
@@ -70,6 +78,25 @@ def unpack_modelopt_nvfp4_weight(
     )
     dequant = (vals.reshape(rows, -1, NVFP4_BLOCK_SIZE) * block_scales.unsqueeze(-1)).reshape(rows, cols)
     return dequant.to(out_dtype)
+
+
+def unpack_modelopt_nvfp4_3d_gathered(
+    weight_u8_3d: torch.Tensor,
+    weight_scale_fp8_3d: torch.Tensor,
+    weight_scale_2_f32_3d: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Zero-sync vectorized 3D NVFP4 unpack for `[K, rows, cols // 2]` gathered experts on GPU."""
+    k, rows, half_cols = weight_u8_3d.shape
+    cols = half_cols * 2
+    lut = _get_e2m1_lut(weight_u8_3d.device).to(out_dtype)
+    low_nib = (weight_u8_3d & 0x0F).to(torch.int32)
+    high_nib = ((weight_u8_3d >> 4) & 0x0F).to(torch.int32)
+    vals = torch.stack((lut[low_nib], lut[high_nib]), dim=-1).reshape(k, rows, cols)
+    block_scales = (weight_scale_fp8_3d.to(torch.float32) * weight_scale_2_f32_3d).to(out_dtype)
+    dequant = (vals.reshape(k, rows, -1, NVFP4_BLOCK_SIZE) * block_scales.unsqueeze(-1)).reshape(k, rows, cols)
+    return dequant
 
 
 def _quantize_float_to_e2m1_nibbles(scaled_x: torch.Tensor) -> torch.Tensor:
@@ -241,22 +268,27 @@ class Block16FP8MasterMatrix:
         scale = (amax / FP8_MASTER_SCALE_TARGET).clamp_min(1e-30)
         scaled = (blocks / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
         if generator is not None:
-            # Unbiased 1-ULP stochastic dither at E4M3 3-bit mantissa spacing: ulp(x) ~ |x| / 8
-            ulp = (scaled.abs() * 0.125).clamp_min(2.0**-9)
+            # Exact IEEE FP8_E4M3 binade spacing `u(x) = 2^(floor(log2(|x|)) - 3)` (`0` stationary drift!)
+            _, b_exp = torch.frexp(scaled.abs().clamp_min(2.0**-6))
+            ulp = torch.ldexp(torch.ones_like(scaled), b_exp - 4)
             noise = torch.rand(scaled.shape, generator=generator, device=scaled.device, dtype=torch.float32) - 0.5
             scaled = (scaled + noise * ulp).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
         q_new = scaled.to(torch.float8_e4m3fn).reshape(rows, cols)
         self.q_fp8.copy_(q_new, non_blocking=True)
         self.scale_f32.copy_(scale, non_blocking=True)
 
-    def export_modelopt_nvfp4(self) -> dict[str, torch.Tensor]:
-        deq = self.dequantize(device=torch.device("cpu"), dtype=torch.float32, non_blocking=False)
+    def export_modelopt_nvfp4(self, *, compute_device: torch.device | None = None) -> dict[str, torch.Tensor]:
+        dev = compute_device
+        if dev is None:
+            dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        deq = self.dequantize(device=dev, dtype=torch.float32, non_blocking=False)
         w_u8, ws_fp8, ws2_f32 = pack_modelopt_nvfp4_weight(deq)
+        del deq
         return {
-            "weight": w_u8,
-            "weight_scale": ws_fp8,
-            "weight_scale_2": ws2_f32,
-            "input_scale": self.input_scale_f32.clone().reshape(()),
+            "weight": w_u8.to(device="cpu", non_blocking=False).contiguous(),
+            "weight_scale": ws_fp8.to(device="cpu", non_blocking=False).contiguous(),
+            "weight_scale_2": ws2_f32.to(device="cpu", non_blocking=False).reshape(()).contiguous(),
+            "input_scale": self.input_scale_f32.detach().cpu().clone().reshape(()).contiguous(),
         }
 
     def nbytes(self) -> int:

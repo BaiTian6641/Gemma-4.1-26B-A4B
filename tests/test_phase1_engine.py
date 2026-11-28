@@ -55,6 +55,7 @@ from gemma41.split_moe_trainer import (
     SplitMemoryMoEExpertModule,
     compute_ftpo_token_antislop_loss,
     compute_orpo_preference_loss,
+    export_modelopt_nvfp4_checkpoint,
 )
 
 
@@ -299,6 +300,160 @@ class TestGemma41Phase1Engine(unittest.TestCase):
                 rec = mgr.commit_local_and_sync_hf(sd, step=s, stage="sft", sampler_state={"step": s}, upload_to_hf=False)
             self.assertEqual(len(mgr.list_local_slots()), 2)
             self.assertEqual(rec["pruned_slots"], ["slot_step_10"])
+
+    def test_streaming_modelopt_nvfp4_export(self) -> None:
+        import json
+        from safetensors.torch import load_file, save_file
+
+        tmp_parent = str(REPO_ROOT / "work") if (REPO_ROOT / "work").is_dir() else None
+        with tempfile.TemporaryDirectory(dir=tmp_parent) as td:
+            base_dir = Path(td) / "base"
+            out_dir = Path(td) / "out"
+            base_dir.mkdir()
+            (base_dir / "config.json").write_text("{}", encoding="utf-8")
+            (base_dir / "hf_quant_config.json").write_text('{"quantization":{"quant_algo":"NVFP4"}}', encoding="utf-8")
+
+            w_orig = torch.randn(32, 64, dtype=torch.float32) * 0.05
+            u8, ws, ws2 = pack_modelopt_nvfp4_weight(w_orig)
+            prefix = "model.language_model.layers.0.experts.0.gate_proj"
+            shard_name = "model-00001-of-00001.safetensors"
+            # Alphabetically `input_scale` precedes `weight` in safetensors!
+            save_file(
+                {
+                    "model.language_model.layers.0.self_attn.q_proj.weight": torch.ones(16, 16, dtype=torch.bfloat16),
+                    f"{prefix}.input_scale": torch.tensor(1.0, dtype=torch.float32),
+                    f"{prefix}.weight": u8,
+                    f"{prefix}.weight_scale": ws,
+                    f"{prefix}.weight_scale_2": ws2,
+                },
+                str(base_dir / shard_name),
+            )
+            wmap = {
+                "model.language_model.layers.0.self_attn.q_proj.weight": shard_name,
+                f"{prefix}.input_scale": shard_name,
+                f"{prefix}.weight": shard_name,
+                f"{prefix}.weight_scale": shard_name,
+                f"{prefix}.weight_scale_2": shard_name,
+            }
+            (base_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}), encoding="utf-8")
+
+            w_new = torch.randn(32, 64, dtype=torch.float32) * 0.09
+            m_new = Block16FP8MasterMatrix.from_float(w_new)
+            bf16_upd = {"model.language_model.layers.0.self_attn.q_proj.weight": torch.full((16, 16), 2.0, dtype=torch.bfloat16)}
+            exp_upd = {prefix: m_new}
+            manifest = export_modelopt_nvfp4_checkpoint(
+                base_model_dir=base_dir,
+                output_dir=out_dir,
+                updated_bf16_tensors=bf16_upd,
+                updated_expert_masters=exp_upd,
+                work_root=td,
+            )
+            self.assertEqual(manifest["exported_updated_tensors"], 5)
+            self.assertEqual(len(bf16_upd), 0)
+            self.assertEqual(len(exp_upd), 0)
+            reloaded = load_file(str(out_dir / shard_name))
+            self.assertTrue(torch.equal(reloaded["model.language_model.layers.0.self_attn.q_proj.weight"], torch.full((16, 16), 2.0, dtype=torch.bfloat16)))
+            deq_out = unpack_modelopt_nvfp4_weight(reloaded[f"{prefix}.weight"], reloaded[f"{prefix}.weight_scale"], reloaded[f"{prefix}.weight_scale_2"])
+            self.assertLess(float((deq_out - w_new).norm() / w_new.norm()), 0.15)
+
+    def test_think_safe_extract_and_deepswe_git_apply_verifier(self) -> None:
+        from gemma41.sandbox_verifiers import extract_fenced_code, verify_deepswe_patch_or_code
+
+        # Ensure `<think>` scratch code block NEVER shadows the final answer code block!
+        resp = (
+            "<think>\nLet's sketch:\n```systemverilog\nmodule broken;\n```\n</think>\n\n"
+            "```systemverilog\nmodule complete_ok(input logic a, output logic y); assign y = a; endmodule\n```"
+        )
+        extracted = extract_fenced_code(resp, ("systemverilog", "sv"))
+        self.assertIn("complete_ok", extracted)
+        self.assertIn("endmodule", extracted)
+
+        # Verify unified `git diff` application + Python test execution
+        patch_resp = (
+            "<think>Fix off-by-one `x + 2` -> `x + 1`.</think>\n"
+            "```diff\ndiff --git a/math_mod.py b/math_mod.py\n"
+            "--- a/math_mod.py\n+++ b/math_mod.py\n"
+            "@@ -1,2 +1,2 @@\n def inc(x: int) -> int:\n-    return x + 2\n+    return x + 1\n```"
+        )
+        res = verify_deepswe_patch_or_code(
+            patch_resp,
+            repo_files={"math_mod.py": "def inc(x: int) -> int:\n    return x + 2\n", "test_m.py": "from math_mod import inc\nassert inc(4) == 5\n"},
+            target_relpath="math_mod.py",
+            test_cmd=["python3", "-B", "test_m.py"],
+            lang="python",
+        )
+        self.assertTrue(res["passed"])
+
+    def test_turbo_grouped_moe_and_fused_softcap_ce_exact_parity(self) -> None:
+        import copy
+        from gemma41.turbo_engine import (
+            Batched3DExpertApolloOptimizer,
+            ContiguousLayerExpertBank,
+            DoubleBufferedPCIePrefetcher,
+            _FusedSoftcappedLinearCEFn,
+        )
+
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(1234)
+        num_e, inter_dim, hid_dim = 8, 256, 512
+
+        ref_masters: dict[tuple[int, str], Block16FP8MasterMatrix] = {}
+        for e in range(num_e):
+            ref_masters[(e, "gate_proj")] = Block16FP8MasterMatrix.from_float(torch.randn(inter_dim, hid_dim) * 0.06)
+            ref_masters[(e, "up_proj")] = Block16FP8MasterMatrix.from_float(torch.randn(inter_dim, hid_dim) * 0.09)
+            ref_masters[(e, "down_proj")] = Block16FP8MasterMatrix.from_float(torch.randn(hid_dim, inter_dim) * 0.05)
+
+        turbo_masters = copy.deepcopy(ref_masters)
+        ref_mod = SplitMemoryMoEExpertModule(0, num_e, ref_masters, DDR5ExpertBankOptimizer(rank=16, lr=1e-4), nvfp4_qat=True)
+        turbo_mod = SplitMemoryMoEExpertModule(0, num_e, {}, DDR5ExpertBankOptimizer(rank=16, lr=1e-4), nvfp4_qat=True)
+        cb = ContiguousLayerExpertBank.from_master_dict(0, num_e, turbo_masters, pin_memory=(dev.type == "cuda"))
+        pref = DoubleBufferedPCIePrefetcher([cb], dev)
+        b_opt = Batched3DExpertApolloOptimizer(rank=16, lr=1e-4)
+        turbo_mod.attach_turbo_engine(cb, pref, b_opt)
+
+        ref_mod.train()
+        turbo_mod.train()
+
+        x_ref = (torch.randn(96, hid_dim, device=dev, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+        x_tur = x_ref.detach().clone().requires_grad_(True)
+        topk_idx = torch.randint(0, num_e, (96, 4), device=dev)
+        rw_raw = torch.softmax(torch.randn(96, 4, device=dev), dim=-1).to(torch.bfloat16)
+        w_ref = rw_raw.detach().clone().requires_grad_(True)
+        w_tur = rw_raw.detach().clone().requires_grad_(True)
+
+        y_ref = ref_mod.forward_routed(x_ref, topk_idx, w_ref)
+        y_tur = turbo_mod.forward_routed(x_tur, topk_idx, w_tur)
+        fwd_rel_err = float((y_ref.detach().float() - y_tur.detach().float()).norm() / y_ref.detach().float().norm().clamp_min(1e-6))
+        self.assertLess(fwd_rel_err, 5e-3)
+
+        go = torch.randn_like(y_ref) * 0.1
+        (y_ref * go).sum().backward()
+        (y_tur * go).sum().backward()
+        turbo_mod.apply_accumulated_expert_step(compute_device=dev)
+
+        dx_rel_err = float((x_ref.grad.float() - x_tur.grad.float()).norm() / x_ref.grad.float().norm().clamp_min(1e-6))
+        dw_rel_err = float((w_ref.grad.float() - w_tur.grad.float()).norm() / w_ref.grad.float().norm().clamp_min(1e-6))
+        self.assertLess(dx_rel_err, 8e-3)
+        self.assertLess(dw_rel_err, 8e-3)
+
+        # Verify Single-Pass Fused Softcapped Linear Cross-Entropy exact parity!
+        h1 = (torch.randn(37, 64, device=dev, dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+        w1 = (torch.randn(128, 64, device=dev, dtype=torch.bfloat16) * 0.2).requires_grad_(True)
+        lbl = torch.randint(0, 128, (37,), device=dev)
+        lbl[::5] = -100
+
+        lg_ref = torch.tanh(torch.nn.functional.linear(h1, w1).float() / 30.0) * 30.0
+        loss_ref = torch.nn.functional.cross_entropy(lg_ref, lbl, ignore_index=-100)
+        loss_ref.backward()
+
+        h2 = h1.detach().clone().requires_grad_(True)
+        w2 = w1.detach().clone().requires_grad_(True)
+        loss_fus = _FusedSoftcappedLinearCEFn.apply(h2, w2, lbl, 30.0, 16)
+        loss_fus.backward()
+
+        self.assertLess(abs(float(loss_ref.item() - loss_fus.item())), 1e-4)
+        self.assertLess(float((h1.grad.float() - h2.grad.float()).norm() / h1.grad.float().norm()), 5e-3)
+        self.assertLess(float((w1.grad.float() - w2.grad.float()).norm() / w1.grad.float().norm()), 5e-3)
 
 
 if __name__ == "__main__":

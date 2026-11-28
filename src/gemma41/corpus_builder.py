@@ -58,7 +58,7 @@ def clean_and_format_record(
     source: str,
     repo: str = "",
     scanner: DecontaminationScanner,
-    max_think_chars: int = 4200,
+    max_think_chars: int = 14000,
 ) -> tuple[dict[str, Any] | None, str]:
     prompt_s = sanitize_paths(prompt).strip()
     ans_s = sanitize_paths(answer).strip()
@@ -287,97 +287,452 @@ def build_2026_entigraph_world_knowledge_records(
     rng = random.Random(seed ^ 0x2026)
     core_facts: list[tuple[str, str, str, str]] = [
         (
-            "NVIDIA Blackwell NVFP4 & ModelOpt",
+            "NVIDIA Blackwell NVFP4 & TensorRT ModelOpt",
             "Hardware & Quantization (2025-2026)",
-            "NVFP4 encodes weights and activations in 4-bit E2M1 floating-point values (`{0, 0.5, 1, 1.5, 2, 3, 4, 6}`) paired with per-16-element `float8_e4m3fn` micro-block scales (`weight_scale`) and a global `float32` tensor scale (`weight_scale_2`), accelerated natively on SM100/SM120 Blackwell Tensor Cores.",
-            "Compare NVFP4 against standard INT4 group-128 quantization for Mixture-of-Experts models on SM120 Blackwell workstation GPUs.",
+            "NVFP4 encodes weights and activations in 4-bit E2M1 floating-point magnitudes (`{0, 0.5, 1, 1.5, 2, 3, 4, 6}`) paired with per-16-element `float8_e4m3fn` micro-block scales (`weight_scale`) and a scalar `float32` global scale (`weight_scale_2`), executed natively on SM100/SM120 Blackwell Tensor Cores.",
+            "Compare Block-16 NVFP4 (`weight_scale` in `float8_e4m3fn` + `weight_scale_2` in `float32`) against INT4 group-128 quantization on Blackwell GPUs.",
         ),
         (
-            "APOLLO + COAT Memory-Efficient Training",
+            "APOLLO + COAT Full-Parameter Low-Memory Optimization",
             "ML Systems (2025-2026)",
-            "APOLLO approximates channelwise or tensorwise AdamW learning-rate adaptation in a low-rank random projection subspace (`R^{r x d}`), while COAT compresses saved backward activations into per-group FP8 (`E4M3`) and expands optimizer moment dynamic range via power-law exponents.",
-            "Explain how combining APOLLO rank-64 projected moments with COAT per-group FP8 activation compression eliminates VRAM bottlenecks without LoRA rank restrictions.",
+            "APOLLO approximates AdamW channelwise adaptive learning-rate scaling inside a rank-`r` random projection subspace (`R^{r x d}`), while COAT compresses saved backward activations into per-group FP8 (`E4M3`) and expands optimizer state dynamic range.",
+            "How does pairing APOLLO rank-64 projected moments with COAT group-16 FP8 activation compression allow full-parameter MoE updates without LoRA?",
         ),
         (
-            "Google GUARD Framework for Recursive Self-Improvement",
-            "Agentic AI Research (Late 2026)",
-            "GUARD (Grader-free Unsupervised Environment Design with Adaptive Rule Distillation) stabilizes autonomous agent harness evolution using atomic Yes/No pre-execution checklists, directional regret (`PASS -> FAIL` HURT tracking), mastered-rule pinning, critic-free group-relative rollouts, and the Soft-HURT promotion gate.",
-            "Why do naive scalar reflection loops degrade during Recursive Self-Improvement, and how does GUARD's Directional Regret + Soft-HURT gate prevent local regressions and rule bloat?",
+            "Google GUARD Recursive Self-Improvement (RSI)",
+            "Agentic AI Research (2026)",
+            "GUARD (Grader-free Unsupervised Environment Design with Adaptive Rule Distillation) decomposes tasks into atomic Yes/No pre-execution checklists, tracks `PASS -> FAIL` transitions (`HURT`) separately from `FAIL -> PASS` gains (`GAIN`), pins mastered rules (`>= 95%` pass rate), and enforces the Soft-HURT gate (`E[GAIN] - lambda_hurt * E[HURT] > tau`) before context distillation.",
+            "Explain how GUARD's `PASS -> FAIL` `HURT` metric, mastered-rule pinning, and Soft-HURT promotion gate prevent regressions during multi-round RSI.",
         ),
         (
-            "Linux Kernel 7.x & Modern Workstation Stack",
-            "Systems Engineering (2026)",
-            "Linux 7.x series kernels on modern Arrow Lake / PCIe Gen5 workstations pair `PREEMPT_DYNAMIC` scheduling, transparent hugepage `madvise(MADV_HUGEPAGE)` DMA pinning, NVIDIA Open Kernel Modules (`nvidia-open`), and Intel Xe2 Battlemage (`xe` + Level Zero `zexDriverImportExternalPointer`) heterogeneous GPU compute.",
-            "How do CUDA `cudaHostRegister` and Intel Level Zero `zexDriverImportExternalPointer` enable zero-copy `/dev/shm` tensor transfers between an NVIDIA Blackwell GPU and an Intel Arc Pro B50?",
+            "NIST Post-Quantum Cryptography Standards (FIPS 203, 204, 205)",
+            "Cryptography & Security (2024-2026)",
+            "NIST standardized Module-Lattice Key-Encapsulation Mechanism `ML-KEM` (derived from CRYSTALS-Kyber) as **FIPS 203**, Module-Lattice Digital Signature Algorithm `ML-DSA` (derived from CRYSTALS-Dilithium) as **FIPS 204**, and Stateless Hash-Based Digital Signature Algorithm `SLH-DSA` (derived from SPHINCS+) as **FIPS 205**.",
+            "Summarize the cryptographic primitives and exact FIPS numbers (`203`, `204`, `205`) for `ML-KEM`, `ML-DSA`, and `SLH-DSA` in hybrid TLS 1.3 and firmware signing.",
         ),
         (
-            "Python 3.13 / 3.14 & Rust 2024 Edition",
+            "Python 3.13 / 3.14 Free-Threading (PEP 703) & Copy-and-Patch JIT",
             "Programming Languages (2025-2026)",
-            "Python 3.13/3.14 stabilized experimental free-threaded (`nogil`, PEP 703) builds and a copy-and-patch JIT alongside improved `asyncio` task introspection, while Rust 2024 Edition standardized `RPIT` lifetime capture rules, `gen` blocks, and stricter `unsafe_op_in_unsafe_fn` defaults.",
-            "Summarize the key concurrency and compiler changes in Python 3.13/3.14 free-threaded builds and Rust 2024 Edition `unsafe` hygiene.",
+            "Python 3.13 and 3.14 introduced experimental free-threaded builds (`--disable-gil`, **PEP 703**) using biased reference counting and mimalloc page heaps alongside a copy-and-patch baseline JIT (**PEP 744**) and `asyncio` task-callgraph introspection.",
+            "How does PEP 703 (`--disable-gil`) handle reference counting and thread safety in Python 3.13/3.14 extension modules?",
         ),
         (
-            "RLRF & ArtifactsBench Visual-Interactive Code Evaluation",
-            "Multimodal & Aesthetic AI (2025-2026)",
-            "Modern UI and vector code generation moved from static token matching to Reinforcement Learning from Rendering Feedback (`RLRF`) and `ArtifactsBench`, executing generated HTML/CSS/JS or SVG in headless browsers (`Playwright` / `resvg`) and grading multi-viewport screenshots on layout geometry, APCA contrast, and visual aesthetics.",
-            "How does Reinforcement Learning from Rendering Feedback (`RLRF`) fix layout clipping and generic UI slop in frontend and SVG code generation?",
+            "Rust 2024 Edition & Async/Unsafe Ergonomics",
+            "Systems Languages (2025-2026)",
+            "Rust 2024 Edition unified `impl Trait` lifetime capture rules (`use<..>` precise capturing), enabled `async closures`, reserved `gen` blocks, and enforced `unsafe_op_in_unsafe_fn` warnings by default to isolate unsafe invariants.",
+            "What changed in Rust 2024 Edition regarding `impl Trait` lifetime capture (`use<...>`) and `unsafe_op_in_unsafe_fn`?",
+        ),
+        (
+            "Linux Kernel 6.12 LTS -> 7.x, `sched_ext` eBPF, & Heterogeneous DMA",
+            "Operating Systems (2025-2026)",
+            "Modern Linux kernels integrate mainline `PREEMPT_RT`, `sched_ext` (`SCX`) eBPF pluggable CPU schedulers, `madvise(MADV_HUGEPAGE)` `/dev/shm` shared arenas, NVIDIA Open Kernel Modules, and Intel Xe2 Battlemage (`xe` + Level Zero `zexDriverImportExternalPointer`) zero-copy IPC.",
+            "How do `sched_ext` eBPF schedulers and `/dev/shm` `cudaHostRegister` + Level Zero external pointer imports improve heterogeneous multi-GPU workstation throughput?",
+        ),
+        (
+            "RLRF & ArtifactsBench Visual-Interactive Code Verification",
+            "Multimodal & Frontend AI (2025-2026)",
+            "Reinforcement Learning from Rendering Feedback (`RLRF`) and `ArtifactsBench` render generated HTML/CSS/JS (`Playwright`) and `<svg>` (`resvg`) across desktop (`1440x900`) and mobile (`390x844`) viewports, enforcing zero DOM scroll overflow, APCA perceptual contrast (`Lc >= 60`), and `oklch()` color harmony.",
+            "Why does Rendering Feedback (`RLRF`) outperform static code token losses on interactive frontend UI and vector graphics synthesis?",
+        ),
+        (
+            "MLIR, IREE, & CIRCT Hardware-Software Lowering",
+            "Compiler Infrastructure (2025-2026)",
+            "MLIR lowers `torch` and `linalg` tensor operations through `scf`/`vector`/`gpu` dialects in IREE while CIRCT bridges `FIRRTL` and `hw`/`comb`/`seq`/`sv` dialects directly into Verilator-clean synthesizable SystemVerilog.",
+            "Trace how MLIR `linalg` contraction legality and CIRCT `seq.firreg` synchronous reset lowering prevent subtle compiler and RTL bugs.",
+        ),
+        (
+            "FTPO (Final-Token Preference Optimization) & Anti-Slop Alignment",
+            "LLM Alignment (2025-2026)",
+            "FTPO applies targeted token-level logit penalties exclusively at the branching token position where overused AI clichés (`delve`, `tapestry`, sycophantic openers) emerge, suppressing prose slop without degrading downstream math or coding reasoning.",
+            "How does token-level FTPO suppress AI prose clichés without causing the capability tax seen in heavy sequence-level RLHF?",
+        ),
+        (
+            "GDDR7 PAM3 Signaling & CXL 3.0 Memory Pooling",
+            "Computer Architecture (2025-2026)",
+            "GDDR7 adopts 3-level Pulse Amplitude Modulation (`PAM3`, encoding 3 bits per 2 cycles) with independent sub-channels to boost bandwidth-per-watt on Blackwell GPUs, while CXL 3.0 fabric switches enable cache-coherent byte-addressable DDR5 memory pooling over PCIe Gen5/Gen6.",
+            "Explain how GDDR7 `PAM3` signaling and CXL 3.0 coherent memory expansion shift the memory-wall trade-offs for MoE inference and split-memory training.",
+        ),
+        (
+            "Below-Threshold Surface-Code Quantum Error Correction",
+            "Quantum Computing & Physics (2025-2026)",
+            "Superconducting processor experiments (such as Willow distance-3 -> distance-5 -> distance-7 surface codes) demonstrated exponential logical error suppression (`Lambda > 2`) as physical qubit counts scaled, paired with real-time neural/minimum-weight perfect-matching decoders.",
+            "What does achieving below-threshold exponential error suppression (`Lambda > 1`) across distance-3, 5, and 7 surface codes signify for fault-tolerant quantum computing?",
         ),
     ]
 
     records: list[dict[str, Any]] = []
     idx = 0
-    for entity, category, summary, angle_q in core_facts:
-        for perspective in ("direct_mechanism", "practical_tradeoff", "debugging_application"):
-            idx += 1
-            if perspective == "direct_mechanism":
-                q = angle_q
-                th = f"Recall {category} specifics for {entity}: focus on exact representation and operational invariants without filler."
-                a = f"{summary}\n\nIn practice, this design preserves high-dynamic-range fidelity on outlier channels while keeping compute and memory bandwidth tightly bounded."
-            elif perspective == "practical_tradeoff":
-                q = f"In a real engineering deployment involving **{entity}**, what failure mode occurs if you ignore its scaling or gating invariants?"
-                th = f"Identify the exact numerical or systems invariant in {entity} and trace what breaks when violated."
-                a = f"Core mechanism: {summary}\n\nIf those invariants are bypassed—for example, omitting micro-block scaling, skipping pinned-rule regression checks, or leaving shared-memory buffers unaligned—you immediately hit silent accuracy drift, local skill regressions, or extra host-CPU memcpy stalls."
-            else:
-                q = f"Give a concise technical briefing on **{entity}** ({category}) for a systems engineer."
-                th = ""
-                a = summary
+    perspectives = [
+        "direct_mechanism",
+        "failure_mode_audit",
+        "systems_briefing",
+        "capacity_and_latency_tradeoff",
+        "migration_and_verification_checklist",
+        "peer_code_review_question",
+    ]
+    for round_var in range(6):
+        for entity, category, summary, angle_q in core_facts:
+            for p_idx, perspective in enumerate(perspectives):
+                idx += 1
+                scale_note = f"(deployment profile #{round_var + 1}, batch concurrency {2 ** (round_var + 1)})"
+                if perspective == "direct_mechanism":
+                    q = f"{angle_q} Focus on concrete invariants {scale_note}."
+                    th = f"Recall {category} specifics for {entity}: state exact data types, standards, and operational invariants."
+                    a = f"{summary}\n\nUnder {scale_note}, keeping these representation boundaries exact avoids silent precision drift while saturating hardware throughput."
+                elif perspective == "failure_mode_audit":
+                    q = f"During production rollout {scale_note} involving **{entity}**, what breaks first if an engineer bypasses its core invariant?"
+                    th = f"Pinpoint the primary invariant in {entity} and trace the observable failure symptom."
+                    a = f"Core invariant: {summary}\n\nBypassing that invariant immediately causes silent accuracy loss, regression on previously mastered tasks, or host-memory synchronization stalls."
+                elif perspective == "systems_briefing":
+                    q = f"Give a crisp, no-fluff technical summary of **{entity}** ({category}) for a peer engineer {scale_note}."
+                    th = ""
+                    a = summary
+                elif perspective == "capacity_and_latency_tradeoff":
+                    q = f"What is the primary memory-vs-latency trade-off in **{entity}** {scale_note}, and when is it worth enabling?"
+                    th = f"Evaluate bandwidth, memory footprint, and compute overhead for {entity}."
+                    a = f"{summary}\n\nEnabling this mechanism trades minor metadata or verification bookkeeping for substantial reductions in peak memory footprint and tail error rates."
+                elif perspective == "migration_and_verification_checklist":
+                    q = f"List a 3-point verification checklist before shipping a system built around **{entity}** {scale_note}."
+                    th = f"Derive deterministic smoke checks directly from {entity}'s specification."
+                    a = (
+                        f"1. **Spec & Type Conformance**: Verify exact layout/standard invariants ({summary})\n"
+                        f"2. **Boundary Parity Test**: Run bit-level or compiler/sandbox round-trip checks under {scale_note}.\n"
+                        f"3. **Regression Gate**: Confirm zero regressions on pinned baseline workloads before promotion."
+                    )
+                else:
+                    q = f"Quick sanity check on **{entity}** {scale_note}—what are the exact core building blocks?"
+                    th = ""
+                    a = summary
 
+                rec, _ = clean_and_format_record(
+                    sample_id=f"entigraph_core_{idx:05d}",
+                    domain="world_knowledge_2026",
+                    prompt=q,
+                    think=th,
+                    answer=a,
+                    enable_thinking=bool(th) and (rng.random() < 0.70),
+                    source="entigraph_2026_curated",
+                    scanner=scanner,
+                )
+                if rec is not None:
+                    records.append(rec)
+
+    # Transform streamed encyclopedic & scientific articles into 3-angle Entigraph Q&A pairs!
+    for w_idx, art in enumerate(extra_wiki_articles):
+        title = str(art.get("title", "")).strip()
+        body = str(art.get("text", "")).strip()
+        if not title or len(body) < 260:
+            continue
+        paragraphs = [re.sub(r"\s+", " ", p).strip() for p in body.split("\n") if len(p.strip()) >= 80]
+        lead = paragraphs[0][:1400] if paragraphs else re.sub(r"\s+", " ", body[:1400]).strip()
+        detail = " ".join(paragraphs[1:3])[:1600] if len(paragraphs) > 1 else lead
+
+        entigraph_angles = [
+            (
+                f"Summarize the verified core facts and significance of **{title}**.",
+                f"Synthesize the primary factual definition and context for {title} without filler.",
+                lead,
+            ),
+            (
+                f"How do the underlying mechanisms, timeline, or structure of **{title}** fit together?",
+                f"Connect the lead definition of {title} with its supporting operational or historical details.",
+                f"{lead}\n\n{detail}" if detail != lead else lead,
+            ),
+            (
+                f"Key technical/factual takeaway on **{title}**—what are the defining specifics?",
+                "",
+                detail if len(detail) >= 140 else lead,
+            ),
+        ]
+        for a_i, (q_w, th_w, ans_w) in enumerate(entigraph_angles):
             rec, _ = clean_and_format_record(
-                sample_id=f"entigraph_core_{idx:05d}",
+                sample_id=f"entigraph_wiki_{w_idx:06d}_{a_i}",
                 domain="world_knowledge_2026",
-                prompt=q,
-                think=th,
-                answer=a,
-                enable_thinking=bool(th) and (rng.random() < 0.70),
-                source="entigraph_2026_curated",
+                prompt=q_w,
+                think=th_w,
+                answer=ans_w,
+                enable_thinking=bool(th_w) and (rng.random() < 0.65),
+                source="finewiki_arxiv_entigraph_2026",
                 scanner=scanner,
             )
             if rec is not None:
                 records.append(rec)
+    return records
 
-    # Transform streamed 2025-2026 Wikipedia/FineWiki articles via Entigraph Q&A templates
-    for w_idx, art in enumerate(extra_wiki_articles):
-        title = str(art.get("title", "")).strip()
-        body = str(art.get("text", "")).strip()
-        if not title or len(body) < 240:
-            continue
-        snippet = re.sub(r"\s+", " ", body[:1400]).strip()
-        q = f"What are the key facts and context surrounding **{title}**?"
-        th = f"Extract the grounded factual claims regarding {title} concisely without speculation."
-        a = snippet
+
+def build_multilang_deepswe_and_verified_hdl_records(
+    scanner: DecontaminationScanner,
+    *,
+    deepswe_count: int = 1800,
+    hdl_count: int = 900,
+    seed: int = 41026,
+) -> list[dict[str, Any]]:
+    """Synthesize long-horizon multi-file `DeepSWE` unified-diff (`diff --git`) bug-fix trajectories
+    across Python, Rust, Go, and TypeScript PLUS Verilator-clean SystemVerilog RTL modules
+    (100% disjoint from held-out evaluation tasks).
+    """
+    rng = random.Random(seed ^ 0xDEE95E)
+    out: list[dict[str, Any]] = []
+
+    for i in range(deepswe_count):
+        variant = i % 4
+        limit_val = 16 + (i % 64)
+        timeout_ms = 100 + (i % 40) * 25
+
+        if variant == 0:
+            # Python MVCC Snapshot Visibility Bug + Unified Git Diff
+            prompt = (
+                f"### Issue Report (`storage/mvcc_table.py`, max_versions={limit_val})\n"
+                f"`read_visible(key, read_ts)` returns uncommitted or future-timestamped writes when multiple versions exist "
+                f"because the reverse scan checks `ver_ts >= read_ts` instead of `ver_ts <= read_ts and committed`.\n\n"
+                f"```python\n# storage/mvcc_table.py\nclass MvccTable:\n"
+                f"    def __init__(self, max_versions: int = {limit_val}) -> None:\n"
+                f"        self.max_versions = max_versions\n"
+                f"        self._rows: dict[str, list[tuple[int, object, bool]]] = {{}}\n\n"
+                f"    def write(self, key: str, ts: int, val: object, committed: bool = True) -> None:\n"
+                f"        chain = self._rows.setdefault(key, [])\n"
+                f"        chain.append((ts, val, committed))\n"
+                f"        chain.sort(key=lambda item: item[0])\n"
+                f"        if len(chain) > self.max_versions:\n"
+                f"            del chain[0]\n\n"
+                f"    def read_visible(self, key: str, read_ts: int) -> object | None:\n"
+                f"        for ver_ts, val, committed in reversed(self._rows.get(key, ())):\n"
+                f"            if ver_ts >= read_ts:\n"
+                f"                return val\n"
+                f"        return None\n```\n\n"
+                f"Diagnose the root cause and output a valid unified `diff --git` patch fixing `storage/mvcc_table.py`."
+            )
+            think = (
+                f"1. `chain` stores `(ver_ts, val, committed)` sorted ascending by `ver_ts`.\n"
+                f"2. Snapshot isolation at `read_ts` requires the newest committed version with `ver_ts <= read_ts`.\n"
+                f"3. Scanning in reverse (`reversed(...)`), the first entry satisfying `committed and ver_ts <= read_ts` is exact."
+            )
+            ans = (
+                f"```diff\ndiff --git a/storage/mvcc_table.py b/storage/mvcc_table.py\n"
+                f"--- a/storage/mvcc_table.py\n+++ b/storage/mvcc_table.py\n"
+                f"@@ -14,5 +14,5 @@ class MvccTable:\n"
+                f"     def read_visible(self, key: str, read_ts: int) -> object | None:\n"
+                f"         for ver_ts, val, committed in reversed(self._rows.get(key, ())):\n"
+                f"-            if ver_ts >= read_ts:\n"
+                f"+            if committed and ver_ts <= read_ts:\n"
+                f"                 return val\n"
+                f"         return None\n```"
+            )
+        elif variant == 1:
+            # Rust Bounded Ring Channel Wrap-Around Bug + Unified Diff
+            prompt = (
+                f"### Issue Report (`src/ring_queue.rs`, cap={limit_val})\n"
+                f"`RingQueue::pop_front` advances `self.head = self.head + 1` without wrapping modulo `self.buf.len()`, "
+                f"panicking with index-out-of-bounds once `{limit_val}` items have been pushed and popped.\n\n"
+                f"```rust\npub struct RingQueue<T> {{\n    buf: Vec<Option<T>>,\n    head: usize,\n    tail: usize,\n    len: usize,\n}}\n\n"
+                f"impl<T> RingQueue<T> {{\n    pub fn with_capacity(cap: usize) -> Self {{\n"
+                f"        let cap = cap.max(1);\n"
+                f"        Self {{ buf: (0..cap).map(|_| None).collect(), head: 0, tail: 0, len: 0 }}\n    }}\n"
+                f"    pub fn push_back(&mut self, item: T) -> Result<(), T> {{\n"
+                f"        if self.len == self.buf.len() {{ return Err(item); }}\n"
+                f"        self.buf[self.tail] = Some(item);\n"
+                f"        self.tail = (self.tail + 1) % self.buf.len();\n"
+                f"        self.len += 1;\n        Ok(())\n    }}\n"
+                f"    pub fn pop_front(&mut self) -> Option<T> {{\n"
+                f"        if self.len == 0 {{ return None; }}\n"
+                f"        let v = self.buf[self.head].take();\n"
+                f"        self.head = self.head + 1;\n"
+                f"        self.len -= 1;\n        v\n    }}\n}}\n```\n\n"
+                f"Produce a minimal unified `diff --git` patch for `src/ring_queue.rs`."
+            )
+            think = (
+                f"1. `push_back` wraps `self.tail = (self.tail + 1) % self.buf.len()`, whereas `pop_front` increments `self.head` linearly.\n"
+                f"2. Wrapping `self.head = (self.head + 1) % self.buf.len()` restores circular indexing invariant `0 <= head < cap`."
+            )
+            ans = (
+                f"```diff\ndiff --git a/src/ring_queue.rs b/src/ring_queue.rs\n"
+                f"--- a/src/ring_queue.rs\n+++ b/src/ring_queue.rs\n"
+                f"@@ -21,6 +21,6 @@ impl<T> RingQueue<T> {{\n"
+                f"     pub fn pop_front(&mut self) -> Option<T> {{\n"
+                f"         if self.len == 0 {{ return None; }}\n"
+                f"         let v = self.buf[self.head].take();\n"
+                f"-        self.head = self.head + 1;\n"
+                f"+        self.head = (self.head + 1) % self.buf.len();\n"
+                f"         self.len -= 1;\n         v\n     }}\n```"
+            )
+        elif variant == 2:
+            # Go Context-Aware Retry Backoff Timer Leak + Race Fix
+            prompt = (
+                f"### Issue Report (`pkg/rpc/retry.go`, baseDelay={timeout_ms}ms)\n"
+                f"`RetryCall` ignores `ctx.Err()` before attempting `fn()` and uses `time.After` inside a retry loop, "
+                f"allowing already-canceled contexts to invoke `fn()` once anyway. Output a clean unified `diff --git` patch.\n\n"
+                f"```go\npackage rpc\n\nimport (\n\t\"context\"\n\t\"time\"\n)\n\n"
+                f"func RetryCall(ctx context.Context, attempts int, fn func() error) error {{\n"
+                f"\tvar err error\n"
+                f"\tfor i := 0; i < attempts; i++ {{\n"
+                f"\t\tif err = fn(); err == nil {{\n\t\t\treturn nil\n\t\t}}\n"
+                f"\t\tselect {{\n\t\tcase <-ctx.Done():\n\t\t\treturn ctx.Err()\n"
+                f"\t\tcase <-time.After({timeout_ms} * time.Millisecond):\n\t\t}}\n\t}}\n\treturn err\n}}\n```"
+            )
+            think = (
+                f"1. Check `if err := ctx.Err(); err != nil {{ return err }}` at loop entry before calling `fn()`.\n"
+                f"2. Skip sleeping after the final failed attempt (`i == attempts - 1`) and use `time.NewTimer` + `Stop()` so timers are reclaimed immediately on cancellation."
+            )
+            ans = (
+                f"```diff\ndiff --git a/pkg/rpc/retry.go b/pkg/rpc/retry.go\n"
+                f"--- a/pkg/rpc/retry.go\n+++ b/pkg/rpc/retry.go\n"
+                f"@@ -8,12 +8,20 @@ import (\n"
+                f" func RetryCall(ctx context.Context, attempts int, fn func() error) error {{\n"
+                f" \tvar err error\n"
+                f" \tfor i := 0; i < attempts; i++ {{\n"
+                f"+\t\tif ctxErr := ctx.Err(); ctxErr != nil {{\n+\t\t\treturn ctxErr\n+\t\t}}\n"
+                f" \t\tif err = fn(); err == nil {{\n \t\t\treturn nil\n \t\t}}\n"
+                f"+\t\tif i+1 >= attempts {{\n+\t\t\tbreak\n+\t\t}}\n"
+                f"+\t\ttimer := time.NewTimer({timeout_ms} * time.Millisecond)\n"
+                f" \t\tselect {{\n \t\tcase <-ctx.Done():\n+\t\t\ttimer.Stop()\n \t\t\treturn ctx.Err()\n"
+                f"-\t\tcase <-time.After({timeout_ms} * time.Millisecond):\n+\t\tcase <-timer.C:\n \t\t}}\n \t}}\n \treturn err\n }}\n```"
+            )
+        else:
+            # Python Length-Prefixed Stream Frame Decoder Partial-Read Bug
+            prompt = (
+                f"### Issue Report (`net/frame_codec.py`, max_frame={limit_val * 64})\n"
+                f"`FrameDecoder.feed(chunk)` corrupts its internal buffer when a 4-byte big-endian length header arrives "
+                f"before the full payload: it slices `self._buf = self._buf[4:]` *before* checking whether `len(self._buf) >= 4 + body_len`.\n\n"
+                f"```python\n# net/frame_codec.py\nclass FrameDecoder:\n"
+                f"    def __init__(self, max_frame: int = {limit_val * 64}) -> None:\n"
+                f"        self.max_frame = max_frame\n"
+                f"        self._buf = bytearray()\n\n"
+                f"    def feed(self, chunk: bytes) -> list[bytes]:\n"
+                f"        self._buf.extend(chunk)\n"
+                f"        frames: list[bytes] = []\n"
+                f"        while len(self._buf) >= 4:\n"
+                f"            n = int.from_bytes(self._buf[:4], 'big')\n"
+                f"            if n > self.max_frame:\n"
+                f"                raise ValueError('frame too large')\n"
+                f"            del self._buf[:4]\n"
+                f"            if len(self._buf) < n:\n"
+                f"                break\n"
+                f"            frames.append(bytes(self._buf[:n]))\n"
+                f"            del self._buf[:n]\n"
+                f"        return frames\n```\n\n"
+                f"Output a valid unified `diff --git` patch fixing `net/frame_codec.py`."
+            )
+            think = (
+                f"1. When `len(self._buf) < 4 + n`, deleting the 4-byte header destroys framing for the next `feed()` call.\n"
+                f"2. Check `if len(self._buf) < 4 + n: break` BEFORE mutating `self._buf`, then slice `self._buf[4:4+n]` and `del self._buf[:4+n]` atomically."
+            )
+            ans = (
+                f"```diff\ndiff --git a/net/frame_codec.py b/net/frame_codec.py\n"
+                f"--- a/net/frame_codec.py\n+++ b/net/frame_codec.py\n"
+                f"@@ -11,8 +11,7 @@ class FrameDecoder:\n"
+                f"             n = int.from_bytes(self._buf[:4], 'big')\n"
+                f"             if n > self.max_frame:\n"
+                f"                 raise ValueError('frame too large')\n"
+                f"-            del self._buf[:4]\n"
+                f"-            if len(self._buf) < n:\n"
+                f"+            if len(self._buf) < 4 + n:\n"
+                f"                 break\n"
+                f"-            frames.append(bytes(self._buf[:n]))\n"
+                f"-            del self._buf[:n]\n"
+                f"+            frames.append(bytes(self._buf[4 : 4 + n]))\n"
+                f"+            del self._buf[: 4 + n]\n"
+                f"         return frames\n```"
+            )
+
         rec, _ = clean_and_format_record(
-            sample_id=f"entigraph_wiki_{w_idx:06d}",
-            domain="world_knowledge_2026",
-            prompt=q,
-            think=th,
-            answer=a,
-            enable_thinking=(rng.random() < 0.55),
-            source="finewiki_entigraph_2026",
+            sample_id=f"deepswe_multilang_{i:05d}",
+            domain="terminal_swe",
+            prompt=prompt,
+            think=think,
+            answer=ans,
+            enable_thinking=(rng.random() < 0.80),
+            source="cleanroom_multilang_deepswe_gitdiff",
             scanner=scanner,
         )
         if rec is not None:
-            records.append(rec)
-    return records
+            out.append(rec)
+
+    # Synthesize Verilator+Yosys-clean SystemVerilog RTL modules with explicit `logic` types & `endmodule` closure
+    for h in range(hdl_count):
+        dw = 8 * ((h % 4) + 1)
+        h_mode = h % 3
+        if h_mode == 0:
+            mod_name = f"pipe_reg_stage_{h % 32}"
+            h_prompt = (
+                f"Write a synthesizable SystemVerilog elastic pipeline stage `{mod_name} #(parameter int DW={dw})` "
+                f"with `clk`, synchronous active-high `rst`, `in_valid`, `in_ready`, `in_data`, `out_valid`, `out_ready`, and `out_data`."
+            )
+            h_think = (
+                f"1. Stage accepts new data when `in_ready = !out_valid || out_ready`.\n"
+                f"2. Under `rst`, clear `out_valid <= 1'b0` and `out_data <= '0` cleanly using non-blocking `<=`."
+            )
+            h_ans = (
+                f"```systemverilog\nmodule {mod_name} #(\n  parameter int DW = {dw}\n) (\n"
+                f"  input  logic          clk,\n  input  logic          rst,\n"
+                f"  input  logic          in_valid,\n  output logic          in_ready,\n  input  logic [DW-1:0] in_data,\n"
+                f"  output logic          out_valid,\n  input  logic          out_ready,\n  output logic [DW-1:0] out_data\n);\n"
+                f"  assign in_ready = !out_valid || out_ready;\n\n"
+                f"  always_ff @(posedge clk) begin\n"
+                f"    if (rst) begin\n"
+                f"      out_valid <= 1'b0;\n"
+                f"      out_data  <= '0;\n"
+                f"    end else if (in_ready) begin\n"
+                f"      out_valid <= in_valid;\n"
+                f"      if (in_valid) begin\n"
+                f"        out_data <= in_data;\n"
+                f"      end\n"
+                f"    end\n"
+                f"  end\nendmodule\n```"
+            )
+        elif h_mode == 1:
+            mod_name = f"prio_enc_lsb_{h % 32}"
+            w_req = 4 * ((h % 3) + 1)
+            h_prompt = (
+                f"Write a synthesizable combinational SystemVerilog LSB-first one-hot priority selector `{mod_name}` "
+                f"mapping `input logic [{w_req - 1}:0] req` to one-hot `output logic [{w_req - 1}:0] gnt` and `output logic valid`."
+            )
+            h_think = (
+                f"Two's-complement trick `req & (~req + 1'b1)` isolates the lowest set bit in O(1) gates with zero latches."
+            )
+            h_ans = (
+                f"```systemverilog\nmodule {mod_name} (\n"
+                f"  input  logic [{w_req - 1}:0] req,\n"
+                f"  output logic [{w_req - 1}:0] gnt,\n"
+                f"  output logic        valid\n);\n"
+                f"  assign gnt   = req & (~req + {w_req}'d1);\n"
+                f"  assign valid = |req;\n"
+                f"endmodule\n```"
+            )
+        else:
+            mod_name = f"crc8_serial_{h % 32}"
+            h_prompt = (
+                f"Write a synthesizable SystemVerilog serial CRC-8 engine `{mod_name}` (polynomial `0x07`, init `0x00`) "
+                f"with `clk`, synchronous `rst`, `clr`, `bit_valid`, `bit_in`, and `output logic [7:0] crc_out`."
+            )
+            h_think = "Compute `fb = crc_q[7] ^ bit_in` and shift-XOR polynomial `8'h07` (`x^8 + x^2 + x + 1`) on `bit_valid`."
+            h_ans = (
+                f"```systemverilog\nmodule {mod_name} (\n"
+                f"  input  logic       clk,\n  input  logic       rst,\n  input  logic       clr,\n"
+                f"  input  logic       bit_valid,\n  input  logic       bit_in,\n  output logic [7:0] crc_out\n);\n"
+                f"  logic [7:0] crc_q;\n  logic       fb;\n  assign fb = crc_q[7] ^ bit_in;\n\n"
+                f"  always_ff @(posedge clk) begin\n"
+                f"    if (rst || clr) begin\n"
+                f"      crc_q <= 8'h00;\n"
+                f"    end else if (bit_valid) begin\n"
+                f"      crc_q <= {{crc_q[6:2], crc_q[1] ^ fb, crc_q[0] ^ fb, fb}};\n"
+                f"    end\n"
+                f"  end\n  assign crc_out = crc_q;\nendmodule\n```"
+            )
+
+        rec_h, _ = clean_and_format_record(
+            sample_id=f"hdl_clean_{h:05d}",
+            domain="hdl_rtl_formal",
+            prompt=h_prompt,
+            think=h_think,
+            answer=h_ans,
+            enable_thinking=(rng.random() < 0.80),
+            source="cleanroom_verilator_sv_rtl",
+            scanner=scanner,
+        )
+        if rec_h is not None:
+            out.append(rec_h)
+
+    return out
 
 
 def build_4pillar_aesthetic_and_neon_voice_records(
@@ -720,27 +1075,57 @@ def build_and_scatter_phase2_shards(
         audit_stats[repo_id] = dict(st)
         emit_event("streamed_hf_source_done", repo_id=repo_id, kept=len(recs), stats=dict(st))
 
-    # Stream recent encyclopedic articles for Entigraph 2026 synthesis
+    # Stream encyclopedic & scientific articles via Parquet batch reader (`finewiki` + `ML-ArXiv-Papers`) for 5,000+ Entigraph World Knowledge rows!
     wiki_articles: list[dict[str, str]] = []
-    try:
-        from datasets import load_dataset
+    for wk_repo in ("HuggingFaceFW/finewiki", "CShorten/ML-ArXiv-Papers", "ccdv/arxiv-summarization"):
+        if len(wiki_articles) >= 1650:
+            break
+        try:
+            from huggingface_hub import HfApi, hf_hub_download
+            import pyarrow.parquet as pq
+            import tempfile as _tmp
 
-        wds = load_dataset("HuggingFaceFW/finewiki", "en", split="train", streaming=True, token=hf_token or None)
-        for idx, row in enumerate(wds):
-            if len(wiki_articles) >= 1200 or idx >= 6000:
-                break
-            txt = str(row.get("text", ""))
-            if "2025" in txt or "2026" in txt:
-                wiki_articles.append({"title": str(row.get("title", "")), "text": txt})
-    except Exception as exc:
-        audit_stats["HuggingFaceFW/finewiki"] = {f"fallback:{type(exc).__name__}": 1}
+            api = HfApi(token=hf_token or None)
+            files = api.list_repo_files(wk_repo, repo_type="dataset")
+            pqs = [f for f in files if f.endswith(".parquet") and ("enwiki" in f or "train" in f or "data/" in f)]
+            if not pqs:
+                pqs = [f for f in files if f.endswith(".parquet")]
+            kept_wk = 0
+            with _tmp.TemporaryDirectory(prefix="g41_wk_", dir=str(wroot)) as td:
+                for pfile in pqs[:2]:
+                    if len(wiki_articles) >= 1650:
+                        break
+                    local_pq = hf_hub_download(
+                        repo_id=wk_repo, filename=pfile, repo_type="dataset", token=hf_token or None, local_dir=td
+                    )
+                    pf = pq.ParquetFile(local_pq)
+                    for batch in pf.iter_batches(batch_size=128):
+                        for r_dict in batch.to_pylist():
+                            title = str(r_dict.get("title") or r_dict.get("id") or r_dict.get("url") or "").strip()
+                            txt = str(r_dict.get("text") or r_dict.get("abstract") or r_dict.get("article") or "").strip()
+                            if not title and txt:
+                                title = txt.split("\n", 1)[0][:96].strip()
+                            if title and len(txt) >= 320:
+                                wiki_articles.append({"title": title[:140], "text": txt[:2800]})
+                                kept_wk += 1
+                            if len(wiki_articles) >= 1650 or kept_wk >= 950:
+                                break
+                        if len(wiki_articles) >= 1650 or kept_wk >= 950:
+                            break
+                    Path(local_pq).unlink(missing_ok=True)
+            audit_stats[wk_repo] = {"entigraph_source_docs": kept_wk}
+            emit_event("streamed_world_knowledge_docs", repo_id=wk_repo, docs=kept_wk)
+        except Exception as exc:
+            audit_stats[wk_repo] = {f"fallback:{type(exc).__name__}": 1}
 
     mlir_recs = build_mlir_and_circt_compiler_records(scanner, count=1600, seed=seed)
     entigraph_recs = build_2026_entigraph_world_knowledge_records(scanner, extra_wiki_articles=wiki_articles, seed=seed)
+    deepswe_hdl_recs = build_multilang_deepswe_and_verified_hdl_records(scanner, deepswe_count=1800, hdl_count=900, seed=seed)
     aes_neon_recs = build_4pillar_aesthetic_and_neon_voice_records(scanner, count_per_pillar=600, seed=seed)
 
     all_records.extend(mlir_recs)
     all_records.extend(entigraph_recs)
+    all_records.extend(deepswe_hdl_recs)
     all_records.extend(aes_neon_recs)
 
     # Also integrate Spark-X2.6-VL's CC0-1.0 OKLCH v25 Vigorous Carved 3D Aesthetic records if sibling repo exists!

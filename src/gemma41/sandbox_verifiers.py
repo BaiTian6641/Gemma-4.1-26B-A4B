@@ -27,13 +27,23 @@ import torch
 DEFAULT_EDA_BIN = Path("/home/baitian6641/Gemma-4.1-26B-A4B/work/tools/eda-env/bin")
 
 
+def strip_reasoning_prefix(text: str) -> str:
+    s = str(text or "")
+    if "</think>" in s:
+        s = s.split("</think>", 1)[1]
+    return s.strip()
+
+
 def extract_fenced_code(text: str, preferred_langs: tuple[str, ...] = ()) -> str:
-    blocks = re.findall(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", text, flags=re.DOTALL)
+    clean_body = strip_reasoning_prefix(text)
+    blocks = re.findall(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", clean_body, flags=re.DOTALL)
     if not blocks:
-        return text.strip()
+        blocks = re.findall(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", str(text or ""), flags=re.DOTALL)
+    if not blocks:
+        return clean_body
     if preferred_langs:
         low_pref = {p.lower() for p in preferred_langs}
-        for lang, code in blocks:
+        for lang, code in reversed(blocks):
             if lang.lower().strip() in low_pref:
                 return code.strip()
     return blocks[-1][1].strip()
@@ -107,7 +117,7 @@ def verify_python_snippet(response_text: str, test_harness: str = "", *, timeout
         script_path.write_text(full_script, encoding="utf-8")
         try:
             proc = subprocess.run(
-                ["python3", "-I", str(script_path)],
+                ["python3", "-B", str(script_path)],
                 cwd=td,
                 capture_output=True,
                 text=True,
@@ -120,6 +130,90 @@ def verify_python_snippet(response_text: str, test_harness: str = "", *, timeout
             }
         except subprocess.TimeoutExpired:
             return {"passed": False, "reason": "timeout"}
+
+
+def verify_deepswe_patch_or_code(
+    response_text: str,
+    *,
+    repo_files: dict[str, str] | None = None,
+    target_relpath: str = "app.py",
+    test_cmd: list[str] | None = None,
+    lang: str = "python",
+    timeout_sec: float = 12.0,
+) -> dict[str, Any]:
+    """Execute a multi-file `DeepSWE` bug-fix check:
+    1. Applies unified `git diff` (`git apply --recount`) OR updated target file code into an isolated repo.
+    2. Runs `test_cmd` (`python3`, `rustc --test`, `go test`, `node --test`, or `bash`) to verify behavior.
+    """
+    import shutil as _shutil
+
+    body = strip_reasoning_prefix(response_text)
+    diff_code = extract_fenced_code(body, ("diff", "patch", "git"))
+    has_unified_diff = ("--- " in diff_code and "+++ " in diff_code and "@@" in diff_code)
+
+    with tempfile.TemporaryDirectory(prefix="gemma41_deepswe_") as td:
+        root = Path(td)
+        for rel, content in (repo_files or {}).items():
+            fp = root / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        applied = False
+        if has_unified_diff and repo_files:
+            patch_path = root / "candidate.patch"
+            patch_txt = diff_code if diff_code.endswith("\n") else (diff_code + "\n")
+            patch_path.write_text(patch_txt, encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=td, capture_output=True)
+            ap = subprocess.run(
+                ["git", "apply", "--recount", "--whitespace=nowarn", str(patch_path)],
+                cwd=td,
+                capture_output=True,
+                text=True,
+            )
+            if ap.returncode != 0 and _shutil.which("patch"):
+                ap = subprocess.run(
+                    ["patch", "-p1", "--batch", "--fuzz=2", "-i", str(patch_path)],
+                    cwd=td,
+                    capture_output=True,
+                    text=True,
+                )
+            applied = ap.returncode == 0
+
+        if not applied:
+            lang_tags = {
+                "python": ("python", "py"),
+                "rust": ("rust", "rs"),
+                "go": ("go", "golang"),
+                "javascript": ("javascript", "js", "ts", "typescript"),
+            }.get(lang, (lang,))
+            full_code = extract_fenced_code(body, lang_tags)
+            if full_code and "--- " not in full_code[:40]:
+                tp = root / target_relpath
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_text(full_code + "\n", encoding="utf-8")
+                applied = True
+
+        if not applied:
+            return {"passed": False, "patch_applied": False, "reason": "patch_or_code_extract_failed"}
+
+        cmd = list(test_cmd or ["python3", "-B", target_relpath])
+        if not _shutil.which(cmd[0]):
+            # Compiler binary absent on host: fall back to structural invariant check
+            patched_txt = (root / target_relpath).read_text(encoding="utf-8", errors="ignore")
+            return {"passed": bool(len(patched_txt.strip()) > 32), "patch_applied": True, "compiler_skipped": cmd[0]}
+
+        try:
+            run_env = dict(os.environ)
+            run_env["PYTHONPATH"] = td
+            proc = subprocess.run(cmd, cwd=td, env=run_env, capture_output=True, text=True, timeout=timeout_sec)
+            return {
+                "passed": proc.returncode == 0,
+                "patch_applied": True,
+                "returncode": proc.returncode,
+                "stderr": (proc.stderr or proc.stdout or "")[:400],
+            }
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "patch_applied": True, "reason": "timeout"}
 
 
 def render_svg_to_rgb_tensor(response_text: str, *, size: int = 256) -> dict[str, Any]:

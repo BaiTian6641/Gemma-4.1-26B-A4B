@@ -22,7 +22,18 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, Gemma4ForCond
 from .coat_gemma import CoatGemmaController, install_gemma4_coat
 from .common import emit_event
 from .nvfp4_qat import Block16FP8MasterMatrix
-from .split_moe_trainer import DDR5ExpertBankOptimizer, SplitMemoryMoEExpertModule, export_modelopt_nvfp4_checkpoint
+from .split_moe_trainer import (
+    DDR5ExpertBankOptimizer,
+    SplitMemoryMoEExpertModule,
+    StreamingSafetensorsWriter,
+    _trim_glibc_heap,
+    export_modelopt_nvfp4_checkpoint,
+)
+from .turbo_engine import (
+    Batched3DExpertApolloOptimizer,
+    ContiguousLayerExpertBank,
+    DoubleBufferedPCIePrefetcher,
+)
 
 
 class LoadedSplitGemma4Bundle:
@@ -35,6 +46,9 @@ class LoadedSplitGemma4Bundle:
         expert_opt: DDR5ExpertBankOptimizer,
         coat_ctrl: CoatGemmaController | None,
         base_dir: Path,
+        *,
+        prefetcher: DoubleBufferedPCIePrefetcher | None = None,
+        batched_opt: Batched3DExpertApolloOptimizer | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -43,6 +57,53 @@ class LoadedSplitGemma4Bundle:
         self.expert_opt = expert_opt
         self.coat_ctrl = coat_ctrl
         self.base_dir = base_dir
+        self.prefetcher = prefetcher
+        self.batched_opt = batched_opt
+        self._eval_cache_active = False
+
+    def set_expert_lr(self, lr: float) -> None:
+        self.expert_opt.lr = float(lr)
+        if self.batched_opt is not None:
+            self.batched_opt.lr = float(lr)
+
+    def enable_gpu_nvfp4_eval_cache(self, device: torch.device | str = "cuda:0", *, max_layers: int = 30) -> float:
+        if self._eval_cache_active:
+            return 0.0
+        if self.prefetcher is not None:
+            self.prefetcher.release_vram_buffers()
+        # Always free any leftover `.grad` tensors on active parameters (`~4.3 GiB`!) before caching eval experts!
+        self.model.zero_grad(set_to_none=True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        dev = torch.device(device)
+        total_b = 0
+        cached_cnt = 0
+        for m in self.expert_modules[:max_layers]:
+            if dev.type == "cuda" and torch.cuda.mem_get_info(dev)[0] < int(1.4 * (1024**3)):
+                break
+            total_b += m.build_gpu_nvfp4_eval_cache(dev)
+            cached_cnt += 1
+        self._eval_cache_active = True
+        gb = round(total_b / (1024**3), 2)
+        emit_event(
+            "gpu_nvfp4_eval_cache_built",
+            cached_layers=cached_cnt,
+            cached_gb=gb,
+            vram_allocated_gb=round(torch.cuda.memory_allocated(dev) / (1024**3), 2),
+        )
+        return gb
+
+    def release_gpu_nvfp4_eval_cache(self) -> None:
+        if not self._eval_cache_active:
+            return
+        for m in self.expert_modules:
+            m.release_gpu_nvfp4_eval_cache()
+        self._eval_cache_active = False
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        emit_event("gpu_nvfp4_eval_cache_released")
 
     def step_all_routed_experts(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
         total = 0
@@ -50,7 +111,79 @@ class LoadedSplitGemma4Bundle:
             total += mod.apply_accumulated_expert_step(grad_scale=grad_scale, compute_device=compute_device)
         return total
 
+    def save_full_split_state(self, slot_dir: str | Path, *, include_experts: bool = True) -> dict[str, int]:
+        """Stream-save active BF16 backbone (`5.6 GB`) + all 11,520 DDR5 `Block16FP8MasterMatrix` banks (`26.6 GB`)
+        with `< 32 MB` extra host RAM so full 26B state survives restarts cleanly!
+        """
+        sdir = Path(slot_dir)
+        sdir.mkdir(parents=True, exist_ok=True)
+        bb_writer = StreamingSafetensorsWriter(sdir / "active_backbone.safetensors")
+        for name, param in self.model.named_parameters():
+            if ".experts." not in name and not param.is_meta:
+                bb_writer.add_tensor(name, param.detach().to(device="cpu", dtype=torch.bfloat16))
+        bb_bytes = bb_writer.finalize()
+
+        exp_bytes = 0
+        if include_experts:
+            exp_writer = StreamingSafetensorsWriter(sdir / "routed_experts_master.safetensors")
+            for mod in self.expert_modules:
+                l_idx = mod.layer_idx
+                for (e_idx, proj_name), master in mod.masters.items():
+                    pfx = f"L{l_idx}.E{e_idx}.{proj_name}"
+                    exp_writer.add_tensor(f"{pfx}.q_fp8", master.q_fp8)
+                    exp_writer.add_tensor(f"{pfx}.scale_f32", master.scale_f32)
+                    exp_writer.add_tensor(f"{pfx}.input_scale_f32", master.input_scale_f32)
+            exp_bytes = exp_writer.finalize()
+        return {"backbone_bytes": bb_bytes, "experts_bytes": exp_bytes}
+
+    def load_full_split_state(self, slot_dir: str | Path) -> dict[str, int]:
+        """Stream-restore active BF16 backbone + optional 11,520 DDR5 expert masters via zero-copy mmap."""
+        sdir = Path(slot_dir)
+        restored_bb = 0
+        restored_exp = 0
+        bb_path = sdir / "active_backbone.safetensors"
+        if bb_path.is_file():
+            with safe_open(str(bb_path), framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                with torch.no_grad():
+                    for n, p in self.model.named_parameters():
+                        if n in keys:
+                            p.copy_(sf.get_tensor(n).to(device=p.device, dtype=p.dtype))
+                            restored_bb += 1
+                    if getattr(self.model.config, "tie_word_embeddings", True):
+                        self.model.lm_head.weight = self.model.model.language_model.embed_tokens.weight
+
+        exp_path = sdir / "routed_experts_master.safetensors"
+        if exp_path.is_file():
+            with safe_open(str(exp_path), framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                for mod in self.expert_modules:
+                    l_idx = mod.layer_idx
+                    for (e_idx, proj_name), master in mod.masters.items():
+                        q_k = f"L{l_idx}.E{e_idx}.{proj_name}.q_fp8"
+                        s_k = f"L{l_idx}.E{e_idx}.{proj_name}.scale_f32"
+                        if q_k in keys and s_k in keys:
+                            master.q_fp8.copy_(sf.get_tensor(q_k))
+                            master.scale_f32.copy_(sf.get_tensor(s_k))
+                            restored_exp += 1
+            if self.prefetcher is not None:
+                self.prefetcher.synchronize_and_invalidate()
+        emit_event("restored_full_split_state", slot=str(sdir), restored_bb=restored_bb, restored_experts=restored_exp)
+        return {"restored_bb": restored_bb, "restored_experts": restored_exp}
+
     def export_nvfp4(self, output_dir: str | Path, *, work_root: str | Path) -> dict[str, Any]:
+        self.release_gpu_nvfp4_eval_cache()
+        if self.prefetcher is not None:
+            self.prefetcher.release_vram_buffers()
+        self.model.zero_grad(set_to_none=True)
+        self.expert_opt.states.clear()
+        if self.batched_opt is not None:
+            self.batched_opt.states.clear()
+            self.batched_opt._basis_cache.clear()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         bf16_state: dict[str, torch.Tensor] = {}
         for name, param in self.model.named_parameters():
             if ".experts." not in name and not param.is_meta:
@@ -62,9 +195,14 @@ class LoadedSplitGemma4Bundle:
         expert_masters_flat: dict[str, Block16FP8MasterMatrix] = {}
         for mod in self.expert_modules:
             l_idx = mod.layer_idx
-            for (e_idx, proj_name), master in mod.masters.items():
+            while mod.masters:
+                (e_idx, proj_name), master = mod.masters.popitem()
                 prefix = f"model.language_model.layers.{l_idx}.experts.{e_idx}.{proj_name}"
                 expert_masters_flat[prefix] = master
+            mod.contiguous_bank = None
+        if self.prefetcher is not None:
+            self.prefetcher.banks.clear()
+        gc.collect()
 
         return export_modelopt_nvfp4_checkpoint(
             base_model_dir=self.base_dir,
@@ -103,8 +241,9 @@ def load_split_memory_gemma4_nvfp4(
     enable_coat: bool = True,
     coat_group_size: int = 16,
     nvfp4_qat: bool = True,
-    pin_ddr5_experts: bool = False,
+    pin_ddr5_experts: bool = True,
     gradient_checkpointing: bool = True,
+    use_turbo_grouped_engine: bool = True,
 ) -> LoadedSplitGemma4Bundle:
     """Load all 26B parameters of `nvidia/Gemma-4-26B-A4B-NVFP4` into Split-Memory (`~5.5 GB` Blackwell VRAM
     + `~28.55 GB` DDR5 `Block16FP8MasterMatrix` expert bank) with zero dense 50 GB BF16 allocation spike!
@@ -149,9 +288,21 @@ def load_split_memory_gemma4_nvfp4(
 
     num_layers = int(cfg.text_config.num_hidden_layers)
     num_experts = int(cfg.text_config.num_experts)
+    hid_dim = int(cfg.text_config.hidden_size)
+    moe_inter_dim = int(getattr(cfg.text_config, "moe_intermediate_size", 704))
     expert_opt = DDR5ExpertBankOptimizer(rank=apollo_rank, lr=expert_lr)
 
     layer_expert_dicts: list[dict[tuple[int, str], Block16FP8MasterMatrix]] = [{} for _ in range(num_layers)]
+    contiguous_banks: list[ContiguousLayerExpertBank] = []
+    if use_turbo_grouped_engine:
+        emit_event("allocating_3d_turbo_expert_banks", layers=num_layers, experts_per_layer=num_experts)
+        for l_idx in range(num_layers):
+            contiguous_banks.append(
+                ContiguousLayerExpertBank.allocate_empty(
+                    l_idx, num_experts, moe_inter_dim, hid_dim, pin_memory=pin_ddr5_experts
+                )
+            )
+
     expert_modules: list[SplitMemoryMoEExpertModule] = []
     for l_idx in range(num_layers):
         s_mod = SplitMemoryMoEExpertModule(
@@ -190,11 +341,32 @@ def load_split_memory_gemma4_nvfp4(
                 ws_fp8 = sf.get_tensor(f"{prefix}.weight_scale")
                 ws2_f32 = sf.get_tensor(f"{prefix}.weight_scale_2")
                 in_s = sf.get_tensor(f"{prefix}.input_scale")
-                layer_expert_dicts[l_idx][(e_idx, proj_name)] = Block16FP8MasterMatrix.from_modelopt_nvfp4(
-                    w_u8, ws_fp8, ws2_f32, in_s, pin_memory=pin_ddr5_experts
-                )
+                if use_turbo_grouped_engine:
+                    contiguous_banks[l_idx].load_expert_nvfp4_slice(
+                        e_idx, proj_name, w_u8, ws_fp8, ws2_f32, in_s, compute_device=dev
+                    )
+                else:
+                    layer_expert_dicts[l_idx][(e_idx, proj_name)] = Block16FP8MasterMatrix.from_modelopt_nvfp4(
+                        w_u8, ws_fp8, ws2_f32, in_s, pin_memory=False
+                    )
                 loaded_experts += 1
         gc.collect()
+        _trim_glibc_heap()
+
+    prefetcher = None
+    batched_opt = None
+    if use_turbo_grouped_engine:
+        prefetcher = DoubleBufferedPCIePrefetcher(contiguous_banks, dev)
+        batched_opt = Batched3DExpertApolloOptimizer(rank=apollo_rank, lr=expert_lr)
+        for l_idx, s_mod in enumerate(expert_modules):
+            s_mod.attach_turbo_engine(contiguous_banks[l_idx], prefetcher, batched_opt)
+        pinned_layers = sum(1 for b in contiguous_banks if b.gu_q_fp8.is_pinned())
+        emit_event("attached_3d_turbo_expert_banks", layers=num_layers, pinned_layers=pinned_layers)
+        ddr5_expert_gb = round(sum(b.nbytes() for b in contiguous_banks) / (1024**3), 2)
+    else:
+        ddr5_expert_gb = round(
+            sum(m.nbytes() for d in layer_expert_dicts for m in d.values()) / (1024**3), 2
+        )
 
     # Tie lm_head.weight to model.language_model.embed_tokens.weight as specified by Gemma-4 tie_word_embeddings=True
     if getattr(cfg, "tie_word_embeddings", True):
@@ -221,13 +393,11 @@ def load_split_memory_gemma4_nvfp4(
         processor = None
 
     vram_mb = round(torch.cuda.memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
-    ddr5_expert_gb = round(
-        sum(m.nbytes() for d in layer_expert_dicts for m in d.values()) / (1024**3), 2
-    )
     emit_event(
         "loading_split_gemma4_done",
         loaded_bf16_tensors=loaded_bf16,
         loaded_expert_matrices=loaded_experts,
+        turbo_grouped_engine=use_turbo_grouped_engine,
         resident_vram_mb=vram_mb,
         ddr5_expert_bank_gb=ddr5_expert_gb,
     )
@@ -239,4 +409,6 @@ def load_split_memory_gemma4_nvfp4(
         expert_opt=expert_opt,
         coat_ctrl=coat_ctrl,
         base_dir=bdir,
+        prefetcher=prefetcher,
+        batched_opt=batched_opt,
     )

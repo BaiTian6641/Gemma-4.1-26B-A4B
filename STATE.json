@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-28T02:04:33-06:00",
+  "updated_at": "2026-11-28T12:38:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -24,13 +24,48 @@
     ]
   },
   "campaign_budget": {
+    "active_campaign_tag": "v2_full",
     "target_wall_hours": "48-72",
     "target_tokens_millions": 250,
-    "guard_rsi_outer_rounds": 2,
-    "training_mode": "full_parameter_split_memory_nvfp4_qat_apollo_coat_no_lora",
+    "sft_max_seq_len": 8192,
+    "sft_optimizer_steps": 220,
+    "ftpo_orpo_steps": 32,
+    "guard_rsi_outer_rounds": 4,
+    "guard_rsi_distill_steps_per_round": 20,
+    "guard_rsi_world_knowledge_replay_ratio": 0.25,
+    "training_mode": "full_parameter_split_memory_nvfp4_qat_apollo_coat_turbo_grouped_no_lora",
+    "turbo_grouped_engine_enabled": true,
+    "gddr7_eval_cache_layers": 30,
     "shuffling_contract": "4_level_stratified_scatter_plus_windowed_sample_mixer_v2_moe_safe",
     "aesthetic_rlrf_enabled": true,
     "voice_profile": "neon_calibrated_natural_peer_zero_distillation"
+  },
+  "v0_1_initial_release": {
+    "status": "published_and_verified",
+    "hf_repo": "https://huggingface.co/TassP0lar/Gemma-4.1-26B-A4B-NVFP4",
+    "hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
+    "baseline_macro_8track": 0.2615,
+    "standalone_macro_8track": 0.4073,
+    "with_guard_macro_8track": 0.4521,
+    "neon_conversational_feel_composite": 0.9931,
+    "export_seconds": 39.9,
+    "export_shards": 2,
+    "export_bytes_gb": 18.79
+  },
+  "turbo_engine_qualification": {
+    "status": "verified_and_hot_swapped",
+    "unit_tests_passed": "8/8",
+    "pinned_layers": 30,
+    "safetensors_gpu_direct_load_seconds": 6.62,
+    "h2d_dma_ms": 37.55,
+    "triton_nvfp4_ste_ms": 6.06,
+    "triton_grouped_nt_ms": 12.69,
+    "triton_grouped_nn_ms": 12.88,
+    "triton_grouped_wgrad_ms": 13.42,
+    "layer_speedup_x": 13.5,
+    "fwd_rel_err": 0.007911,
+    "dx_rel_err": 0.008129,
+    "gddr7_eval_cached_layers": 30
   },
   "phases": {
     "phase_0_interview_and_master_plan": {
@@ -54,25 +89,24 @@
       "gate": "Level-1 global scatter-sharded shards built + 0% canary/repo overlap across all 8 frontier & aesthetic benchmark suites + SHA256 lock",
       "report_path": "work/reports/PHASE2_CORPUS_AND_SHUFFLE_MANIFEST.json",
       "summary": {
-        "total_records": 22759,
-        "total_approx_tokens": 51298296,
+        "total_records": 36385,
         "domain_counts": {
-          "mlir_compiler": 1600,
-          "hdl_rtl_formal": 2946,
-          "frontier_stem": 3600,
+          "world_knowledge_2026": 5380,
+          "terminal_swe": 9300,
+          "hdl_rtl_formal": 4546,
           "aesthetic_ui_svg_3d": 3981,
-          "terminal_swe": 5400,
           "neon_conversational_voice": 4200,
-          "fable51_reasoning": 1000,
-          "world_knowledge_2026": 32
+          "frontier_stem": 3600,
+          "mlir_compiler": 1600,
+          "fable51_reasoning": 1000
         },
-        "max_shard_domain_drift_pct": 0.0564,
+        "max_shard_domain_drift_pct": 0.0452,
         "contaminated_admitted": 0
       }
     },
     "phase_3_stage1_world_knowledge_and_frontier_skill_sft": {
-      "status": "pending",
-      "gate": "Shuffled Entigraph 2025-2026 knowledge + Fable-5.1 CoT + Terminal/SWE/MLIR/HDL/STEM + 4-Pillar Aesthetics + 15% VLM grounding SFT complete"
+      "status": "in_progress",
+      "gate": "8192-context Turbo SFT (220 steps) over 5,380 Entigraph 2025-2026 knowledge + 1,800 DeepSWE unified diffs + 900 Verilator RTL + Fable-5.1 CoT + 4-Pillar Aesthetics"
     },
     "phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {
       "status": "pending",
@@ -92,7 +126,7 @@
     }
   },
   "checkpoints": {
-    "latest_verified_hf_revision": null,
+    "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
     "local_active_slots": []
   },
   "benchmarks": {

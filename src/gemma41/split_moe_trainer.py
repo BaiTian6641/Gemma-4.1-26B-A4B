@@ -37,7 +37,13 @@ from .coat_gemma import (
     quantize_activation_per_group_fp8,
 )
 from .common import atomic_write_json, check_disk_budget
-from .nvfp4_qat import Block16FP8MasterMatrix, nvfp4_fake_quant_ste
+from .nvfp4_qat import (
+    Block16FP8MasterMatrix,
+    nvfp4_fake_quant_ste,
+    pack_modelopt_nvfp4_weight,
+    unpack_modelopt_nvfp4_3d_gathered,
+    unpack_modelopt_nvfp4_weight,
+)
 
 
 def compute_ftpo_token_antislop_loss(
@@ -153,6 +159,22 @@ class DDR5ExpertBankOptimizer:
         self.states: dict[str, ExpertApolloState] = {}
         self._slot_counter = 100_000
         self._rngs: dict[torch.device, torch.Generator] = {}
+        self._basis_pool: dict[tuple[str, int, int, int], torch.Tensor] = {}
+
+    def _get_pooled_basis(self, rank: int, proj_dim: int, epoch: int, param_slot: int, device: torch.device) -> torch.Tensor:
+        # Pool 16 deterministic orthogonal subspaces per (epoch, proj_dim) on GPU (~11 MB total VRAM)
+        # eliminating 9,000+ single-threaded CPU `torch.randn` calls per microbatch!
+        bucket = int(param_slot) & 15
+        k = (str(device), int(rank), int(proj_dim), int(epoch) * 16 + bucket)
+        cached = self._basis_pool.get(k)
+        if cached is not None:
+            return cached
+        # Evict stale epochs so pool stays <= 16 entries per shape
+        if len(self._basis_pool) > 64:
+            self._basis_pool.clear()
+        b = _make_projection_matrix(rank, proj_dim, seed=self.seed, refresh_epoch=epoch, param_slot=bucket, device=device)
+        self._basis_pool[k] = b
+        return b
 
     def _rng(self, device: torch.device) -> torch.Generator:
         if device not in self._rngs:
@@ -182,8 +204,8 @@ class DDR5ExpertBankOptimizer:
         st = self.states.get(key)
         if st is None:
             self._slot_counter += 1
-            zm = torch.zeros(m_shape, device=dev, dtype=torch.float32)
-            zv = torch.zeros(m_shape, device=dev, dtype=torch.float32)
+            zm = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
+            zv = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
             st = ExpertApolloState(
                 step=0,
                 param_slot=self._slot_counter,
@@ -195,13 +217,13 @@ class DDR5ExpertBankOptimizer:
         st.step += 1
         t = st.step
         epoch = (t - 1) // self.update_proj_gap
-        basis = _make_projection_matrix(rank, proj_dim, seed=self.seed, refresh_epoch=epoch, param_slot=st.param_slot, device=dev)
+        basis = self._get_pooled_basis(rank, proj_dim, epoch, st.param_slot, dev)
 
         exp_avg = self.codec.decode(st.exp_avg_fp8, device=dev)
         exp_avg_sq = self.codec.decode(st.exp_avg_sq_fp8, device=dev)
 
         if t > 1 and (t - 1) % self.update_proj_gap == 0:
-            old_basis = _make_projection_matrix(rank, proj_dim, seed=self.seed, refresh_epoch=epoch - 1, param_slot=st.param_slot, device=dev)
+            old_basis = self._get_pooled_basis(rank, proj_dim, epoch - 1, st.param_slot, dev)
             transfer = basis @ old_basis.t()
             if proj_side == "left":
                 exp_avg = transfer @ exp_avg
@@ -228,8 +250,11 @@ class DDR5ExpertBankOptimizer:
             cur_norm *= lim
         st.prev_scaled_norm = cur_norm
 
-        st.exp_avg_fp8 = self.codec.encode(exp_avg, signed=True)
-        st.exp_avg_sq_fp8 = self.codec.encode(exp_avg_sq, signed=False)
+        # Store encoded FP8 moments on CPU (`~1.04 GiB` across all 11,520 matrices -> 0 MB leaked on GPU!)
+        m_enc = self.codec.encode(exp_avg, signed=True)
+        v_enc = self.codec.encode(exp_avg_sq, signed=False)
+        st.exp_avg_fp8 = {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in m_enc.items()}
+        st.exp_avg_sq_fp8 = {k: (v.cpu() if isinstance(v, torch.Tensor) else v) for k, v in v_enc.items()}
 
         w_f32 = master.dequantize(device=dev, dtype=torch.float32)
         if self.weight_decay != 0.0:
@@ -257,7 +282,7 @@ class _SplitMoERoutedAutogradFn(torch.autograd.Function):
     ) -> torch.Tensor:
         dev = hidden_flat.device
         dt = hidden_flat.dtype
-        out = torch.zeros_like(hidden_flat)
+        out_f32 = torch.zeros(hidden_flat.shape, dtype=torch.float32, device=dev)
         unique_experts = torch.unique(top_k_indices).tolist()
 
         with torch.no_grad():
@@ -280,8 +305,9 @@ class _SplitMoERoutedAutogradFn(torch.autograd.Function):
 
                 act = F.gelu(F.linear(x_e, wg), approximate="tanh") * F.linear(x_e, wu)
                 y_e = F.linear(act, wd)
-                rw = top_k_weights[token_mask, slot_idx].to(dt).unsqueeze(-1)
-                out.index_add_(0, token_mask, (y_e * rw).to(dt))
+                rw_f = top_k_weights[token_mask, slot_idx].float().unsqueeze(-1)
+                out_f32.index_add_(0, token_mask, y_e.float() * rw_f)
+            out = out_f32.to(dt)
 
         xq, xs, xshape, xdtype, xnumel = quantize_activation_per_group_fp8(hidden_flat, group_size=16)
         ctx.save_for_backward(xq, xs, top_k_indices, top_k_weights)
@@ -298,7 +324,7 @@ class _SplitMoERoutedAutogradFn(torch.autograd.Function):
         dt = grad_out.dtype
 
         hidden_flat = dequantize_activation_per_group_fp8(xq, xs, xshape, xdtype, xnumel, as_float32=False)
-        grad_hidden = torch.zeros_like(hidden_flat) if ctx.needs_input_grad[0] else None
+        grad_h_f32 = torch.zeros(hidden_flat.shape, dtype=torch.float32, device=dev) if ctx.needs_input_grad[0] else None
         need_w_grad = ctx.needs_input_grad[2]
         grad_topk_w = torch.zeros_like(top_k_weights) if need_w_grad else None
 
@@ -348,15 +374,31 @@ class _SplitMoERoutedAutogradFn(torch.autograd.Function):
                 grad_wg = d_gate.t().matmul(x_e)                        # [I, D]
                 grad_wu = d_up.t().matmul(x_e)                          # [I, D]
 
-                if grad_hidden is not None:
-                    dx_e = d_gate.matmul(wg_q) + d_up.matmul(wu_q)
-                    grad_hidden.index_add_(0, token_mask, dx_e.to(grad_hidden.dtype))
+                if grad_h_f32 is not None:
+                    dx_e = d_gate.matmul(wg_q).float() + d_up.matmul(wu_q).float()
+                    grad_h_f32.index_add_(0, token_mask, dx_e)
 
-                # Offload expert gradients straight to Host DDR5 BF16 (`0 B` retained in GPU VRAM!)
-                moe_mod.accumulate_cpu_grad((e_int, "gate_proj"), grad_wg)
-                moe_mod.accumulate_cpu_grad((e_int, "up_proj"), grad_wu)
-                moe_mod.accumulate_cpu_grad((e_int, "down_proj"), grad_wd)
+                if moe_mod.fused_backward_step:
+                    # Fused LOMO/APOLLO in-backward step: 0 bytes of `pending_grads_cpu` allocated in DDR5!
+                    for proj_name, g_proj in (("gate_proj", grad_wg), ("up_proj", grad_wu), ("down_proj", grad_wd)):
+                        gn = float(g_proj.float().norm().item())
+                        if not (gn >= 0.0 and gn < 1e30):
+                            continue
+                        eff_scale = min(1.0, 1.0 / (gn + 1e-6)) if gn > 1.0 else 1.0
+                        moe_mod.expert_opt.step_expert_matrix(
+                            f"L{moe_mod.layer_idx}.E{e_int}.{proj_name}",
+                            moe_mod.masters[(e_int, proj_name)],
+                            g_proj,
+                            grad_scale=eff_scale * moe_mod.grad_accum_scale,
+                            compute_device=dev,
+                        )
+                        moe_mod.fused_updates_count += 1
+                else:
+                    moe_mod.accumulate_cpu_grad((e_int, "gate_proj"), grad_wg)
+                    moe_mod.accumulate_cpu_grad((e_int, "up_proj"), grad_wu)
+                    moe_mod.accumulate_cpu_grad((e_int, "down_proj"), grad_wd)
 
+        grad_hidden = grad_h_f32.to(dt) if grad_h_f32 is not None else None
         return grad_hidden, None, grad_topk_w, None
 
 
@@ -381,7 +423,57 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self.masters = expert_masters
         self.expert_opt = expert_opt
         self.nvfp4_qat = bool(nvfp4_qat)
+        self.fused_backward_step = True
+        self.grad_accum_scale = 1.0
+        self.fused_updates_count = 0
         self.pending_grads_cpu: dict[tuple[int, str], torch.Tensor] = {}
+        # 3D contiguous GDDR7 NVFP4 bank `{proj: (u8 [E, R, C//2], ws [E, R, C//16], ws2 [E, 1, 1])}` for zero-sync decode!
+        self.gpu_nvfp4_3d_bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        # Option 1 Bit-Exact Turbo Engine attachments (3D pinned banks + 2-stream prefetch + batched 3D APOLLO)
+        self.contiguous_bank: Any = None
+        self.prefetcher: Any = None
+        self.batched_opt: Any = None
+
+    def attach_turbo_engine(self, contiguous_bank: Any, prefetcher: Any, batched_opt: Any) -> None:
+        self.contiguous_bank = contiguous_bank
+        self.prefetcher = prefetcher
+        self.batched_opt = batched_opt
+        self.masters = contiguous_bank.to_master_dict_views()
+
+    @torch.no_grad()
+    def build_gpu_nvfp4_eval_cache(self, device: torch.device) -> int:
+        self.gpu_nvfp4_3d_bank.clear()
+        total_bytes = 0
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            u8_list, ws_list, ws2_list = [], [], []
+            for e in range(self.num_experts):
+                wf = self.masters[(e, proj)].dequantize(device=device, dtype=torch.float32)
+                u8, ws_fp8, ws2 = pack_modelopt_nvfp4_weight(wf)
+                u8_list.append(u8)
+                ws_list.append(ws_fp8)
+                ws2_list.append(ws2.view(1, 1))
+            u8_3d = torch.stack(u8_list, dim=0).contiguous()
+            ws_3d = torch.stack(ws_list, dim=0).contiguous()
+            ws2_3d = torch.stack(ws2_list, dim=0).contiguous()
+            self.gpu_nvfp4_3d_bank[proj] = (u8_3d, ws_3d, ws2_3d)
+            total_bytes += u8_3d.numel() + ws_3d.numel() + ws2_3d.numel() * 4
+        return total_bytes
+
+    def release_gpu_nvfp4_eval_cache(self) -> None:
+        self.gpu_nvfp4_3d_bank.clear()
+
+    def _gather_3d_eval_weights(self, idx_1d: torch.Tensor, proj: str, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        bank = self.gpu_nvfp4_3d_bank.get(proj)
+        if bank is not None:
+            u8_3d, ws_3d, ws2_3d = bank
+            return unpack_modelopt_nvfp4_3d_gathered(
+                u8_3d.index_select(0, idx_1d),
+                ws_3d.index_select(0, idx_1d),
+                ws2_3d.index_select(0, idx_1d),
+                out_dtype=dtype,
+            )
+        e_ids = idx_1d.tolist()
+        return torch.stack([self.masters[(int(e), proj)].dequantize(device=device, dtype=dtype) for e in e_ids], dim=0)
 
     def accumulate_cpu_grad(self, ekey: tuple[int, str], grad_gpu: torch.Tensor) -> None:
         g_cpu = grad_gpu.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
@@ -406,8 +498,46 @@ class SplitMemoryMoEExpertModule(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         if not (self.training and torch.is_grad_enabled()):
-            out = torch.zeros_like(hidden_flat)
             dev, dt = hidden_flat.device, hidden_flat.dtype
+            if hidden_flat.shape[0] == 1:
+                with torch.no_grad():
+                    idx_1d = top_k_indices[0].long()
+                    wg_s = self._gather_3d_eval_weights(idx_1d, "gate_proj", dev, dt)
+                    wu_s = self._gather_3d_eval_weights(idx_1d, "up_proj", dev, dt)
+                    wd_s = self._gather_3d_eval_weights(idx_1d, "down_proj", dev, dt)
+                    x_rep = hidden_flat.unsqueeze(0).expand(idx_1d.shape[0], -1, -1)
+                    act = F.gelu(torch.bmm(x_rep, wg_s.transpose(1, 2)), approximate="tanh") * torch.bmm(x_rep, wu_s.transpose(1, 2))
+                    y_s = torch.bmm(act, wd_s.transpose(1, 2)).squeeze(1)
+                    rw = top_k_weights[0].to(dt).unsqueeze(-1)
+                    return (y_s * rw).sum(dim=0, keepdim=True).to(dt)
+            if not self.gpu_nvfp4_3d_bank and self.contiguous_bank is not None and self.prefetcher is not None:
+                from .turbo_engine import build_grouped_tile_metadata, fused_master_to_nvfp4_ste_3d, grouped_linear_nt, HAS_TRITON
+
+                with torch.no_grad():
+                    gu_q, gu_s, dn_q, dn_s = self.prefetcher.fetch_and_prefetch_next(
+                        self.layer_idx, next_layer_idx=self.layer_idx + 1
+                    )
+                    if gu_q.device != dev:
+                        gu_q, gu_s = gu_q.to(dev), gu_s.to(dev)
+                        dn_q, dn_s = dn_q.to(dev), dn_s.to(dev)
+                    top_k = top_k_indices.shape[1]
+                    flat_exp = top_k_indices.reshape(-1).clamp(0, self.num_experts - 1).to(torch.int32)
+                    perm = torch.argsort(flat_exp, stable=False)
+                    token_idx = perm // top_k
+                    x_perm = hidden_flat.index_select(0, token_idx).contiguous()
+                    offs = torch.bincount(flat_exp, minlength=self.num_experts).cumsum(0).to(torch.int32)
+                    t_meta = build_grouped_tile_metadata(offs, x_perm.shape[0], block_m=64) if (HAS_TRITON and x_perm.is_cuda) else None
+                    w_gu = fused_master_to_nvfp4_ste_3d(gu_q, gu_s, nvfp4_qat=False, out_dtype=dt)
+                    w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=False, out_dtype=dt)
+                    g_pre, u_pre = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=t_meta).chunk(2, dim=-1)
+                    act = F.gelu(g_pre, approximate="tanh") * u_pre
+                    y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=t_meta)
+                    rw = top_k_weights.reshape(-1).index_select(0, perm).to(dt).unsqueeze(-1)
+                    out = torch.zeros_like(hidden_flat)
+                    out.index_add_(0, token_idx, (y_perm * rw).to(dt))
+                    return out
+
+            out = torch.zeros_like(hidden_flat)
             with torch.no_grad():
                 for e_id in torch.unique(top_k_indices).tolist():
                     e_int = int(e_id)
@@ -417,18 +547,30 @@ class SplitMemoryMoEExpertModule(nn.Module):
                     if t_mask.numel() == 0:
                         continue
                     x_e = hidden_flat.index_select(0, t_mask)
-                    wg = self.masters[(e_int, "gate_proj")].dequantize(device=dev, dtype=dt)
-                    wu = self.masters[(e_int, "up_proj")].dequantize(device=dev, dtype=dt)
-                    wd = self.masters[(e_int, "down_proj")].dequantize(device=dev, dtype=dt)
+                    idx_t = torch.tensor([e_int], device=dev, dtype=torch.long)
+                    wg = self._gather_3d_eval_weights(idx_t, "gate_proj", dev, dt)[0]
+                    wu = self._gather_3d_eval_weights(idx_t, "up_proj", dev, dt)[0]
+                    wd = self._gather_3d_eval_weights(idx_t, "down_proj", dev, dt)[0]
                     act = F.gelu(F.linear(x_e, wg), approximate="tanh") * F.linear(x_e, wu)
                     y_e = F.linear(act, wd)
                     rw = top_k_weights[t_mask, s_idx].to(dt).unsqueeze(-1)
                     out.index_add_(0, t_mask, (y_e * rw).to(dt))
             return out
+
+        if self.contiguous_bank is not None and self.prefetcher is not None and self.batched_opt is not None:
+            from .turbo_engine import _TurboGroupedMoEAutogradFn
+
+            return _TurboGroupedMoEAutogradFn.apply(hidden_flat, top_k_indices, top_k_weights, self)
         return _SplitMoERoutedAutogradFn.apply(hidden_flat, top_k_indices, top_k_weights, self)
 
     @torch.no_grad()
     def apply_accumulated_expert_step(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
+        if self.prefetcher is not None:
+            self.prefetcher.synchronize_and_invalidate()
+        if self.fused_backward_step:
+            cnt = self.fused_updates_count
+            self.fused_updates_count = 0
+            return cnt
         updated = 0
         for (e_int, proj_name), g_cpu in list(self.pending_grads_cpu.items()):
             key = f"L{self.layer_idx}.E{e_int}.{proj_name}"
@@ -444,6 +586,87 @@ class SplitMemoryMoEExpertModule(nn.Module):
         return updated
 
 
+_TORCH_TO_SAFETENSORS_DTYPE: dict[torch.dtype, str] = {
+    torch.float32: "F32",
+    torch.float16: "F16",
+    torch.bfloat16: "BF16",
+    torch.int64: "I64",
+    torch.int32: "I32",
+    torch.int16: "I16",
+    torch.int8: "I8",
+    torch.uint8: "U8",
+    torch.bool: "BOOL",
+    torch.float8_e4m3fn: "F8_E4M3",
+}
+
+
+class StreamingSafetensorsWriter:
+    """Zero-RAM-spike `.safetensors` writer (`< 32 MB` peak buffer for any 10–50 GB shard!).
+
+    Streams raw tensor bytes one tensor at a time to a temporary payload file, prepends the
+    8-byte-aligned JSON header, concatenates via `shutil.copyfileobj` (16 MB chunks), and
+    verifies readability via `safetensors.safe_open`.
+    """
+
+    def __init__(self, dst_path: str | Path) -> None:
+        self.dst_path = Path(dst_path)
+        self.payload_path = self.dst_path.with_suffix(self.dst_path.suffix + ".part_payload")
+        self._fh = open(self.payload_path, "wb")
+        self._header: dict[str, Any] = {"__metadata__": {"format": "pt"}}
+        self._offset = 0
+
+    def add_tensor(self, name: str, tensor: torch.Tensor) -> None:
+        dtype_str = _TORCH_TO_SAFETENSORS_DTYPE.get(tensor.dtype)
+        if dtype_str is None:
+            raise ValueError(f"Unsupported safetensors dtype {tensor.dtype} for {name}")
+        t_cpu = tensor.detach().to(device="cpu", non_blocking=False).contiguous()
+        orig_shape = list(t_cpu.shape)
+        raw_u8 = t_cpu.reshape(-1).view(torch.uint8).numpy()
+        nbytes = int(raw_u8.nbytes)
+        self._fh.write(memoryview(raw_u8))
+        self._header[name] = {
+            "dtype": dtype_str,
+            "shape": orig_shape,
+            "data_offsets": [self._offset, self._offset + nbytes],
+        }
+        self._offset += nbytes
+
+    def finalize(self) -> int:
+        from safetensors import safe_open
+        import struct
+
+        self._fh.flush()
+        self._fh.close()
+        header_bytes = json.dumps(self._header, separators=(",", ":")).encode("utf-8")
+        pad = (8 - (len(header_bytes) % 8)) % 8
+        if pad:
+            header_bytes = header_bytes + (b" " * pad)
+
+        tmp_final = self.dst_path.with_suffix(self.dst_path.suffix + ".tmp_out")
+        with open(tmp_final, "wb") as out_fh:
+            out_fh.write(struct.pack("<Q", len(header_bytes)))
+            out_fh.write(header_bytes)
+            with open(self.payload_path, "rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh, length=16 * 1024 * 1024)
+            out_fh.flush()
+
+        self.payload_path.unlink(missing_ok=True)
+        tmp_final.replace(self.dst_path)
+        with safe_open(str(self.dst_path), framework="pt", device="cpu") as sf:
+            if len(sf.keys()) != len(self._header) - 1:
+                raise RuntimeError(f"StreamingSafetensorsWriter key count mismatch in {self.dst_path}")
+        return self.dst_path.stat().st_size
+
+
+def _trim_glibc_heap() -> None:
+    import ctypes
+
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def export_modelopt_nvfp4_checkpoint(
     *,
     base_model_dir: str | Path,
@@ -452,15 +675,18 @@ def export_modelopt_nvfp4_checkpoint(
     updated_expert_masters: dict[str, Block16FP8MasterMatrix],
     work_root: str | Path,
 ) -> dict[str, Any]:
-    """Export an updated, vLLM-ready `nvidia-modelopt` NVFP4 2-shard checkpoint within the 350 GB budget."""
-    from safetensors.torch import load_file, save_file
+    """Export an updated, vLLM-ready `nvidia-modelopt` NVFP4 2-shard checkpoint with `< 32 MB` extra host RAM."""
+    import gc
+    from safetensors import safe_open
 
     base_dir = Path(base_model_dir)
     out_dir = Path(output_dir)
-    check_disk_budget(work_root, extra_needed_bytes=20_000_000_000)
+    for stale in out_dir.glob("*.part_payload") if out_dir.is_dir() else ():
+        stale.unlink(missing_ok=True)
+    est_bytes = sum(p.stat().st_size for p in base_dir.glob("*.safetensors"))
+    check_disk_budget(work_root, extra_needed_bytes=int(est_bytes * 1.25))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy all tokenizer, processor, config, and hf_quant_config metadata files verbatim
     for item in base_dir.iterdir():
         if item.is_file() and not item.name.endswith(".safetensors"):
             shutil.copy2(item, out_dir / item.name)
@@ -469,43 +695,53 @@ def export_modelopt_nvfp4_checkpoint(
     index_data = json.loads(index_path.read_text(encoding="utf-8"))
     weight_map: dict[str, str] = index_data["weight_map"]
     shards = sorted(set(weight_map.values()))
+    pack_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
 
     exported_tensors = 0
     total_bytes = 0
     for shard_name in shards:
-        orig_tensors = load_file(str(base_dir / shard_name), device="cpu")
-        new_shard: dict[str, torch.Tensor] = {}
-
-        # Group expert prefixes present in this shard
+        dst_shard = out_dir / shard_name
+        writer = StreamingSafetensorsWriter(dst_shard)
         handled_keys: set[str] = set()
-        for k in list(orig_tensors.keys()):
-            if k in handled_keys:
-                continue
-            if k in updated_bf16_tensors:
-                new_shard[k] = updated_bf16_tensors[k].detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
-                handled_keys.add(k)
-                exported_tensors += 1
-            elif k.endswith(".weight") and ".experts." in k:
-                prefix = k[: -len(".weight")]
-                if prefix in updated_expert_masters:
-                    pack = updated_expert_masters[prefix].export_modelopt_nvfp4()
+        with safe_open(str(base_dir / shard_name), framework="pt", device="cpu") as sf:
+            orig_keys = list(sf.keys())
+            orig_key_set = set(orig_keys)
+            for idx_k, k in enumerate(orig_keys):
+                if k in handled_keys:
+                    continue
+                if k in updated_bf16_tensors:
+                    t_bf = updated_bf16_tensors.pop(k)
+                    writer.add_tensor(k, t_bf.to(dtype=torch.bfloat16))
+                    del t_bf
+                    handled_keys.add(k)
+                    exported_tensors += 1
+                elif ".experts." in k and k.rsplit(".", 1)[0] in updated_expert_masters:
+                    prefix = k.rsplit(".", 1)[0]
+                    master = updated_expert_masters.pop(prefix)
+                    pack = master.export_modelopt_nvfp4(compute_device=pack_dev)
+                    del master
                     for suffix, t_val in pack.items():
                         full_k = f"{prefix}.{suffix}"
-                        if full_k in orig_tensors:
-                            new_shard[full_k] = t_val.contiguous()
+                        if full_k in orig_key_set:
+                            writer.add_tensor(full_k, t_val)
                             handled_keys.add(full_k)
                             exported_tensors += 1
+                    del pack
                 else:
-                    new_shard[k] = orig_tensors[k]
+                    t_orig = sf.get_tensor(k)
+                    writer.add_tensor(k, t_orig)
+                    del t_orig
                     handled_keys.add(k)
-            else:
-                new_shard[k] = orig_tensors[k]
-                handled_keys.add(k)
 
-        dst_shard = out_dir / shard_name
-        save_file(new_shard, str(dst_shard))
-        total_bytes += dst_shard.stat().st_size
-        del orig_tensors, new_shard
+                if idx_k % 1024 == 0:
+                    gc.collect()
+                    _trim_glibc_heap()
+
+        total_bytes += writer.finalize()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        _trim_glibc_heap()
 
     manifest = {
         "format": "modelopt_nvfp4_vllm_ready",

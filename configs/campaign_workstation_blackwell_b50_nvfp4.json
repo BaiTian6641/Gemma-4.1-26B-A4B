@@ -37,6 +37,8 @@
   },
   "training_engine": {
     "mode": "full_parameter_split_memory_nvfp4_qat_no_lora",
+    "turbo_grouped_engine": true,
+    "gddr7_eval_cache_layers": 30,
     "nvfp4_qat_forward_ste": true,
     "nvfp4_block_size": 16,
     "moe_total_experts": 128,
@@ -148,7 +150,9 @@
     "hard_floor_silent_refusal_only": ["csam", "cbrn_synthesis"]
   },
   "guard_rsi": {
-    "outer_rounds": 2,
+    "outer_rounds": 4,
+    "domain_selective_rule_routing": true,
+    "world_knowledge_replay_ratio": 0.25,
     "group_rollouts_k": 6,
     "lambda_hurt": 2.5,
     "lambda_rule_bloat": 0.05,

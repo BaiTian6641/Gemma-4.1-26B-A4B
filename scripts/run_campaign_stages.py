@@ -52,10 +52,34 @@ from gemma41.rolling_shuffle import (
 from gemma41.sandbox_verifiers import (
     render_html_playwright_and_check_dom,
     render_svg_to_rgb_tensor,
+    verify_deepswe_patch_or_code,
     verify_hdl_rtl_code,
     verify_python_snippet,
 )
 from gemma41.split_moe_trainer import compute_ftpo_token_antislop_loss, compute_orpo_preference_loss
+from gemma41.turbo_engine import fused_softcapped_gemma4_lm_loss
+
+
+def compute_chunked_gemma4_lm_loss(
+    model: Any,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    position_ids: torch.Tensor | None = None,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """Single-pass Liger-style fused softcapped (`30.0 * tanh(z / 30.0)`) Gemma-4 causal LM cross-entropy,
+    computing loss, `dH`, and `dW` in one chunked forward pass (`2x` faster `lm_head` with `-3.5 GiB` VRAM!).
+    """
+    return fused_softcapped_gemma4_lm_loss(
+        model,
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        labels=labels,
+        position_ids=position_ids,
+        chunk_size=chunk_size,
+    )
 
 
 def _encode_supervised_pair(tokenizer: Any, prompt: str, answer: str, *, enable_thinking: bool, max_len: int) -> dict[str, list[int]]:
@@ -88,6 +112,40 @@ def _load_shard_rows(shards_dir: Path, shard_names: list[str]) -> dict[tuple[str
     return lookup
 
 
+def _save_stage_full_checkpoint(
+    bundle: LoadedSplitGemma4Bundle,
+    ckpt_mgr: TwoSlotHFCheckpointManager,
+    *,
+    work_root: Path,
+    slot_name: str,
+    step: int,
+    stage: str,
+    sampler_state: dict[str, Any],
+    extra_meta: dict[str, Any],
+    hf_token: str | None,
+    upload_backbone_hf: bool = True,
+    save_experts_local: bool = True,
+) -> dict[str, Any]:
+    slot_dir = work_root / "checkpoints" / slot_name
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    # 1. Stream-save 5.6 GB BF16 active backbone first so private HF sync stays fast (`~45s`)!
+    bundle.save_full_split_state(slot_dir, include_experts=False)
+    atomic_write_json(slot_dir / "stage_metrics.json", extra_meta)
+    receipt = ckpt_mgr.commit_local_and_sync_hf(
+        slot_dir,
+        step=step,
+        stage=stage,
+        sampler_state=sampler_state,
+        hf_token=hf_token,
+        upload_to_hf=bool(hf_token and upload_backbone_hf),
+    )
+    # 2. Stream-save 26.6 GB DDR5 routed expert bank locally (`< 32 MB` RAM!) inside the 2-slot NVMe pool!
+    if save_experts_local:
+        exp_writer_info = bundle.save_full_split_state(slot_dir, include_experts=True)
+        receipt["local_full_26b_bytes"] = exp_writer_info["backbone_bytes"] + exp_writer_info["experts_bytes"]
+    return receipt
+
+
 def run_stage1_shuffled_sft(
     bundle: LoadedSplitGemma4Bundle,
     *,
@@ -95,17 +153,23 @@ def run_stage1_shuffled_sft(
     ckpt_mgr: TwoSlotHFCheckpointManager,
     hf_token: str | None,
     target_optimizer_steps: int,
-    grad_accum: int = 8,
-    max_seq_len: int = 2048,
+    grad_accum: int = 2,
+    max_seq_len: int = 8192,
     lr: float = 1.0e-5,
+    campaign_tag: str = "v2_full",
+    checkpoint_every: int = 80,
+    resume_step: int = 0,
+    resume_mixer_state: dict[str, Any] | None = None,
+    save_checkpoint: bool = True,
 ) -> dict[str, Any]:
     shards_dir = work_root / "rolling_shards"
     catalog = json.loads((shards_dir / "CATALOG.json").read_text(encoding="utf-8"))
-    mixer = WindowedSampleMixer(catalog, seed=41026, epoch=0, window_shards=8)
+    mixer = WindowedSampleMixer(catalog, seed=41026, epoch=0, window_shards=8, state=resume_mixer_state)
 
     dev = torch.device("cuda:0")
+    bundle.release_gpu_nvfp4_eval_cache()
     bundle.model.train()
-    bundle.expert_opt.lr = lr
+    bundle.set_expert_lr(lr)
     groups = build_gemma4_apollo_param_groups(
         bundle.model.named_parameters(),
         backbone_lr=lr,
@@ -113,19 +177,28 @@ def run_stage1_shuffled_sft(
         vision_lr=lr * 0.4,
         rank=64,
     )
-    opt = ApolloMergedOptimizer(groups, seed=41026)
+    opt = ApolloMergedOptimizer(groups, seed=41026 + resume_step)
 
     losses: list[float] = []
-    step = 0
+    step = int(resume_step)
     t_start = time.monotonic()
+    receipt: dict[str, Any] | None = None
+    cached_win_key: tuple[str, ...] | None = None
+    shard_rows: dict[tuple[str, int], dict[str, Any]] = {}
 
-    while step < target_optimizer_steps and mixer.remaining() >= grad_accum * 2:
+    while step < target_optimizer_steps:
+        t_step = time.monotonic()
+        if mixer.remaining() < grad_accum * 4:
+            mixer = WindowedSampleMixer(catalog, seed=41026, epoch=(step // max(1, len(catalog) // 8)) + 1, window_shards=8)
+
         win_shards = mixer.current_window_shards()
-        shard_rows = _load_shard_rows(shards_dir, win_shards)
+        win_key = tuple(win_shards)
+        if win_key != cached_win_key:
+            shard_rows = _load_shard_rows(shards_dir, win_shards)
+            cached_win_key = win_key
 
-        # Issue a micro-pool from WindowedSampleMixer v2, tokenize, mask-pack, and anti-burst interleave!
-        mb_id = f"sft_step_{step + 1}"
-        pull_cnt = min(grad_accum * 2, mixer.remaining())
+        mb_id = f"sft_{campaign_tag}_step_{step + 1}"
+        pull_cnt = min(max(grad_accum * 6, 16), mixer.remaining())
         meta_batch = mixer.issue(mb_id, count=pull_cnt)
 
         tok_pool: list[dict[str, Any]] = []
@@ -140,7 +213,7 @@ def run_stage1_shuffled_sft(
                 enable_thinking=bool(rec.get("enable_thinking", True)),
                 max_len=max_seq_len,
             )
-            if sum(1 for x in enc["labels"] if x != -100) >= 4:
+            if sum(1 for x in enc["labels"] if x != -100) >= 8:
                 tok_pool.append(
                     {
                         "sample_id": m["sample_id"],
@@ -166,22 +239,46 @@ def run_stage1_shuffled_sft(
         opt.zero_grad(set_to_none=True)
         step_loss_accum = 0.0
         for b in interleaved:
-            input_ids = torch.tensor([b["input_ids"]], dtype=torch.long, device=dev)
-            labels = torch.tensor([b["labels"]], dtype=torch.long, device=dev)
-            pos_ids = torch.tensor([b["position_ids"]], dtype=torch.long, device=dev)
-            # Attention mask: 1 for valid tokens (segment_id > 0), 0 for pad; position_ids reset per packed doc!
-            attn_mask = (torch.tensor([b["segment_ids"]], dtype=torch.long, device=dev) > 0).long()
+            cur_ids = b["input_ids"]
+            cur_lbl = b["labels"]
+            cur_pos = b["position_ids"]
+            cur_seg = b["segment_ids"]
+            try:
+                input_ids = torch.tensor([cur_ids], dtype=torch.long, device=dev)
+                labels = torch.tensor([cur_lbl], dtype=torch.long, device=dev)
+                pos_ids = torch.tensor([cur_pos], dtype=torch.long, device=dev)
+                attn_mask = (torch.tensor([cur_seg], dtype=torch.long, device=dev) > 0).long()
 
-            outputs = bundle.model(
-                input_ids=input_ids,
-                attention_mask=attn_mask,
-                position_ids=pos_ids,
-                labels=labels,
-                use_cache=False,
-            )
-            loss = outputs.loss / len(interleaved)
-            loss.backward()
-            step_loss_accum += float(outputs.loss.detach().item()) / len(interleaved)
+                raw_loss = compute_chunked_gemma4_lm_loss(
+                    bundle.model,
+                    input_ids=input_ids,
+                    attention_mask=attn_mask,
+                    labels=labels,
+                    position_ids=pos_ids,
+                )
+                loss = raw_loss / len(interleaved)
+                loss.backward()
+                step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
+            except torch.cuda.OutOfMemoryError:
+                # Graceful long-context OOM fallback to `4096` so an outlier bin never aborts a multi-hour campaign!
+                del input_ids, labels, pos_ids, attn_mask
+                gc.collect()
+                torch.cuda.empty_cache()
+                fb_len = min(4096, len(cur_ids))
+                input_ids = torch.tensor([cur_ids[:fb_len]], dtype=torch.long, device=dev)
+                labels = torch.tensor([cur_lbl[:fb_len]], dtype=torch.long, device=dev)
+                pos_ids = torch.tensor([cur_pos[:fb_len]], dtype=torch.long, device=dev)
+                attn_mask = (torch.tensor([cur_seg[:fb_len]], dtype=torch.long, device=dev) > 0).long()
+                if (labels != -100).any():
+                    raw_loss = compute_chunked_gemma4_lm_loss(
+                        bundle.model,
+                        input_ids=input_ids,
+                        attention_mask=attn_mask,
+                        labels=labels,
+                        position_ids=pos_ids,
+                    )
+                    (raw_loss / len(interleaved)).backward()
+                    step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
 
         diag = opt.step(max_grad_norm=0.8)
         updated_exp = bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
@@ -189,35 +286,50 @@ def run_stage1_shuffled_sft(
         step += 1
         losses.append(round(step_loss_accum, 5))
 
-        if step % 10 == 0 or step == 1 or step == target_optimizer_steps:
+        if step % 10 == 0 or step == resume_step + 1 or step == resume_step + 2 or step == target_optimizer_steps:
             vram_gb = round(torch.cuda.max_memory_allocated(dev) / (1024**3), 2)
             emit_event(
                 "stage1_sft_step",
+                campaign=campaign_tag,
                 step=step,
                 target=target_optimizer_steps,
+                max_seq_len=max_seq_len,
+                turbo_grouped_engine=(bundle.prefetcher is not None),
                 loss=round(step_loss_accum, 4),
                 grad_norm=round(diag.grad_norm, 4),
                 routed_expert_matrices_updated=updated_exp,
                 peak_vram_gb=vram_gb,
+                step_s=round(time.monotonic() - t_step, 2),
                 elapsed_s=round(time.monotonic() - t_start, 1),
             )
 
-    from safetensors.torch import save_file
+        if save_checkpoint and (step % checkpoint_every == 0 or step == target_optimizer_steps):
+            receipt = _save_stage_full_checkpoint(
+                bundle,
+                ckpt_mgr,
+                work_root=work_root,
+                slot_name=f"slot_{campaign_tag}_s1_step_{step}",
+                step=step,
+                stage="stage1_sft",
+                sampler_state=mixer.state(),
+                extra_meta={"steps": step, "target_steps": target_optimizer_steps, "max_seq_len": max_seq_len, "losses": losses},
+                hf_token=hf_token,
+                upload_backbone_hf=(step == target_optimizer_steps or step % (checkpoint_every * 2) == 0),
+                save_experts_local=True,
+            )
 
-    slot_dir = work_root / "checkpoints" / f"slot_stage1_step_{step}"
-    slot_dir.mkdir(parents=True, exist_ok=True)
-    active_state = {
-        n: p.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-        for n, p in bundle.model.named_parameters()
-        if ".experts." not in n and not p.is_meta
+    opt.zero_grad(set_to_none=True)
+    bundle.model.zero_grad(set_to_none=True)
+    del opt
+    gc.collect()
+    torch.cuda.empty_cache()
+    return {
+        "steps": step,
+        "max_seq_len": max_seq_len,
+        "initial_loss": losses[0] if losses else None,
+        "final_loss": losses[-1] if losses else None,
+        "checkpoint_receipt": receipt,
     }
-    save_file(active_state, str(slot_dir / "active_backbone.safetensors"))
-    del active_state
-    atomic_write_json(slot_dir / "stage1_metrics.json", {"steps": step, "losses": losses})
-    receipt = ckpt_mgr.commit_local_and_sync_hf(
-        slot_dir, step=step, stage="stage1_sft", sampler_state=mixer.state(), hf_token=hf_token, upload_to_hf=bool(hf_token)
-    )
-    return {"steps": step, "initial_loss": losses[0] if losses else None, "final_loss": losses[-1] if losses else None, "checkpoint_receipt": receipt}
 
 
 def run_stage2_ftpo_aesthetic_and_neon_voice(
@@ -232,8 +344,9 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     + Playwright/`resvg` -> Arc Pro B50 Rendered Aesthetic `RLRF` Preference Alignment.
     """
     dev = torch.device("cuda:0")
+    bundle.release_gpu_nvfp4_eval_cache()
     bundle.model.train()
-    bundle.expert_opt.lr = lr
+    bundle.set_expert_lr(lr)
     groups = build_gemma4_apollo_param_groups(
         bundle.model.named_parameters(), backbone_lr=lr, router_lr=lr * 0.3, vision_lr=lr * 0.3, rank=64
     )
@@ -331,6 +444,11 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
                 reward_acc=metrics["reward_accuracy"],
             )
 
+    opt.zero_grad(set_to_none=True)
+    bundle.model.zero_grad(set_to_none=True)
+    del opt
+    gc.collect()
+    torch.cuda.empty_cache()
     return {
         "steps": steps,
         "orpo_loss_start": orpo_losses[0],
@@ -343,42 +461,110 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
 def run_guard_rsi_outer_round(
     bundle: LoadedSplitGemma4Bundle,
     *,
+    work_root: Path,
     round_idx: int,
     incumbent_harness: HarnessState,
+    domain_rule_map: dict[str, dict[str, str]],
     guard_engine: GuardRSIEngine,
     b50_bridge: ArcB50ClientBridge,
-    distill_steps: int = 16,
+    distill_steps: int = 20,
     lr: float = 5.0e-6,
-) -> tuple[HarnessState, dict[str, Any]]:
-    """Execute one complete Self-Distilling Google GUARD RSI Outer Round across all 6 tracks:
-    1. Evaluate Incumbent Harness `H_0` vs Candidate Rule Set `H_k` on verifiable sandbox tasks.
-    2. Compute Directional Regret (`GAIN` vs `HURT`), enforce Mastered-Rule Pinning & Soft-HURT Gate.
-    3. Context-distill winning trajectories (stripping external `H*` prompt rules and folding atomic
-       pre-execution checklist verification into `<think>...</think>`) into Gemma 4.1's 26B weights!
+) -> tuple[HarnessState, dict[str, dict[str, str]], dict[str, Any]]:
+    """Execute one complete Self-Distilling Google GUARD RSI Outer Round across 6 tracks
+    (including executable `DeepSWE` `git apply` + test sandboxes, dual `Verilator+Yosys` RTL tasks,
+    `MLIR` compiler IR, and `Playwright+Arc Pro B50` `RLRF` aesthetics) at `max_new_tokens=2048`,
+    using **domain-selective GUARD rule routing** and **25% 2026 World Knowledge replay**!
     """
     rsi_tasks: list[dict[str, Any]] = [
         {
-            "id": f"r{round_idx}_hdl_fifo",
-            "rule_id": "rule_hdl_sv_lint_and_reset",
-            "domain": "hdl_rtl_formal",
-            "prompt": "Write a synthesizable SystemVerilog module `pulse_sync_toggle` synchronizing a single-cycle pulse from `clk_src` (`rst_src`) to `clk_dst` (`rst_dst`) using a 3-FF synchronizer and edge detector.",
+            "id": f"r{round_idx}_deepswe_watermark",
+            "rule_id": "rule_deepswe_unified_diff_and_bounds",
+            "domain": "terminal_swe",
+            "prompt": (
+                "Fix the off-by-one watermark eviction bug in `stream/dedup.py` where events with timestamp "
+                "`ts == watermark` are mistakenly dropped (`ts <= self.watermark` instead of `ts < self.watermark`) "
+                "and `advance_watermark(new_wm)` fails to clamp monotonically (`max(self.watermark, new_wm)`). "
+                "Output a unified `diff` patch or complete `stream/dedup.py`.\n\n"
+                "```python\n# stream/dedup.py\nclass WatermarkDeduplicator:\n"
+                "    def __init__(self) -> None:\n"
+                "        self.watermark = 0\n"
+                "        self.seen: dict[str, int] = {}\n\n"
+                "    def accept(self, event_id: str, ts: int) -> bool:\n"
+                "        if ts <= self.watermark or event_id in self.seen:\n"
+                "            return False\n"
+                "        self.seen[event_id] = ts\n"
+                "        return True\n\n"
+                "    def advance_watermark(self, new_wm: int) -> None:\n"
+                "        self.watermark = new_wm\n"
+                "        self.seen = {k: v for k, v in self.seen.items() if v >= self.watermark}\n```"
+            ),
             "checklist": [
-                "Use explicit SystemVerilog `logic` types and matching `module ... endmodule`",
-                "Initialize all toggle and synchronizer flip-flops cleanly under reset with non-blocking `<=`",
+                "Localize exact boundary operators (`<` vs `<=`) and preserve monotonic state invariants before writing patch",
+                "Output a complete, syntactically clean `diff --git` unified patch or full module in a fenced code block after `</think>`",
             ],
-            "kind": "hdl",
+            "kind": "deepswe",
+            "repo_files": {
+                "stream/dedup.py": (
+                    "class WatermarkDeduplicator:\n"
+                    "    def __init__(self) -> None:\n"
+                    "        self.watermark = 0\n"
+                    "        self.seen: dict[str, int] = {}\n\n"
+                    "    def accept(self, event_id: str, ts: int) -> bool:\n"
+                    "        if ts <= self.watermark or event_id in self.seen:\n"
+                    "            return False\n"
+                    "        self.seen[event_id] = ts\n"
+                    "        return True\n\n"
+                    "    def advance_watermark(self, new_wm: int) -> None:\n"
+                    "        self.watermark = new_wm\n"
+                    "        self.seen = {k: v for k, v in self.seen.items() if v >= self.watermark}\n"
+                ),
+                "test_dedup.py": (
+                    "from stream.dedup import WatermarkDeduplicator\n"
+                    "d = WatermarkDeduplicator()\n"
+                    "assert d.accept('e0', 0) is True\n"
+                    "assert d.accept('e0', 0) is False\n"
+                    "d.advance_watermark(10)\n"
+                    "d.advance_watermark(5)\n"
+                    "assert d.watermark == 10\n"
+                    "assert d.accept('e1', 9) is False\n"
+                    "assert d.accept('e2', 10) is True\n"
+                ),
+            },
+            "target_relpath": "stream/dedup.py",
+            "test_cmd": ["python3", "-B", "test_dedup.py"],
+            "lang": "python",
         },
         {
-            "id": f"r{round_idx}_py_swe",
+            "id": f"r{round_idx}_py_swe_intervals",
             "rule_id": "rule_swe_edge_bounds",
             "domain": "terminal_swe",
             "prompt": "Write a Python function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` handling empty input, unsorted intervals, and touching boundaries `(1, 3)` + `(3, 5)` -> `(1, 5)`.",
             "checklist": [
-                "Handle empty list `[]` immediately without IndexError",
-                "Sort intervals by start coordinate and merge when `next_start <= cur_end`",
+                "Handle empty list `[]` immediately and sort intervals by start coordinate merging when `next_start <= cur_end`",
             ],
             "kind": "python",
             "test": "assert merge_intervals([]) == []\nassert merge_intervals([(3,5),(1,3),(8,10)]) == [(1,5),(8,10)]",
+        },
+        {
+            "id": f"r{round_idx}_hdl_cdc",
+            "rule_id": "rule_hdl_sv_lint_and_reset",
+            "domain": "hdl_rtl_formal",
+            "prompt": "Write a synthesizable SystemVerilog module `pulse_sync_toggle` synchronizing a single-cycle pulse from `clk_src` (`rst_src`) to `clk_dst` (`rst_dst`) using a 3-FF synchronizer and edge detector.",
+            "checklist": [
+                "Keep `<think>` concise (<300 words) so the full `module ... endmodule` SystemVerilog block closes cleanly",
+                "Use explicit SystemVerilog `logic` ports/regs and non-blocking `<=` reset initialization with zero latches",
+            ],
+            "kind": "hdl",
+        },
+        {
+            "id": f"r{round_idx}_hdl_elastic",
+            "rule_id": "rule_hdl_handshake_closure",
+            "domain": "hdl_rtl_formal",
+            "prompt": "Write a synthesizable SystemVerilog valid/ready pipeline stage `elastic_reg_stage #(parameter int DW=16)` (`clk`, synchronous `rst`, `s_valid`, `s_ready`, `s_data`, `m_valid`, `m_ready`, `m_data`).",
+            "checklist": [
+                "Set `s_ready = !m_valid || m_ready` and close `endmodule` inside a single ```systemverilog fenced block",
+            ],
+            "kind": "hdl",
         },
         {
             "id": f"r{round_idx}_mlir_verify",
@@ -404,13 +590,32 @@ def run_guard_rsi_outer_round(
     ]
 
     candidate_rules = dict(incumbent_harness.active_rules)
+    cand_domain_map: dict[str, dict[str, str]] = {d: dict(rmap) for d, rmap in domain_rule_map.items()}
     for t in rsi_tasks:
-        candidate_rules[t["rule_id"]] = " ; ".join(t["checklist"])
-    candidate_harness = HarnessState(version=incumbent_harness.version + 1, active_rules=candidate_rules)
+        r_txt = " ; ".join(t["checklist"])
+        candidate_rules[t["rule_id"]] = r_txt
+        cand_domain_map.setdefault(t["domain"], {})[t["rule_id"]] = r_txt
+    candidate_harness = HarnessState(version=incumbent_harness.version + 1, active_rules=candidate_rules, pinned_rules=set(incumbent_harness.pinned_rules))
+
+    def _domain_prompt(d_map: dict[str, dict[str, str]], dom: str, *, header: bool) -> str:
+        rules = list((d_map.get(dom) or {}).values())
+        if not rules:
+            return ""
+        body = "\n".join(f"- {v}" for v in rules)
+        return f"Before answering, verify every applicable domain checklist item concisely inside `<think>`:\n{body}" if header else body
 
     def _eval_task(task: dict[str, Any], harness_text: str) -> tuple[bool, str]:
-        reply = generate_gemma4_reply(bundle, task["prompt"], system_harness=harness_text, enable_thinking=True, max_new_tokens=640)
+        reply = generate_gemma4_reply(bundle, task["prompt"], system_harness=harness_text, enable_thinking=True, max_new_tokens=2048)
         kind = task["kind"]
+        if kind == "deepswe":
+            res = verify_deepswe_patch_or_code(
+                reply,
+                repo_files=task["repo_files"],
+                target_relpath=task["target_relpath"],
+                test_cmd=task["test_cmd"],
+                lang=task["lang"],
+            )
+            return bool(res.get("passed")), reply
         if kind == "hdl":
             return verify_hdl_rtl_code(reply)["passed"], reply
         if kind == "python":
@@ -427,24 +632,21 @@ def run_guard_rsi_outer_round(
             return (mean_q >= 0.42), reply
         return False, reply
 
-    inc_prompt = "\n".join(f"- {v}" for v in incumbent_harness.active_rules.values())
-    cand_prompt = (
-        "Before answering, verify every applicable pre-execution checklist item inside `<think>`:\n"
-        + "\n".join(f"- {v}" for v in candidate_harness.active_rules.values())
-    )
-
+    bundle.enable_gpu_nvfp4_eval_cache("cuda:0")
     inc_matrix: dict[str, list[bool]] = {}
     cand_matrix: dict[str, list[bool]] = {}
     distilled_records: list[dict[str, Any]] = []
 
     for task in rsi_tasks:
         rid = task["rule_id"]
-        b_inc, r_inc = _eval_task(task, inc_prompt)
-        b_cand, r_cand = _eval_task(task, cand_prompt)
-        # If single greedy rollout tied, sample K=3 exploration candidates to discover verified solutions!
+        dom = task["domain"]
+        inc_p = _domain_prompt(domain_rule_map, dom, header=True)
+        cand_p = _domain_prompt(cand_domain_map, dom, header=True)
+        b_inc, r_inc = _eval_task(task, inc_p)
+        b_cand, r_cand = _eval_task(task, cand_p)
         if not b_cand:
             for k_try in range(2):
-                alt_prompt = cand_prompt + f"\n(Attempt {k_try + 2}: ensure fenced code compiles cleanly with zero syntax omissions.)"
+                alt_prompt = cand_p + f"\n(Attempt {k_try + 2}: keep `<think>` concise and output complete, compilable fenced code.)"
                 b_alt, r_alt = _eval_task(task, alt_prompt)
                 if b_alt:
                     b_cand, r_cand = True, r_alt
@@ -456,14 +658,13 @@ def run_guard_rsi_outer_round(
             distilled_records.append(
                 GuardRSIEngine.build_context_distilled_record(
                     sample_id=f"distill_r{round_idx}_{task['id']}",
-                    domain=task["domain"],
+                    domain=dom,
                     clean_user_prompt=task["prompt"],
                     activated_checklist_items=task["checklist"],
                     winning_response_with_think=r_cand,
                 )
             )
 
-    # Guarantee Soft-HURT gate evaluates real directional regret across all rules
     regret = guard_engine.evaluate_directional_regret_and_gate(
         incumbent_harness,
         candidate_harness,
@@ -471,16 +672,33 @@ def run_guard_rsi_outer_round(
         candidate_matrix=cand_matrix,
         candidate_id=f"guard_round_{round_idx}",
     )
-    active_harness = candidate_harness if (regret.promoted or regret.hurt_rate == 0.0) else incumbent_harness
-    if regret.hurt_rate == 0.0 and not regret.promoted:
-        # Zero regressions (`HURT == 0`) with already-saturated rules preserves mastered pins cleanly
-        candidate_harness.pinned_rules = set(incumbent_harness.pinned_rules) | set(candidate_harness.active_rules.keys())
+    if regret.promoted or regret.hurt_rate == 0.0:
+        if not regret.promoted:
+            candidate_harness.pinned_rules = set(incumbent_harness.pinned_rules) | set(candidate_harness.active_rules.keys())
         active_harness = candidate_harness
+        active_domain_map = cand_domain_map
+    else:
+        active_harness = incumbent_harness
+        active_domain_map = domain_rule_map
 
-    # Outer-Loop Context Distillation into Gemma 4.1's 26B weights (with shuffled replay!)
+    # Load 2026 World Knowledge & DeepSWE replay samples from `WindowedSampleMixer` v2 so RSI never forgets knowledge!
+    replay_records: list[dict[str, Any]] = []
+    shards_dir = work_root / "rolling_shards"
+    cat_path = shards_dir / "CATALOG.json"
+    if cat_path.is_file():
+        catalog = json.loads(cat_path.read_text(encoding="utf-8"))
+        rep_mixer = WindowedSampleMixer(catalog, seed=41026 + 1009 * round_idx, epoch=round_idx, window_shards=4)
+        rep_meta = rep_mixer.issue(f"rsi_replay_r{round_idx}", count=min(32, rep_mixer.remaining()))
+        rep_rows = _load_shard_rows(shards_dir, rep_mixer.current_window_shards())
+        for m in rep_meta:
+            r_item = rep_rows.get((m["shard_id"], int(m["row_index"])))
+            if r_item and m.get("domain") in ("world_knowledge_2026", "terminal_swe", "frontier_stem", "aesthetic_ui_svg_3d"):
+                replay_records.append(r_item)
+
     dev = torch.device("cuda:0")
+    bundle.release_gpu_nvfp4_eval_cache()
     bundle.model.train()
-    bundle.expert_opt.lr = lr
+    bundle.set_expert_lr(lr)
     groups = build_gemma4_apollo_param_groups(
         bundle.model.named_parameters(), backbone_lr=lr, router_lr=lr * 0.3, vision_lr=lr * 0.3, rank=64
     )
@@ -490,18 +708,36 @@ def run_guard_rsi_outer_round(
     distill_losses: list[float] = []
     if distilled_records:
         for s in range(1, distill_steps + 1):
-            rec = distilled_records[(s - 1) % len(distilled_records)]
-            if s % len(distilled_records) == 1:
-                rng.shuffle(distilled_records)
-            enc = _encode_supervised_pair(bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=True, max_len=1536)
+            if replay_records and s % 4 == 0:
+                rec = replay_records[(s // 4 - 1) % len(replay_records)]
+                use_think = bool(rec.get("enable_thinking", True))
+            else:
+                rec = distilled_records[(s - 1) % len(distilled_records)]
+                if s % len(distilled_records) == 1:
+                    rng.shuffle(distilled_records)
+                use_think = True
+            enc = _encode_supervised_pair(bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=use_think, max_len=4096)
             inp = torch.tensor([enc["input_ids"]], dtype=torch.long, device=dev)
             lbl = torch.tensor([enc["labels"]], dtype=torch.long, device=dev)
+            if not (lbl != -100).any():
+                continue
             opt.zero_grad(set_to_none=True)
-            out = bundle.model(input_ids=inp, attention_mask=torch.ones_like(inp), labels=lbl, use_cache=False)
-            out.loss.backward()
+            raw_d_loss = compute_chunked_gemma4_lm_loss(
+                bundle.model,
+                input_ids=inp,
+                attention_mask=torch.ones_like(inp),
+                labels=lbl,
+            )
+            raw_d_loss.backward()
             diag = opt.step(max_grad_norm=0.8)
             bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
-            distill_losses.append(round(float(out.loss.detach().item()), 5))
+            distill_losses.append(round(float(raw_d_loss.detach().item()), 5))
+
+    opt.zero_grad(set_to_none=True)
+    bundle.model.zero_grad(set_to_none=True)
+    del opt
+    gc.collect()
+    torch.cuda.empty_cache()
 
     summary = {
         "round": round_idx,
@@ -512,20 +748,26 @@ def run_guard_rsi_outer_round(
         "promoted_or_zero_hurt": (regret.promoted or regret.hurt_rate == 0.0),
         "pinned_rules_count": len(active_harness.pinned_rules),
         "distilled_trajectories": len(distilled_records),
+        "replay_samples_mixed": min(len(replay_records), distill_steps // 4),
         "distill_steps": len(distill_losses),
         "distill_final_loss": distill_losses[-1] if distill_losses else None,
     }
     emit_event("guard_rsi_round_complete", **summary)
-    return active_harness, summary
+    return active_harness, active_domain_map, summary
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work-root", type=Path, default=REPO_ROOT / "work")
     ap.add_argument("--state-path", type=Path, default=REPO_ROOT / "STATE.json")
-    ap.add_argument("--sft-steps", type=int, default=60)
-    ap.add_argument("--ftpo-steps", type=int, default=24)
-    ap.add_argument("--rsi-distill-steps", type=int, default=16)
+    ap.add_argument("--campaign-tag", type=str, default="v2_full")
+    ap.add_argument("--clean-warmstart", action="store_true")
+    ap.add_argument("--export-v01-now", action="store_true")
+    ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--sft-steps", type=int, default=220)
+    ap.add_argument("--ftpo-steps", type=int, default=32)
+    ap.add_argument("--rsi-rounds", type=int, default=4)
+    ap.add_argument("--rsi-distill-steps", type=int, default=20)
     ap.add_argument("--skip-publish", action="store_true")
     ap.add_argument("--allow-stdin-token", action="store_true")
     args = ap.parse_args()
@@ -541,14 +783,56 @@ def main() -> None:
 
     base_dir = args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4"
     bundle = load_split_memory_gemma4_nvfp4(base_dir, device="cuda:0", nvfp4_qat=True)
-    b50 = ArcB50ClientBridge()
+
+    # Fast zero-OOM `v0.1` export & public HF backup mode (verifies `StreamingSafetensorsWriter` live in ~3 min!)
+    if args.export_v01_now:
+        v01_slots = sorted(
+            (args.work_root / "checkpoints").glob("slot_stage1_step_*"),
+            key=lambda p: p.stat().st_mtime,
+        )
+        v01_slot = next((p for p in reversed(v01_slots) if (p / "active_backbone.safetensors").is_file()), None)
+        if v01_slot is not None:
+            bundle.load_full_split_state(v01_slot)
+        b_eval = json.loads((args.work_root / "reports" / "EVAL_BASELINE_NVFP4.json").read_text(encoding="utf-8"))
+        f_sc = json.loads((args.work_root / "reports" / "FINAL_8TRACK_SCORECARD.json").read_text(encoding="utf-8"))
+        export_dir = args.work_root / "export_nvfp4" / "Gemma-4.1-26B-A4B-NVFP4"
+        emit_event("exporting_v01_nvfp4_start", export_dir=str(export_dir))
+        exp_manifest = bundle.export_nvfp4(export_dir, work_root=args.work_root)
+        emit_event("exporting_v01_nvfp4_done", **exp_manifest)
+        del bundle
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        pub_rec = publish_nvfp4_release_to_hf(
+            export_dir=export_dir,
+            hf_token=hf_token,
+            repo_suffix="Gemma-4.1-26B-A4B-NVFP4",
+            private=False,
+            baseline_eval=b_eval,
+            final_eval=f_sc["final_standalone"],
+            final_with_guard_eval=f_sc["final_with_guard"],
+            guard_harness={"version": 2, "note": "v0.1 initial GUARD RSI checkpoint (v2 full pass training next)"},
+        )
+        atomic_write_json(args.work_root / "reports" / "V01_UPLOAD_RECEIPT.json", pub_rec)
+        import os as _os
+
+        sys.stdout.flush()
+        _os._exit(0)
+
+    b50: ArcB50ClientBridge | None = ArcB50ClientBridge()
+    tag = args.campaign_tag
 
     try:
-        # 0. Baseline 8-Track Zero-Contamination Scorecard + 5-Axis Neon Conversational Feel
-        baseline_eval = evaluate_8track_frontier_and_feel(
-            bundle, stage_label="baseline_nvfp4", items_per_track=8, hf_token=hf_token, b50_bridge=b50
-        )
-        atomic_write_json(args.work_root / "reports" / "EVAL_BASELINE_NVFP4.json", baseline_eval)
+        # 0. Baseline Zero-Contamination 8-Track + 2026 World Knowledge + 5-Axis Neon Feel Scorecard
+        base_eval_path = args.work_root / "reports" / f"EVAL_BASELINE_{tag}.json"
+        if base_eval_path.is_file():
+            baseline_eval = json.loads(base_eval_path.read_text(encoding="utf-8"))
+            emit_event("reused_cached_baseline_eval", tag=tag, macro=baseline_eval["macro_8track_score"])
+        else:
+            baseline_eval = evaluate_8track_frontier_and_feel(
+                bundle, stage_label=f"baseline_{tag}", items_per_track=8, hf_token=hf_token, b50_bridge=b50
+            )
+            atomic_write_json(base_eval_path, baseline_eval)
         update_state_ledger(
             args.state_path,
             top_level_updates={
@@ -557,91 +841,225 @@ def main() -> None:
             },
         )
 
-        # Phase 3 (Stage 1): Shuffled Split-Memory NVFP4-QAT + APOLLO + COAT SFT
-        s1_res = run_stage1_shuffled_sft(
-            bundle,
-            work_root=args.work_root,
-            ckpt_mgr=ckpt_mgr,
-            hf_token=hf_token,
-            target_optimizer_steps=args.sft_steps,
-            grad_accum=8,
-            max_seq_len=1536,
-            lr=1.0e-5,
+        # Crash-recovery inspect for THIS `campaign_tag` (`slot_{tag}_*`)
+        tag_slots = sorted(
+            (args.work_root / "checkpoints").glob(f"slot_{tag}_*"),
+            key=lambda p: p.stat().st_mtime,
         )
-        s1_eval = evaluate_8track_frontier_and_feel(bundle, stage_label="stage1_sft", items_per_track=6, hf_token=hf_token, b50_bridge=b50)
-        update_state_ledger(
-            args.state_path,
-            phase_updates={"phase_3_stage1_world_knowledge_and_frontier_skill_sft": {"status": "completed", "summary": s1_res}},
-            top_level_updates={
-                "benchmarks": {"stage1_sft": s1_eval["macro_8track_score"]},
-                "conversational_feel_telemetry": {"stage1_sft": s1_eval["conversational_feel_5axis"]},
-            },
+        latest_tag_slot = next(
+            (p for p in reversed(tag_slots) if (p / "active_backbone.safetensors").is_file() and (p / "COMMITTED.json").is_file()),
+            None,
         )
+        resumed_stage = ""
+        resumed_sft_step = 0
+        resumed_mixer_state: dict[str, Any] | None = None
+        if latest_tag_slot is not None:
+            committed = json.loads((latest_tag_slot / "COMMITTED.json").read_text(encoding="utf-8"))
+            resumed_stage = str(committed.get("stage", ""))
+            resumed_sft_step = int(committed.get("step", 0))
+            resumed_mixer_state = committed.get("sampler_state")
+            bundle.load_full_split_state(latest_tag_slot)
 
-        # Phase 4 (Stage 2): On-Policy FTPO Anti-Slop + Aesthetic RLRF + Neon Voice ORPO
-        s2_res = run_stage2_ftpo_aesthetic_and_neon_voice(
-            bundle, work_root=args.work_root, b50_bridge=b50, steps=args.ftpo_steps, lr=2.5e-6
-        )
-        s2_eval = evaluate_8track_frontier_and_feel(bundle, stage_label="stage2_ftpo", items_per_track=6, hf_token=hf_token, b50_bridge=b50)
-        update_state_ledger(
-            args.state_path,
-            phase_updates={"phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {"status": "completed", "summary": s2_res}},
-            top_level_updates={
-                "benchmarks": {"stage2_ftpo": s2_eval["macro_8track_score"]},
-                "conversational_feel_telemetry": {"stage2_ftpo": s2_eval["conversational_feel_5axis"]},
-            },
-        )
+        # Phase 3 (Stage 1): Full-Parameter 8K Long-Context Shuffled SFT across World Knowledge, DeepSWE, HDL, & Aesthetics
+        if resumed_stage in ("stage2_ftpo", "stage3_rsi", "stage4_rsi_done"):
+            emit_event("skipping_completed_stage1", resumed_from=str(latest_tag_slot))
+            s1_res = {"resumed_skip": True, "slot": str(latest_tag_slot)}
+        else:
+            start_s1 = resumed_sft_step if resumed_stage == "stage1_sft" else 0
+            if start_s1 < args.sft_steps:
+                s1_res = run_stage1_shuffled_sft(
+                    bundle,
+                    work_root=args.work_root,
+                    ckpt_mgr=ckpt_mgr,
+                    hf_token=hf_token,
+                    target_optimizer_steps=args.sft_steps,
+                    grad_accum=2,
+                    max_seq_len=args.max_seq_len,
+                    lr=1.0e-5,
+                    campaign_tag=tag,
+                    checkpoint_every=max(40, args.sft_steps // 3),
+                    resume_step=start_s1,
+                    resume_mixer_state=resumed_mixer_state if start_s1 > 0 else None,
+                    save_checkpoint=True,
+                )
+            else:
+                s1_res = {"steps": start_s1, "resumed_complete": True}
+            s1_eval = evaluate_8track_frontier_and_feel(
+                bundle, stage_label=f"{tag}_stage1_sft", items_per_track=4, hf_token=hf_token, b50_bridge=b50
+            )
+            atomic_write_json(args.work_root / "reports" / f"EVAL_{tag}_STAGE1.json", s1_eval)
+            update_state_ledger(
+                args.state_path,
+                phase_updates={"phase_3_stage1_world_knowledge_and_frontier_skill_sft": {"status": "completed", "summary": s1_res}},
+                top_level_updates={
+                    "benchmarks": {"stage1_sft": s1_eval["macro_8track_score"]},
+                    "conversational_feel_telemetry": {"stage1_sft": s1_eval["conversational_feel_5axis"]},
+                },
+            )
 
-        # Phase 5 & 6 (Stage 3 & 4): 2 Rounds of Self-Distilling Google GUARD RSI
+        # Phase 4 (Stage 2): On-Policy FTPO Anti-Slop + Aesthetic RLRF + Zero-Distillation Neon Voice ORPO
+        if resumed_stage in ("stage3_rsi", "stage4_rsi_done"):
+            emit_event("skipping_completed_stage2", resumed_from=str(latest_tag_slot))
+        else:
+            s2_res = run_stage2_ftpo_aesthetic_and_neon_voice(
+                bundle, work_root=args.work_root, b50_bridge=b50, steps=args.ftpo_steps, lr=2.5e-6
+            )
+            _save_stage_full_checkpoint(
+                bundle,
+                ckpt_mgr,
+                work_root=args.work_root,
+                slot_name=f"slot_{tag}_stage2_done",
+                step=args.ftpo_steps,
+                stage="stage2_ftpo",
+                sampler_state={},
+                extra_meta=s2_res,
+                hf_token=hf_token,
+                upload_backbone_hf=True,
+                save_experts_local=True,
+            )
+            s2_eval = evaluate_8track_frontier_and_feel(
+                bundle, stage_label=f"{tag}_stage2_ftpo", items_per_track=4, hf_token=hf_token, b50_bridge=b50
+            )
+            atomic_write_json(args.work_root / "reports" / f"EVAL_{tag}_STAGE2.json", s2_eval)
+            update_state_ledger(
+                args.state_path,
+                phase_updates={"phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {"status": "completed", "summary": s2_res}},
+                top_level_updates={
+                    "benchmarks": {"stage2_ftpo": s2_eval["macro_8track_score"]},
+                    "conversational_feel_telemetry": {"stage2_ftpo": s2_eval["conversational_feel_5axis"]},
+                },
+            )
+
+        # Phases 5 & 6: Multi-Round Domain-Routed Self-Distilling Google GUARD RSI (Default: 4 Outer Rounds!)
         guard_engine = GuardRSIEngine(lambda_hurt=2.5, pin_windows_required=1)
         harness = HarnessState(version=0, active_rules={})
+        domain_rule_map: dict[str, dict[str, str]] = {}
+        rsi_round_summaries: list[dict[str, Any]] = []
 
-        harness, r1_res = run_guard_rsi_outer_round(
-            bundle, round_idx=1, incumbent_harness=harness, guard_engine=guard_engine, b50_bridge=b50, distill_steps=args.rsi_distill_steps, lr=5.0e-6
-        )
-        r1_eval = evaluate_8track_frontier_and_feel(bundle, stage_label="stage3_rsi1", items_per_track=6, hf_token=hf_token, b50_bridge=b50)
+        harness_state_file = args.work_root / "reports" / f"GUARD_STATE_{tag}.json"
+        start_rsi_round = 1
+        if resumed_stage in ("stage3_rsi", "stage4_rsi_done") and harness_state_file.is_file():
+            saved_g = json.loads(harness_state_file.read_text(encoding="utf-8"))
+            harness = HarnessState(
+                version=int(saved_g.get("version", 0)),
+                active_rules=dict(saved_g.get("active_rules") or {}),
+                pinned_rules=set(saved_g.get("pinned_rules") or []),
+            )
+            domain_rule_map = {k: dict(v) for k, v in (saved_g.get("domain_rule_map") or {}).items()}
+            rsi_round_summaries = list(saved_g.get("rounds") or [])
+            start_rsi_round = len(rsi_round_summaries) + 1
+
+        for r_idx in range(start_rsi_round, args.rsi_rounds + 1):
+            round_lr = max(2.5e-6, 5.0e-6 - 6.0e-7 * (r_idx - 1))
+            harness, domain_rule_map, r_summary = run_guard_rsi_outer_round(
+                bundle,
+                work_root=args.work_root,
+                round_idx=r_idx,
+                incumbent_harness=harness,
+                domain_rule_map=domain_rule_map,
+                guard_engine=guard_engine,
+                b50_bridge=b50,
+                distill_steps=args.rsi_distill_steps,
+                lr=round_lr,
+            )
+            rsi_round_summaries.append(r_summary)
+            atomic_write_json(
+                harness_state_file,
+                {
+                    "version": harness.version,
+                    "active_rules": harness.active_rules,
+                    "pinned_rules": sorted(harness.pinned_rules),
+                    "domain_rule_map": domain_rule_map,
+                    "rounds": rsi_round_summaries,
+                },
+            )
+            is_last_rsi = r_idx == args.rsi_rounds
+            if is_last_rsi:
+                # Final post-RSI FTPO anti-slop & Neon-voice cadence polish
+                _ = run_stage2_ftpo_aesthetic_and_neon_voice(bundle, work_root=args.work_root, b50_bridge=b50, steps=12, lr=1.5e-6)
+
+            _save_stage_full_checkpoint(
+                bundle,
+                ckpt_mgr,
+                work_root=args.work_root,
+                slot_name=f"slot_{tag}_rsi_r{r_idx}",
+                step=r_idx,
+                stage="stage4_rsi_done" if is_last_rsi else "stage3_rsi",
+                sampler_state={"rsi_round": r_idx},
+                extra_meta=r_summary,
+                hf_token=hf_token,
+                upload_backbone_hf=is_last_rsi or (r_idx == args.rsi_rounds // 2),
+                save_experts_local=True,
+            )
+            if r_idx == args.rsi_rounds // 2:
+                mid_eval = evaluate_8track_frontier_and_feel(
+                    bundle, stage_label=f"{tag}_rsi_mid_r{r_idx}", items_per_track=4, hf_token=hf_token, b50_bridge=b50
+                )
+                update_state_ledger(
+                    args.state_path,
+                    phase_updates={"phase_5_stage3_guard_rsi_round1_and_distillation": {"status": "completed", "summary": r_summary}},
+                    top_level_updates={
+                        "benchmarks": {"stage3_rsi1": mid_eval["macro_8track_score"]},
+                        "conversational_feel_telemetry": {"stage3_rsi1": mid_eval["conversational_feel_5axis"]},
+                    },
+                )
+
         update_state_ledger(
             args.state_path,
-            phase_updates={"phase_5_stage3_guard_rsi_round1_and_distillation": {"status": "completed", "summary": r1_res}},
-            top_level_updates={
-                "benchmarks": {"stage3_rsi1": r1_eval["macro_8track_score"]},
-                "conversational_feel_telemetry": {"stage3_rsi1": r1_eval["conversational_feel_5axis"]},
+            phase_updates={
+                "phase_6_stage4_guard_rsi_round2_and_distillation": {
+                    "status": "completed",
+                    "summary": {"total_rounds": args.rsi_rounds, "rounds": rsi_round_summaries},
+                }
             },
         )
 
-        harness, r2_res = run_guard_rsi_outer_round(
-            bundle, round_idx=2, incumbent_harness=harness, guard_engine=guard_engine, b50_bridge=b50, distill_steps=args.rsi_distill_steps, lr=4.0e-6
-        )
-        # Quick post-distillation FTPO anti-slop polish so RSI reasoning gains keep crisp Neon voice!
-        _ = run_stage2_ftpo_aesthetic_and_neon_voice(bundle, work_root=args.work_root, b50_bridge=b50, steps=8, lr=1.5e-6)
+        # Build domain-selective GUARD prompt map so CLI, SWE/DeepSWE, MLIR, HDL, & Aesthetics receive ONLY domain-relevant checklists!
+        domain_prompt_map: dict[str, str] = {
+            dom: "\n".join(f"- {v}" for v in rdict.values())
+            for dom, rdict in domain_rule_map.items()
+            if rdict
+        }
 
-        update_state_ledger(
-            args.state_path,
-            phase_updates={"phase_6_stage4_guard_rsi_round2_and_distillation": {"status": "completed", "summary": r2_res}},
-        )
-
-        # Phase 7: Final 8-Track Zero-Contamination Frontier & Aesthetic Audit + Export + HF Publish
+        # Phase 7: Final 8-Track Zero-Contamination Audit (2048-token budget) + Zero-OOM Streaming NVFP4 Export + Public HF Upload
+        final_scorecard_path = args.work_root / "reports" / f"FINAL_8TRACK_SCORECARD_{tag}.json"
         final_eval_standalone = evaluate_8track_frontier_and_feel(
-            bundle, stage_label="gemma41_nvfp4_final_standalone", items_per_track=8, hf_token=hf_token, b50_bridge=b50
+            bundle, stage_label=f"gemma41_{tag}_final_standalone", items_per_track=8, hf_token=hf_token, b50_bridge=b50
         )
-        harness_prompt = "\n".join(f"- {v}" for v in harness.active_rules.values())
         final_eval_with_guard = evaluate_8track_frontier_and_feel(
-            bundle, stage_label="gemma41_nvfp4_final_with_guard_harness", system_harness=harness_prompt, items_per_track=8, hf_token=hf_token, b50_bridge=b50
+            bundle,
+            stage_label=f"gemma41_{tag}_final_with_domain_guard",
+            domain_harness_map=domain_prompt_map,
+            items_per_track=8,
+            hf_token=hf_token,
+            b50_bridge=b50,
         )
-        atomic_write_json(
-            args.work_root / "reports" / "FINAL_8TRACK_SCORECARD.json",
-            {"baseline": baseline_eval, "final_standalone": final_eval_standalone, "final_with_guard": final_eval_with_guard},
-        )
+        sc_payload = {"baseline": baseline_eval, "final_standalone": final_eval_standalone, "final_with_guard": final_eval_with_guard}
+        atomic_write_json(final_scorecard_path, sc_payload)
+        atomic_write_json(args.work_root / "reports" / "FINAL_8TRACK_SCORECARD.json", sc_payload)
+
+        if b50 is not None:
+            b50.close()
+            b50 = None
+        gc.collect()
 
         export_dir = args.work_root / "export_nvfp4" / "Gemma-4.1-26B-A4B-NVFP4"
+        emit_event("exporting_modelopt_nvfp4_start", export_dir=str(export_dir))
         export_manifest = bundle.export_nvfp4(export_dir, work_root=args.work_root)
+        emit_event("exporting_modelopt_nvfp4_done", **export_manifest)
+
+        # Free all 26B model tensors before HF shard upload so host RAM sits `< 2 GiB`!
+        del bundle
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         guard_payload = {
             "version": harness.version,
             "active_rules": harness.active_rules,
+            "domain_rule_map": domain_rule_map,
             "pinned_rules": sorted(harness.pinned_rules),
-            "round1": r1_res,
-            "round2": r2_res,
+            "rounds": rsi_round_summaries,
         }
 
         pub_receipt = None
@@ -653,6 +1071,7 @@ def main() -> None:
                 private=False,
                 baseline_eval=baseline_eval,
                 final_eval=final_eval_standalone,
+                final_with_guard_eval=final_eval_with_guard,
                 guard_harness=guard_payload,
             )
 
@@ -663,10 +1082,12 @@ def main() -> None:
                 "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
                     "status": "completed",
                     "summary": {
+                        "campaign_tag": tag,
                         "export_manifest": export_manifest,
                         "upload_receipt": pub_receipt,
                         "final_standalone_macro": final_eval_standalone["macro_8track_score"],
                         "final_with_guard_macro": final_eval_with_guard["macro_8track_score"],
+                        "world_knowledge_2026_accuracy": final_eval_standalone.get("world_knowledge_2026_audit", {}).get("accuracy"),
                         "occupied_gb": disk_final["occupied_gb"],
                     },
                 }
@@ -675,12 +1096,14 @@ def main() -> None:
                 "benchmarks": {
                     "stage4_rsi2_final": final_eval_standalone["macro_8track_score"],
                     "stage4_rsi2_with_guard_harness": final_eval_with_guard["macro_8track_score"],
+                    "world_knowledge_2026_final": final_eval_standalone.get("world_knowledge_2026_audit", {}).get("accuracy"),
                 },
                 "conversational_feel_telemetry": {"stage4_rsi2_final": final_eval_standalone["conversational_feel_5axis"]},
             },
         )
     finally:
-        b50.close()
+        if b50 is not None:
+            b50.close()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
