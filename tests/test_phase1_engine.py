@@ -457,6 +457,7 @@ class TestGemma41Phase1Engine(unittest.TestCase):
 
     def test_colab_all_hbm_and_sm80_ampere_compat(self) -> None:
         import copy
+        import os
         from gemma41.turbo_engine import (
             Batched3DExpertApolloOptimizer,
             ContiguousLayerExpertBank,
