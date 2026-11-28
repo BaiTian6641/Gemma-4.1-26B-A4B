@@ -31,6 +31,8 @@ E2M1_POS_VALUES: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 E2M1_MIDPOINTS: tuple[float, ...] = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 E2M1_MAX = 6.0
 FP8_E4M3_MAX = 448.0
+# 384.0 = 6.0 * 2^6 <= 448.0 makes every E2M1 value {0, 0.5, 1, 1.5, 2, 3, 4, 6} 100% bit-exact in FP8_E4M3!
+FP8_MASTER_SCALE_TARGET = 384.0
 NVFP4_BLOCK_SIZE = 16
 
 
@@ -185,7 +187,7 @@ class Block16FP8MasterMatrix:
             raise ValueError(f"Cols {cols} must be divisible by 16")
         blocks = wf.reshape(rows, cols // NVFP4_BLOCK_SIZE, NVFP4_BLOCK_SIZE)
         amax = blocks.abs().amax(dim=-1)
-        scale = (amax / FP8_E4M3_MAX).clamp_min(1e-30)
+        scale = (amax / FP8_MASTER_SCALE_TARGET).clamp_min(1e-30)
         q = (blocks / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).reshape(rows, cols)
         ins = (
             input_scale.detach().float().cpu().reshape(())
@@ -236,7 +238,7 @@ class Block16FP8MasterMatrix:
         rows, cols = self.q_fp8.shape
         blocks = updated_f32.detach().float().reshape(rows, cols // NVFP4_BLOCK_SIZE, NVFP4_BLOCK_SIZE)
         amax = blocks.abs().amax(dim=-1)
-        scale = (amax / FP8_E4M3_MAX).clamp_min(1e-30)
+        scale = (amax / FP8_MASTER_SCALE_TARGET).clamp_min(1e-30)
         scaled = (blocks / scale.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
         if generator is not None:
             # Unbiased 1-ULP stochastic dither at E4M3 3-bit mantissa spacing: ulp(x) ~ |x| / 8

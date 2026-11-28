@@ -18,7 +18,7 @@ mkdir -p "${WORK_ROOT}/logs" "${WORK_ROOT}/base" "${WORK_ROOT}/rolling_shards" \
 
 echo "[1/4] Creating isolated .venv-train inheriting CUDA 12.8/SM120 PyTorch 2.11 + Triton 3.6..."
 if [[ ! -d "${TRAIN_VENV}" ]]; then
-  python3.12 -m venv "${TRAIN_VENV}"
+  "${UV_BIN}" venv --python "${SPARK_BW_VENV}/bin/python" --seed "${TRAIN_VENV}"
 fi
 
 # Seed site-packages link to Spark's verified cu128 torch+triton FIRST, then install newer transformers/tools in .venv-train
@@ -62,9 +62,9 @@ if [[ ! -x "${MAMBA_BIN}" ]]; then
   curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C "${WORK_ROOT}/tools" bin/micromamba
 fi
 if [[ ! -x "${EDA_PREFIX}/bin/verilator" ]]; then
-  "${MAMBA_BIN}" create -y -p "${EDA_PREFIX}" -c conda-forge verilator iverilog yosys symbiyosys z3 bitwuzla || \
-  "${MAMBA_BIN}" create -y -p "${EDA_PREFIX}" -c conda-forge verilator iverilog yosys z3
+  "${MAMBA_BIN}" create -y -p "${EDA_PREFIX}" -c conda-forge verilator iverilog yosys z3-solver
 fi
+"${UV_BIN}" pip install --python "${TRAIN_VENV}/bin/python" iree-base-compiler iree-base-runtime z3-solver || true
 
 "${TRAIN_VENV}/bin/python" -m playwright install chromium
 

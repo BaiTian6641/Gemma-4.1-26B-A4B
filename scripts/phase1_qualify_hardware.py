@@ -142,6 +142,9 @@ class Gemma4QualifyLayer(nn.Module):
 
 def run_4_rung_blackwell_ablation(steps: int = 4, seq_len: int = 2048) -> dict[str, Any]:
     dev = torch.device("cuda:0")
+    torch.cuda.init()
+    torch.cuda.set_device(dev)
+    _ = torch.empty(1, device=dev)
     profiles = [
         ("bf16_dense_adamw", False, False, False, "adamw"),
         ("apollo_rank64_gpu", False, False, False, "apollo"),

@@ -427,7 +427,7 @@ def install_gemma4_coat(
                     min(child.in_features, child.out_features) >= min_features
                     and not any(tok in lower for tok in PROTECTED_GEMMA4_LINEAR_TOKENS)
                 ):
-                    is_routed_expert = ".experts." in lower
+                    is_routed_expert = (".experts." in lower) or lower.startswith("experts.")
                     use_qat = is_routed_expert if nvfp4_qat_experts_only else True
                     wrapped = CoatLinear(child, controller, name=full_name, nvfp4_qat=use_qat)
                     setattr(parent, child_name, wrapped)

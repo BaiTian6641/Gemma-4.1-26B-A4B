@@ -74,7 +74,7 @@ class TestGemma41Phase1Engine(unittest.TestCase):
         master = Block16FP8MasterMatrix.from_modelopt_nvfp4(u8, ws_fp8, ws2, torch.tensor(1.0))
         lifted = master.dequantize(dtype=torch.float32)
         rel_err = float((lifted - deq1).norm() / deq1.norm())
-        self.assertLess(rel_err, 0.015)
+        self.assertLess(rel_err, 1e-6)
 
         # Verify NVFP4-QAT STE passes exact upstream gradients
         w_req = w.clone().requires_grad_(True)

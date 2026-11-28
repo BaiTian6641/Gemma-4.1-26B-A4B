@@ -1,0 +1,242 @@
+"""Full 26B Split-Memory Loader & Saver for `nvidia/Gemma-4-26B-A4B-NVFP4` (`Gemma4ForConditionalGeneration`).
+
+Instantiates `Gemma4ForConditionalGeneration` on `"meta"` device (stripping `quantization_config` so
+`transformers 5.24+` builds clean unquantized attention/router/shared-MLP/vision modules), replaces all
+`30` `layer.experts` (`Gemma4TextExperts`) with `SplitMemoryMoEExpertModule` backed by DDR5-resident
+`Block16FP8MasterMatrix` banks (`28.55 GB`), and streams the `953` native BF16 active/vision tensors
+onto `cuda:0` (`~5.6 GB` total VRAM including vision, or `~4.76 GB` with vision staged on Arc Pro B50).
+"""
+from __future__ import annotations
+
+import copy
+import gc
+import json
+from pathlib import Path
+from typing import Any
+
+from safetensors import safe_open
+import torch
+from torch import nn
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, Gemma4ForConditionalGeneration
+
+from .coat_gemma import CoatGemmaController, install_gemma4_coat
+from .common import emit_event
+from .nvfp4_qat import Block16FP8MasterMatrix
+from .split_moe_trainer import DDR5ExpertBankOptimizer, SplitMemoryMoEExpertModule, export_modelopt_nvfp4_checkpoint
+
+
+class LoadedSplitGemma4Bundle:
+    def __init__(
+        self,
+        model: Gemma4ForConditionalGeneration,
+        tokenizer: Any,
+        processor: Any,
+        expert_modules: list[SplitMemoryMoEExpertModule],
+        expert_opt: DDR5ExpertBankOptimizer,
+        coat_ctrl: CoatGemmaController | None,
+        base_dir: Path,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.processor = processor
+        self.expert_modules = expert_modules
+        self.expert_opt = expert_opt
+        self.coat_ctrl = coat_ctrl
+        self.base_dir = base_dir
+
+    def step_all_routed_experts(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
+        total = 0
+        for mod in self.expert_modules:
+            total += mod.apply_accumulated_expert_step(grad_scale=grad_scale, compute_device=compute_device)
+        return total
+
+    def export_nvfp4(self, output_dir: str | Path, *, work_root: str | Path) -> dict[str, Any]:
+        bf16_state: dict[str, torch.Tensor] = {}
+        for name, param in self.model.named_parameters():
+            if ".experts." not in name and not param.is_meta:
+                bf16_state[name] = param.detach().to(device="cpu", dtype=torch.bfloat16)
+        for name, buf in self.model.named_buffers():
+            if ".experts." not in name and not buf.is_meta:
+                bf16_state[name] = buf.detach().cpu()
+
+        expert_masters_flat: dict[str, Block16FP8MasterMatrix] = {}
+        for mod in self.expert_modules:
+            l_idx = mod.layer_idx
+            for (e_idx, proj_name), master in mod.masters.items():
+                prefix = f"model.language_model.layers.{l_idx}.experts.{e_idx}.{proj_name}"
+                expert_masters_flat[prefix] = master
+
+        return export_modelopt_nvfp4_checkpoint(
+            base_model_dir=self.base_dir,
+            output_dir=output_dir,
+            updated_bf16_tensors=bf16_state,
+            updated_expert_masters=expert_masters_flat,
+            work_root=work_root,
+        )
+
+
+def _set_module_tensor_from_cpu(root: nn.Module, full_key: str, tensor: torch.Tensor, target_device: torch.device) -> bool:
+    parts = full_key.split(".")
+    curr: Any = root
+    for p in parts[:-1]:
+        if not hasattr(curr, p):
+            return False
+        curr = getattr(curr, p)
+    leaf = parts[-1]
+    if hasattr(curr, leaf):
+        existing = getattr(curr, leaf)
+        moved = tensor.to(device=target_device, dtype=tensor.dtype if tensor.is_floating_point() else tensor.dtype)
+        if isinstance(existing, nn.Parameter):
+            setattr(curr, leaf, nn.Parameter(moved, requires_grad=existing.requires_grad))
+        else:
+            curr.register_buffer(leaf, moved, persistent=True)
+        return True
+    return False
+
+
+def load_split_memory_gemma4_nvfp4(
+    base_model_dir: str | Path,
+    *,
+    device: str | torch.device = "cuda:0",
+    expert_lr: float = 1.0e-5,
+    apollo_rank: int = 64,
+    enable_coat: bool = True,
+    coat_group_size: int = 16,
+    nvfp4_qat: bool = True,
+    pin_ddr5_experts: bool = False,
+    gradient_checkpointing: bool = True,
+) -> LoadedSplitGemma4Bundle:
+    """Load all 26B parameters of `nvidia/Gemma-4-26B-A4B-NVFP4` into Split-Memory (`~5.5 GB` Blackwell VRAM
+    + `~28.55 GB` DDR5 `Block16FP8MasterMatrix` expert bank) with zero dense 50 GB BF16 allocation spike!
+    """
+    bdir = Path(base_model_dir)
+    dev = torch.device(device)
+    emit_event("loading_split_gemma4_start", base_dir=str(bdir), device=str(dev))
+
+    raw_cfg_dict = json.loads((bdir / "config.json").read_text(encoding="utf-8"))
+    clean_cfg_dict = copy.deepcopy(raw_cfg_dict)
+    clean_cfg_dict.pop("quantization_config", None)
+    cfg = AutoConfig.for_model("gemma4", **{k: v for k, v in clean_cfg_dict.items() if k != "model_type"})
+    cfg.dtype = torch.bfloat16
+    if hasattr(cfg, "text_config") and cfg.text_config is not None:
+        cfg.text_config.dtype = torch.bfloat16
+        cfg.text_config.use_cache = False
+
+    from transformers.models.gemma4 import modeling_gemma4 as mg
+
+    # Bypass ONLY Gemma4TextExperts.__init__ (45.6 GB dense allocation) so Gemma4ForConditionalGeneration
+    # initializes ALL non-persistent buffers (`embed_scale = sqrt(2816)`, proportional/sliding `inv_freq`,
+    # vision RoPE, etc.) 100% natively on real tensors in ~5.6 GiB RAM with ZERO `meta` tensor hacks!
+    orig_experts_init = mg.Gemma4TextExperts.__init__
+
+    def _lightweight_experts_init(self_exp: Any, exp_cfg: Any) -> None:
+        nn.Module.__init__(self_exp)
+        self_exp.num_experts = exp_cfg.num_experts
+        self_exp.gate_up_proj = nn.Parameter(torch.empty(1, dtype=torch.bfloat16))
+        self_exp.down_proj = nn.Parameter(torch.empty(1, dtype=torch.bfloat16))
+
+    prev_dtype = torch.get_default_dtype()
+    mg.Gemma4TextExperts.__init__ = _lightweight_experts_init
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        model = Gemma4ForConditionalGeneration(cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+        mg.Gemma4TextExperts.__init__ = orig_experts_init
+
+    # Move non-expert module hierarchy (including all native RoPE & embed_scale buffers!) onto `dev`
+    model.to(device=dev)
+
+    num_layers = int(cfg.text_config.num_hidden_layers)
+    num_experts = int(cfg.text_config.num_experts)
+    expert_opt = DDR5ExpertBankOptimizer(rank=apollo_rank, lr=expert_lr)
+
+    layer_expert_dicts: list[dict[tuple[int, str], Block16FP8MasterMatrix]] = [{} for _ in range(num_layers)]
+    expert_modules: list[SplitMemoryMoEExpertModule] = []
+    for l_idx in range(num_layers):
+        s_mod = SplitMemoryMoEExpertModule(
+            l_idx, num_experts, layer_expert_dicts[l_idx], expert_opt, nvfp4_qat=nvfp4_qat
+        )
+        model.model.language_model.layers[l_idx].experts = s_mod
+        expert_modules.append(s_mod)
+
+    index_data = json.loads((bdir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    shards = sorted(set(index_data["weight_map"].values()))
+
+    loaded_bf16 = 0
+    loaded_experts = 0
+    for shard_name in shards:
+        shard_path = bdir / shard_name
+        emit_event("streaming_safetensors_shard", shard=shard_name)
+        with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+            shard_keys = list(sf.keys())
+            expert_prefixes: set[str] = set()
+            for k in shard_keys:
+                if ".experts." in k:
+                    if k.endswith(".weight"):
+                        expert_prefixes.add(k[: -len(".weight")])
+                else:
+                    t = sf.get_tensor(k)
+                    if _set_module_tensor_from_cpu(model, k, t, dev):
+                        loaded_bf16 += 1
+
+            for prefix in sorted(expert_prefixes):
+                # Format: model.language_model.layers.{L}.experts.{E}.{proj}
+                parts = prefix.split(".")
+                l_idx = int(parts[3])
+                e_idx = int(parts[5])
+                proj_name = parts[6]
+                w_u8 = sf.get_tensor(f"{prefix}.weight")
+                ws_fp8 = sf.get_tensor(f"{prefix}.weight_scale")
+                ws2_f32 = sf.get_tensor(f"{prefix}.weight_scale_2")
+                in_s = sf.get_tensor(f"{prefix}.input_scale")
+                layer_expert_dicts[l_idx][(e_idx, proj_name)] = Block16FP8MasterMatrix.from_modelopt_nvfp4(
+                    w_u8, ws_fp8, ws2_f32, in_s, pin_memory=pin_ddr5_experts
+                )
+                loaded_experts += 1
+        gc.collect()
+
+    # Tie lm_head.weight to model.language_model.embed_tokens.weight as specified by Gemma-4 tie_word_embeddings=True
+    if getattr(cfg, "tie_word_embeddings", True):
+        model.lm_head.weight = model.model.language_model.embed_tokens.weight
+
+    if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    coat_ctrl = None
+    if enable_coat:
+        coat_ctrl = install_gemma4_coat(
+            model.model.language_model,
+            enabled=True,
+            group_size=coat_group_size,
+            min_features=256,
+            nvfp4_qat_experts_only=True,
+            use_saved_tensors_hook=False,
+        )
+
+    tokenizer = AutoTokenizer.from_pretrained(str(bdir))
+    try:
+        processor = AutoProcessor.from_pretrained(str(bdir))
+    except Exception:
+        processor = None
+
+    vram_mb = round(torch.cuda.memory_allocated(dev) / (1024**2), 1) if dev.type == "cuda" else 0.0
+    ddr5_expert_gb = round(
+        sum(m.nbytes() for d in layer_expert_dicts for m in d.values()) / (1024**3), 2
+    )
+    emit_event(
+        "loading_split_gemma4_done",
+        loaded_bf16_tensors=loaded_bf16,
+        loaded_expert_matrices=loaded_experts,
+        resident_vram_mb=vram_mb,
+        ddr5_expert_bank_gb=ddr5_expert_gb,
+    )
+    return LoadedSplitGemma4Bundle(
+        model=model,
+        tokenizer=tokenizer,
+        processor=processor,
+        expert_modules=expert_modules,
+        expert_opt=expert_opt,
+        coat_ctrl=coat_ctrl,
+        base_dir=bdir,
+    )

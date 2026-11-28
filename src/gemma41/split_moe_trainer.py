@@ -31,6 +31,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from .apollo_optimizer import CoatDynamicRangeFP8Codec, _make_projection_matrix
+from .coat_gemma import (
+     _gelu_tanh_forward_and_grad,
+    dequantize_activation_per_group_fp8,
+    quantize_activation_per_group_fp8,
+)
 from .common import atomic_write_json, check_disk_budget
 from .nvfp4_qat import Block16FP8MasterMatrix, nvfp4_fake_quant_ste
 
@@ -233,10 +238,132 @@ class DDR5ExpertBankOptimizer:
         master.update_from_float_(w_f32, generator=self._rng(dev))
 
 
+class _SplitMoERoutedAutogradFn(torch.autograd.Function):
+    """Zero-weight-retention custom autograd for 128-expert Split-Memory MoE.
+
+    Saves ONLY COAT Group-16 FP8 quantized `hidden_flat` (`~6.4 MB` at `seq=2048`) plus
+    `top_k_indices` and `top_k_weights`—retaining **0 bytes** of expert weights or expert
+    gradients in GPU VRAM across layers! Expert weight gradients are computed on-the-fly
+    on SM120 Tensor Cores during backward and offloaded asynchronously to DDR5 BF16 buffers.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        hidden_flat: torch.Tensor,
+        top_k_indices: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        moe_mod: SplitMemoryMoEExpertModule,
+    ) -> torch.Tensor:
+        dev = hidden_flat.device
+        dt = hidden_flat.dtype
+        out = torch.zeros_like(hidden_flat)
+        unique_experts = torch.unique(top_k_indices).tolist()
+
+        with torch.no_grad():
+            for e_id in unique_experts:
+                e_int = int(e_id)
+                if e_int < 0 or e_int >= moe_mod.num_experts:
+                    continue
+                token_mask, slot_idx = torch.where(top_k_indices == e_int)
+                if token_mask.numel() == 0:
+                    continue
+                x_e = hidden_flat.index_select(0, token_mask)
+                wg = moe_mod.masters[(e_int, "gate_proj")].dequantize(device=dev, dtype=dt)
+                wu = moe_mod.masters[(e_int, "up_proj")].dequantize(device=dev, dtype=dt)
+                wd = moe_mod.masters[(e_int, "down_proj")].dequantize(device=dev, dtype=dt)
+
+                if moe_mod.nvfp4_qat and moe_mod.training:
+                    wg = nvfp4_fake_quant_ste(wg, enabled=True)
+                    wu = nvfp4_fake_quant_ste(wu, enabled=True)
+                    wd = nvfp4_fake_quant_ste(wd, enabled=True)
+
+                act = F.gelu(F.linear(x_e, wg), approximate="tanh") * F.linear(x_e, wu)
+                y_e = F.linear(act, wd)
+                rw = top_k_weights[token_mask, slot_idx].to(dt).unsqueeze(-1)
+                out.index_add_(0, token_mask, (y_e * rw).to(dt))
+
+        xq, xs, xshape, xdtype, xnumel = quantize_activation_per_group_fp8(hidden_flat, group_size=16)
+        ctx.save_for_backward(xq, xs, top_k_indices, top_k_weights)
+        ctx.x_meta = (xshape, xdtype, xnumel)
+        ctx.moe_mod = moe_mod
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
+        xq, xs, top_k_indices, top_k_weights = ctx.saved_tensors
+        xshape, xdtype, xnumel = ctx.x_meta
+        moe_mod: SplitMemoryMoEExpertModule = ctx.moe_mod
+        dev = grad_out.device
+        dt = grad_out.dtype
+
+        hidden_flat = dequantize_activation_per_group_fp8(xq, xs, xshape, xdtype, xnumel, as_float32=False)
+        grad_hidden = torch.zeros_like(hidden_flat) if ctx.needs_input_grad[0] else None
+        need_w_grad = ctx.needs_input_grad[2]
+        grad_topk_w = torch.zeros_like(top_k_weights) if need_w_grad else None
+
+        unique_experts = torch.unique(top_k_indices).tolist()
+        with torch.no_grad():
+            for e_id in unique_experts:
+                e_int = int(e_id)
+                if e_int < 0 or e_int >= moe_mod.num_experts:
+                    continue
+                token_mask, slot_idx = torch.where(top_k_indices == e_int)
+                if token_mask.numel() == 0:
+                    continue
+
+                x_e = hidden_flat.index_select(0, token_mask)           # [M, D]
+                go_e = grad_out.index_select(0, token_mask)             # [M, D]
+                rw_f = top_k_weights[token_mask, slot_idx].float()      # [M]
+
+                wg = moe_mod.masters[(e_int, "gate_proj")].dequantize(device=dev, dtype=dt)
+                wu = moe_mod.masters[(e_int, "up_proj")].dequantize(device=dev, dtype=dt)
+                wd = moe_mod.masters[(e_int, "down_proj")].dequantize(device=dev, dtype=dt)
+                if moe_mod.nvfp4_qat:
+                    wg_q = nvfp4_fake_quant_ste(wg, enabled=True)
+                    wu_q = nvfp4_fake_quant_ste(wu, enabled=True)
+                    wd_q = nvfp4_fake_quant_ste(wd, enabled=True)
+                else:
+                    wg_q, wu_q, wd_q = wg, wu, wd
+
+                g_pre = F.linear(x_e, wg_q)                             # [M, I]
+                u_pre = F.linear(x_e, wu_q)                             # [M, I]
+                gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_pre)
+                act = (gelu_g * u_pre.float()).to(dt)                   # [M, I]
+                y_e = F.linear(act, wd_q)                               # [M, D]
+
+                if grad_topk_w is not None:
+                    gw = (go_e.float() * y_e.float()).sum(dim=-1).to(top_k_weights.dtype)
+                    grad_topk_w[token_mask, slot_idx] += gw
+
+                # dL / d(y_e) = go_e * rw
+                dy = (go_e.float() * rw_f.unsqueeze(-1)).to(dt)         # [M, D]
+                grad_wd = dy.t().matmul(act)                            # [D, I]
+                d_act = dy.matmul(wd_q)                                 # [M, I]
+
+                d_act_f = d_act.float()
+                d_gate = (d_act_f * u_pre.float() * dgelu_g).to(dt)     # [M, I]
+                d_up = (d_act_f * gelu_g).to(dt)                        # [M, I]
+
+                grad_wg = d_gate.t().matmul(x_e)                        # [I, D]
+                grad_wu = d_up.t().matmul(x_e)                          # [I, D]
+
+                if grad_hidden is not None:
+                    dx_e = d_gate.matmul(wg_q) + d_up.matmul(wu_q)
+                    grad_hidden.index_add_(0, token_mask, dx_e.to(grad_hidden.dtype))
+
+                # Offload expert gradients straight to Host DDR5 BF16 (`0 B` retained in GPU VRAM!)
+                moe_mod.accumulate_cpu_grad((e_int, "gate_proj"), grad_wg)
+                moe_mod.accumulate_cpu_grad((e_int, "up_proj"), grad_wu)
+                moe_mod.accumulate_cpu_grad((e_int, "down_proj"), grad_wd)
+
+        return grad_hidden, None, grad_topk_w, None
+
+
 class SplitMemoryMoEExpertModule(nn.Module):
     """Drop-in Gemma-4 `experts` container executing ONLY the routed experts per token batch on GPU,
-    fetching weights from DDR5 `Block16FP8MasterMatrix` with NVFP4-QAT STE and dispatching sparse
-    expert gradients straight into `DDR5ExpertBankOptimizer`!
+    retaining zero expert weights/grads in GPU VRAM via `_SplitMoERoutedAutogradFn` and accumulating
+    sparse expert gradients in Host DDR5 for `DDR5ExpertBankOptimizer`.
     """
 
     def __init__(
@@ -254,7 +381,23 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self.masters = expert_masters
         self.expert_opt = expert_opt
         self.nvfp4_qat = bool(nvfp4_qat)
-        self.pending_grads: dict[tuple[int, str], torch.Tensor] = {}
+        self.pending_grads_cpu: dict[tuple[int, str], torch.Tensor] = {}
+
+    def accumulate_cpu_grad(self, ekey: tuple[int, str], grad_gpu: torch.Tensor) -> None:
+        g_cpu = grad_gpu.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
+        prev = self.pending_grads_cpu.get(ekey)
+        if prev is None:
+            self.pending_grads_cpu[ekey] = g_cpu
+        else:
+            prev.copy_((prev.float() + g_cpu.float()).to(torch.bfloat16))
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.forward_routed(hidden_states, top_k_index, top_k_weights)
 
     def forward_routed(
         self,
@@ -262,65 +405,42 @@ class SplitMemoryMoEExpertModule(nn.Module):
         top_k_indices: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute routed top-k GeGLU MoE output for `hidden_flat` `[N, D]`, `top_k_indices` `[N, K]`, `top_k_weights` `[N, K]`."""
-        out = torch.zeros_like(hidden_flat)
-        unique_experts = torch.unique(top_k_indices).tolist()
-        dev = hidden_flat.device
-        dt = hidden_flat.dtype
-
-        for e_id in unique_experts:
-            e_int = int(e_id)
-            token_mask, slot_idx = torch.where(top_k_indices == e_int)
-            if token_mask.numel() == 0:
-                continue
-            x_e = hidden_flat.index_select(0, token_mask)  # [M, D]
-            w_gate_m = self.masters[(e_int, "gate_proj")]
-            w_up_m = self.masters[(e_int, "up_proj")]
-            w_down_m = self.masters[(e_int, "down_proj")]
-
-            wg = w_gate_m.dequantize(device=dev, dtype=dt).requires_grad_(self.training)
-            wu = w_up_m.dequantize(device=dev, dtype=dt).requires_grad_(self.training)
-            wd = w_down_m.dequantize(device=dev, dtype=dt).requires_grad_(self.training)
-
-            if self.training:
-                def _make_hook(ekey: tuple[int, str]):
-                    def _hook(grad: torch.Tensor) -> None:
-                        prev = self.pending_grads.get(ekey)
-                        if prev is None:
-                            self.pending_grads[ekey] = grad.detach().float()
-                        else:
-                            prev.add_(grad.detach().float())
-                    return _hook
-
-                wg.register_hook(_make_hook((e_int, "gate_proj")))
-                wu.register_hook(_make_hook((e_int, "up_proj")))
-                wd.register_hook(_make_hook((e_int, "down_proj")))
-
-            wg_eff = nvfp4_fake_quant_ste(wg, enabled=self.nvfp4_qat and self.training)
-            wu_eff = nvfp4_fake_quant_ste(wu, enabled=self.nvfp4_qat and self.training)
-            wd_eff = nvfp4_fake_quant_ste(wd, enabled=self.nvfp4_qat and self.training)
-
-            act = F.gelu(F.linear(x_e, wg_eff), approximate="tanh") * F.linear(x_e, wu_eff)
-            y_e = F.linear(act, wd_eff)
-            routing_w = top_k_weights[token_mask, slot_idx].to(dt).unsqueeze(-1)
-            out.index_add_(0, token_mask, y_e * routing_w)
-
-        return out
+        if not (self.training and torch.is_grad_enabled()):
+            out = torch.zeros_like(hidden_flat)
+            dev, dt = hidden_flat.device, hidden_flat.dtype
+            with torch.no_grad():
+                for e_id in torch.unique(top_k_indices).tolist():
+                    e_int = int(e_id)
+                    if e_int < 0 or e_int >= self.num_experts:
+                        continue
+                    t_mask, s_idx = torch.where(top_k_indices == e_int)
+                    if t_mask.numel() == 0:
+                        continue
+                    x_e = hidden_flat.index_select(0, t_mask)
+                    wg = self.masters[(e_int, "gate_proj")].dequantize(device=dev, dtype=dt)
+                    wu = self.masters[(e_int, "up_proj")].dequantize(device=dev, dtype=dt)
+                    wd = self.masters[(e_int, "down_proj")].dequantize(device=dev, dtype=dt)
+                    act = F.gelu(F.linear(x_e, wg), approximate="tanh") * F.linear(x_e, wu)
+                    y_e = F.linear(act, wd)
+                    rw = top_k_weights[t_mask, s_idx].to(dt).unsqueeze(-1)
+                    out.index_add_(0, t_mask, (y_e * rw).to(dt))
+            return out
+        return _SplitMoERoutedAutogradFn.apply(hidden_flat, top_k_indices, top_k_weights, self)
 
     @torch.no_grad()
     def apply_accumulated_expert_step(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
         updated = 0
-        for (e_int, proj_name), g_acc in list(self.pending_grads.items()):
+        for (e_int, proj_name), g_cpu in list(self.pending_grads_cpu.items()):
             key = f"L{self.layer_idx}.E{e_int}.{proj_name}"
             self.expert_opt.step_expert_matrix(
                 key,
                 self.masters[(e_int, proj_name)],
-                g_acc,
+                g_cpu,
                 grad_scale=grad_scale,
                 compute_device=compute_device,
             )
             updated += 1
-        self.pending_grads.clear()
+        self.pending_grads_cpu.clear()
         return updated
 
 

@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-28T01:02:00-06:00",
+  "updated_at": "2026-11-28T02:04:33-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
-  "target_hf_release_pattern": "<hf_user>/Gemma-4.1-26B-A4B-NVFP4",
-  "target_hf_checkpoint_pattern": "<hf_user>/Gemma-4.1-26B-A4B-NVFP4-checkpoints",
+  "target_hf_release_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4",
+  "target_hf_checkpoint_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-checkpoints",
   "workstation": {
     "host": "192.168.8.235",
     "hostname": "fedora-ms-02-ultra",
@@ -38,12 +38,37 @@
       "notes": "All 13 design decisions (incl. 4-Pillar Aesthetic RLRF, 4-Level MoE-Safe Dataset Shuffling, & Zero-Distillation Neon-Calibrated Voice Tracker) locked."
     },
     "phase_1_env_disk_rolling_and_dual_gpu_qualification": {
-      "status": "pending",
-      "gate": "SM120 NVFP4-QAT + APOLLO + COAT 4-rung VRAM ablation + B50 /dev/shm IPC + WindowedSampleMixer rewind + checkpoint restore PASS"
+      "status": "completed",
+      "gate": "SM120 NVFP4-QAT + APOLLO + COAT 4-rung VRAM ablation + B50 /dev/shm IPC + WindowedSampleMixer rewind + checkpoint restore PASS",
+      "report_path": "work/reports/PHASE1_QUALIFICATION_REPORT.json",
+      "summary": {
+        "split_ddr5_vram_mb": 3777.3,
+        "dense_bf16_vram_mb": 7851.4,
+        "b50_dma_ms": 472.048,
+        "repack_rel_err": 0.0,
+        "occupied_gb": 20.566
+      }
     },
     "phase_2_corpus_synthesis_and_decontamination_audit": {
-      "status": "pending",
-      "gate": "Level-1 global scatter-sharded shards built + 0% canary/repo overlap across all 8 frontier & aesthetic benchmark suites + SHA256 lock"
+      "status": "completed",
+      "gate": "Level-1 global scatter-sharded shards built + 0% canary/repo overlap across all 8 frontier & aesthetic benchmark suites + SHA256 lock",
+      "report_path": "work/reports/PHASE2_CORPUS_AND_SHUFFLE_MANIFEST.json",
+      "summary": {
+        "total_records": 22759,
+        "total_approx_tokens": 51298296,
+        "domain_counts": {
+          "mlir_compiler": 1600,
+          "hdl_rtl_formal": 2946,
+          "frontier_stem": 3600,
+          "aesthetic_ui_svg_3d": 3981,
+          "terminal_swe": 5400,
+          "neon_conversational_voice": 4200,
+          "fable51_reasoning": 1000,
+          "world_knowledge_2026": 32
+        },
+        "max_shard_domain_drift_pct": 0.0564,
+        "contaminated_admitted": 0
+      }
     },
     "phase_3_stage1_world_knowledge_and_frontier_skill_sft": {
       "status": "pending",
