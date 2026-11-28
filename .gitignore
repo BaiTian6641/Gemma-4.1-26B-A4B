@@ -1,0 +1,40 @@
+# Byte-heavy weights, checkpoints, caches, and runtime sandboxes
+work/
+checkpoints/
+cache/
+rolling_cache/
+artifacts/
+logs/
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.onnx
+*.tar
+*.tar.zst
+*.zip
+
+# Virtual environments & Python bytecode
+.venv*
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & local overrides (NEVER commit tokens or credentials)
+.env
+.env.*
+*secret*
+*token*
+!docs/**
+!configs/**
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

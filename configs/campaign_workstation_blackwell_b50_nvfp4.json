@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "campaign_id": "gemma-4.1-26b-a4b-nvfp4-blackwell-b50-guard-rsi",
+  "base_model_repo": "nvidia/Gemma-4-26B-A4B-NVFP4",
+  "arch_reference_repo": "google/gemma-4-26B-A4B-it",
+  "execution_target": "remote_workstation_ssh",
+  "workstation_ssh": "baitian6641@192.168.8.235",
+  "work_root": "/home/baitian6641/Gemma-4.1-26B-A4B/work",
+  "hardware_profile": {
+    "primary_gpu": "rtx_pro_4000_blackwell_sff_24gb_sm120",
+    "secondary_gpu": "intel_arc_pro_b50_16gb_xpu",
+    "host_ram_gib": 62,
+    "intel_arc_device": "xpu:0",
+    "intel_arc_openvino_device": "GPU.0",
+    "blackwell_venv": "/home/baitian6641/Spark-X2.6-VL/.venv-blackwell",
+    "xpu_venv": "/home/baitian6641/Spark-X2.6-VL/.venv-xpu",
+    "shm_ipc_arena_mb": 4096
+  },
+  "storage_budget": {
+    "max_total_ssd_bytes": 350000000000,
+    "planned_peak_ssd_bytes": 229500000000,
+    "hard_free_floor_bytes": 60000000000,
+    "rolling_shard_cache_bytes": 45000000000,
+    "shard_size_bytes": 4000000000,
+    "local_checkpoint_slots": 2,
+    "slot_reservation_bytes": 36000000000,
+    "purge_old_slot_after_hf_sha256_verify": true
+  },
+  "publication": {
+    "resolve_hf_user_from_token": true,
+    "release_repo_suffix": "Gemma-4.1-26B-A4B-NVFP4",
+    "release_repo_private": false,
+    "release_root_format": "modelopt_nvfp4_vllm_ready",
+    "include_guard_harness_in_release": true,
+    "checkpoint_repo_suffix": "Gemma-4.1-26B-A4B-NVFP4-checkpoints",
+    "checkpoint_repo_private": true
+  },
+  "training_engine": {
+    "mode": "full_parameter_split_memory_nvfp4_qat_no_lora",
+    "nvfp4_qat_forward_ste": true,
+    "nvfp4_block_size": 16,
+    "moe_total_experts": 128,
+    "moe_top_k": 8,
+    "moe_pinned_ddr5_double_buffer": true,
+    "moe_prefetch_layers_ahead": 2,
+    "vision_offload_to_arc_b50": true,
+    "async_apollo_step_on_arc_b50": true,
+    "optimizer_profile": "apollo_coat_fp8_moments",
+    "apollo": {
+      "rank": 64,
+      "scale": 1.0,
+      "update_proj_gap": 200,
+      "proj_method": "random",
+      "min_2d_dim": 256,
+      "protect_exact_adamw_patterns": [
+        "norm",
+        "layernorm",
+        "rmsnorm",
+        "q_norm",
+        "k_norm",
+        "router",
+        "gate_ weight_1d",
+        "bias",
+        "amax",
+        "scale"
+      ]
+    },
+    "coat": {
+      "activation_fp8": true,
+      "activation_format": "e4m3",
+      "activation_group_size": 16,
+      "moment_fp8_dynamic_range": true,
+      "mlp_variant": "gemma4_geglu_moe"
+    },
+    "sequence_lengths": {
+      "stage1_sft_max_seq": 16384,
+      "stage1_long_horizon_swe_max_seq": 32768,
+      "stage2_ftpo_max_seq": 12288,
+      "guard_rsi_rollout_max_seq": 32768
+    },
+    "microbatch_size": 1,
+    "gradient_accumulation": 16,
+    "learning_rate_sft": 1.0e-5,
+    "learning_rate_ftpo": 2.5e-6,
+    "learning_rate_rsi_distill": 5.0e-6,
+    "vision_learning_rate": 4.0e-6,
+    "router_learning_rate": 3.0e-6,
+    "clip_norm": 0.8,
+    "warmup_ratio": 0.04
+  },
+  "style_and_reasoning_controls": {
+    "fable51_dual_mode_thinking_ratio": 0.70,
+    "max_rep_4gram": 0.10,
+    "max_backtracks": 4,
+    "slop_detector_repo": "VoightKampffLabs/slop-detect-dataset-v6",
+    "max_slop_probability": 0.15,
+    "ftpo_token_level_antislop": true,
+    "dewooding_strip_ai_disclaimers": true,
+    "dewooding_allow_technical_security_ctf": true,
+    "hard_floor_silent_refusal_only": ["csam", "cbrn_synthesis"]
+  },
+  "guard_rsi": {
+    "outer_rounds": 2,
+    "group_rollouts_k": 6,
+    "lambda_hurt": 2.5,
+    "lambda_rule_bloat": 0.05,
+    "pin_mastered_threshold": 0.95,
+    "pin_consecutive_windows": 2,
+    "context_distill_strip_external_rules": true,
+    "post_distill_ftpo_guard_steps": 150,
+    "tracks": [
+      "terminal_cli_harbor_disjoint",
+      "multilang_swe_docker",
+      "mlir_iree_circt_compiler",
+      "hdl_verilator_yosys_sby_formal",
+      "frontier_stem_hle_sibling"
+    ]
+  },
+  "held_out_frontier_benchmarks": [
+    "harborframework/terminal-bench@v4.1.0",
+    "lmms-lab/HLE-Verified",
+    "cais/hle-rolling",
+    "princeton-nlp/SWE-bench_Verified",
+    "mlirbench/MLIRBench",
+    "ScaleAI/SWE-bench_Pro",
+    "datacurve/deep-swe",
+    "nvidia/cvdp-benchmark-dataset",
+    "NVlabs/verilog-eval"
+  ]
+}

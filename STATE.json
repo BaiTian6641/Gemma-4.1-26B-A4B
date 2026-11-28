@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "project": "Gemma-4.1-26B-A4B-NVFP4",
+  "updated_at": "2026-11-28T00:48:00-06:00",
+  "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
+  "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
+  "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
+  "target_hf_release_pattern": "<hf_user>/Gemma-4.1-26B-A4B-NVFP4",
+  "target_hf_checkpoint_pattern": "<hf_user>/Gemma-4.1-26B-A4B-NVFP4-checkpoints",
+  "workstation": {
+    "host": "192.168.8.235",
+    "hostname": "fedora-ms-02-ultra",
+    "user": "baitian6641",
+    "os": "Linux 7.3.3-200.fc44.x86_64",
+    "gpu_primary": "NVIDIA RTX PRO 4000 Blackwell SFF Edition (24467 MiB GDDR7, SM120, driver 620.70.06)",
+    "gpu_secondary": "Intel Arc Pro B50 (16384 MiB GDDR6, Battlemage G21, xpu:0 / GPU.0)",
+    "igpu": "Intel Arrow Lake-S Graphics",
+    "ram_gib": 62,
+    "ssd_budget_gb": 350,
+    "planned_peak_ssd_gb": 229.5,
+    "reusable_venvs": [
+      "/home/baitian6641/Spark-X2.6-VL/.venv-blackwell",
+      "/home/baitian6641/Spark-X2.6-VL/.venv-xpu"
+    ]
+  },
+  "campaign_budget": {
+    "target_wall_hours": "48-72",
+    "target_tokens_millions": 250,
+    "guard_rsi_outer_rounds": 2,
+    "training_mode": "full_parameter_split_memory_nvfp4_qat_apollo_coat_no_lora"
+  },
+  "phases": {
+    "phase_0_interview_and_master_plan": {
+      "status": "completed",
+      "notes": "All 10 /grill-me decisions locked; Master Plan, Dataset Catalog, Campaign JSON, and State Ledger committed."
+    },
+    "phase_1_env_disk_rolling_and_dual_gpu_qualification": {
+      "status": "pending",
+      "gate": "SM120 NVFP4-QAT + APOLLO + COAT 4-rung VRAM ablation + B50 /dev/shm IPC + cross-process checkpoint restore PASS"
+    },
+    "phase_2_corpus_synthesis_and_decontamination_audit": {
+      "status": "pending",
+      "gate": "0% canary/repo overlap across all 7 frontier benchmark suites + RollingShardCache manifest SHA256 lock"
+    },
+    "phase_3_stage1_world_knowledge_and_frontier_skill_sft": {
+      "status": "pending",
+      "gate": "Entigraph 2025-2026 knowledge + Fable-5.1 CoT + Terminal/SWE/MLIR/HDL/HLE-sibling + 15% VLM grounding SFT complete"
+    },
+    "phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {
+      "status": "pending",
+      "gate": "On-policy auto-antislop FTPO + Human-Like-DPO + zero-preach calibration PASS without coding/math regression"
+    },
+    "phase_5_stage3_guard_rsi_round1_and_distillation": {
+      "status": "pending",
+      "gate": "GUARD Soft-HURT gate net-positive across Terminal/SWE/MLIR/HDL/STEM + outer-loop weight distillation #1"
+    },
+    "phase_6_stage4_guard_rsi_round2_and_distillation": {
+      "status": "pending",
+      "gate": "GUARD pinned-rule expansion + Soft-HURT promotion + outer-loop weight distillation #2"
+    },
+    "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
+      "status": "pending",
+      "gate": "Clean 7-track frontier scorecard + ModelOpt NVFP4 vLLM smoke check + public HF upload & receipt verified"
+    }
+  },
+  "checkpoints": {
+    "latest_verified_hf_revision": null,
+    "local_active_slots": []
+  },
+  "benchmarks": {
+    "baseline_nvfp4": null,
+    "stage1_sft": null,
+    "stage2_ftpo": null,
+    "stage3_rsi1": null,
+    "stage4_rsi2_final": null
+  }
+}
