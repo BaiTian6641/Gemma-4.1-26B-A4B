@@ -88,13 +88,61 @@
     "clip_norm": 0.8,
     "warmup_ratio": 0.04
   },
+  "shuffling_and_packing": {
+    "seed": 41026,
+    "round_reseed_stride": 1009,
+    "algorithm": "windowed-shard-sample-shuffle-v2-committed",
+    "pre_shard_global_scatter_hash": "sha256_domain_stratified_v1",
+    "max_shard_domain_drift_pct": 0.5,
+    "window_shards": 8,
+    "prefetch_shards_ahead": 2,
+    "pack_micro_pool_size": 256,
+    "shuffle_packed_bins": true,
+    "cross_sample_attention_mask_isolation": true,
+    "reset_position_ids_on_pack_boundary": true,
+    "anti_burst_moe_macrobatch_interleave": true,
+    "commit_cursor_rewind_on_restore": true
+  },
+  "aesthetic_optimization": {
+    "enabled": true,
+    "color_space_policy": "oklch_hue_shifted_apca_verified",
+    "ban_boilerplate_ai_purple_gradients": true,
+    "training_sources": [
+      "luzimu/WebGen-Bench_train_data",
+      "luzimu/webgen-agent_train_step-grpo",
+      "ServiceNow/VectorGym",
+      "ccore/ThreeJS-3D-Scenes-v2",
+      "synccraft_aesthetic_v25_vigorous_cc0",
+      "synccraft_sculpted_style_oklch_cc0"
+    ],
+    "render_feedback_rlrf": {
+      "playwright_viewports": ["1440x900", "390x844"],
+      "svg_renderer": "resvg",
+      "three_d_renderer": "synccraft_zbuffer_and_headless_webgl",
+      "arc_b50_aesthetic_critic": "q-future/q-align-aesthetic",
+      "min_apca_contrast_lc": 60,
+      "reject_dom_overflow_or_text_overlap": true
+    }
+  },
   "style_and_reasoning_controls": {
+    "voice_target_profile": "neon_calibrated_natural_peer_zero_distillation",
+    "forbid_external_model_distillation": true,
     "fable51_dual_mode_thinking_ratio": 0.70,
     "max_rep_4gram": 0.10,
     "max_backtracks": 4,
     "slop_detector_repo": "VoightKampffLabs/slop-detect-dataset-v6",
     "max_slop_probability": 0.15,
     "ftpo_token_level_antislop": true,
+    "penalize_sycophantic_openers_and_groveling_apologies": true,
+    "enforce_proportional_turn_pacing": true,
+    "mid_turn_steerability_pivot_eval": true,
+    "conversational_feel_tracker_axes": [
+      "opening_naturalness",
+      "plain_low_hype_clarity",
+      "proportional_pacing",
+      "frictionless_mid_turn_steerability",
+      "zero_wood_peer_helpfulness"
+    ],
     "dewooding_strip_ai_disclaimers": true,
     "dewooding_allow_technical_security_ctf": true,
     "hard_floor_silent_refusal_only": ["csam", "cbrn_synthesis"]
@@ -113,7 +161,8 @@
       "multilang_swe_docker",
       "mlir_iree_circt_compiler",
       "hdl_verilator_yosys_sby_formal",
-      "frontier_stem_hle_sibling"
+      "frontier_stem_hle_sibling",
+      "aesthetic_ui_svg_3d_render_rlrf"
     ]
   },
   "held_out_frontier_benchmarks": [
@@ -125,6 +174,9 @@
     "ScaleAI/SWE-bench_Pro",
     "datacurve/deep-swe",
     "nvidia/cvdp-benchmark-dataset",
-    "NVlabs/verilog-eval"
+    "NVlabs/verilog-eval",
+    "tencent/ArtifactsBenchmark",
+    "OmniSVG/MMSVGBench",
+    "bolangxian/AesBench"
   ]
 }

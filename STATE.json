@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-28T00:48:00-06:00",
+  "updated_at": "2026-11-28T01:02:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -27,40 +27,43 @@
     "target_wall_hours": "48-72",
     "target_tokens_millions": 250,
     "guard_rsi_outer_rounds": 2,
-    "training_mode": "full_parameter_split_memory_nvfp4_qat_apollo_coat_no_lora"
+    "training_mode": "full_parameter_split_memory_nvfp4_qat_apollo_coat_no_lora",
+    "shuffling_contract": "4_level_stratified_scatter_plus_windowed_sample_mixer_v2_moe_safe",
+    "aesthetic_rlrf_enabled": true,
+    "voice_profile": "neon_calibrated_natural_peer_zero_distillation"
   },
   "phases": {
     "phase_0_interview_and_master_plan": {
       "status": "completed",
-      "notes": "All 10 /grill-me decisions locked; Master Plan, Dataset Catalog, Campaign JSON, and State Ledger committed."
+      "notes": "All 13 design decisions (incl. 4-Pillar Aesthetic RLRF, 4-Level MoE-Safe Dataset Shuffling, & Zero-Distillation Neon-Calibrated Voice Tracker) locked."
     },
     "phase_1_env_disk_rolling_and_dual_gpu_qualification": {
       "status": "pending",
-      "gate": "SM120 NVFP4-QAT + APOLLO + COAT 4-rung VRAM ablation + B50 /dev/shm IPC + cross-process checkpoint restore PASS"
+      "gate": "SM120 NVFP4-QAT + APOLLO + COAT 4-rung VRAM ablation + B50 /dev/shm IPC + WindowedSampleMixer rewind + checkpoint restore PASS"
     },
     "phase_2_corpus_synthesis_and_decontamination_audit": {
       "status": "pending",
-      "gate": "0% canary/repo overlap across all 7 frontier benchmark suites + RollingShardCache manifest SHA256 lock"
+      "gate": "Level-1 global scatter-sharded shards built + 0% canary/repo overlap across all 8 frontier & aesthetic benchmark suites + SHA256 lock"
     },
     "phase_3_stage1_world_knowledge_and_frontier_skill_sft": {
       "status": "pending",
-      "gate": "Entigraph 2025-2026 knowledge + Fable-5.1 CoT + Terminal/SWE/MLIR/HDL/HLE-sibling + 15% VLM grounding SFT complete"
+      "gate": "Shuffled Entigraph 2025-2026 knowledge + Fable-5.1 CoT + Terminal/SWE/MLIR/HDL/STEM + 4-Pillar Aesthetics + 15% VLM grounding SFT complete"
     },
     "phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {
       "status": "pending",
-      "gate": "On-policy auto-antislop FTPO + Human-Like-DPO + zero-preach calibration PASS without coding/math regression"
+      "gate": "Shuffled on-policy auto-antislop FTPO + Q-Align rendered aesthetic RLRF + Human-Like-DPO + zero-preach calibration PASS"
     },
     "phase_5_stage3_guard_rsi_round1_and_distillation": {
       "status": "pending",
-      "gate": "GUARD Soft-HURT gate net-positive across Terminal/SWE/MLIR/HDL/STEM + outer-loop weight distillation #1"
+      "gate": "GUARD Soft-HURT gate net-positive across all 6 tracks (incl. Aesthetic RLRF) + reshuffled outer-loop weight distillation #1"
     },
     "phase_6_stage4_guard_rsi_round2_and_distillation": {
       "status": "pending",
-      "gate": "GUARD pinned-rule expansion + Soft-HURT promotion + outer-loop weight distillation #2"
+      "gate": "GUARD pinned-rule expansion + Soft-HURT promotion + reshuffled outer-loop weight distillation #2"
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "pending",
-      "gate": "Clean 7-track frontier scorecard + ModelOpt NVFP4 vLLM smoke check + public HF upload & receipt verified"
+      "gate": "Clean 8-track frontier & aesthetic scorecard + ModelOpt NVFP4 vLLM smoke check + public HF upload & receipt verified"
     }
   },
   "checkpoints": {
@@ -68,6 +71,13 @@
     "local_active_slots": []
   },
   "benchmarks": {
+    "baseline_nvfp4": null,
+    "stage1_sft": null,
+    "stage2_ftpo": null,
+    "stage3_rsi1": null,
+    "stage4_rsi2_final": null
+  },
+  "conversational_feel_telemetry": {
     "baseline_nvfp4": null,
     "stage1_sft": null,
     "stage2_ftpo": null,

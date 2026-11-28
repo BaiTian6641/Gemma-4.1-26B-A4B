@@ -1,6 +1,6 @@
 # Gemma 4.1 26B-A4B NVFP4
 
-Full-parameter split-memory **NVFP4-QAT + APOLLO + COAT** knowledge/skill upgrade, **FTPO Anti-Slop & Zero-Wood Human Style** alignment, and **Google GUARD Self-Distilling Recursive Self-Improvement (RSI)** pipeline transforming `nvidia/Gemma-4-26B-A4B-NVFP4` into **`Gemma 4.1 26B-A4B NVFP4`**.
+Full-parameter split-memory **NVFP4-QAT + APOLLO + COAT** knowledge/skill upgrade, **4-Pillar Aesthetic `RLRF` & FTPO Anti-Slop / Zero-Wood Human Style** alignment, **4-Level MoE-Safe Dataset Shuffling (`WindowedSampleMixer` v2)**, and **Google GUARD Self-Distilling Recursive Self-Improvement (RSI)** pipeline transforming `nvidia/Gemma-4-26B-A4B-NVFP4` into **`Gemma 4.1 26B-A4B NVFP4`**.
 
 Engineered specifically for a dual-GPU workstation (**NVIDIA RTX PRO 4000 Blackwell SFF 24 GB GDDR7** + **Intel Arc Pro B50 16 GB GDDR6** + **62 GiB DDR5** + **Arrow Lake-S CPU**) within a strict **350 GB NVMe rolling-disk envelope**.
 
@@ -22,3 +22,4 @@ Engineered specifically for a dual-GPU workstation (**NVIDIA RTX PRO 4000 Blackw
 5. **SWE-Bench Pro** (`ScaleAI/SWE-bench_Pro`)
 6. **DeepSWE** (`datacurve/deep-swe`)
 7. **HDL / RTL Suite**: **NVIDIA CVDP** (`nvidia/cvdp-benchmark-dataset`) & **VerilogEval v2** (`NVlabs/verilog-eval`)
+8. **Aesthetic Interactive & Visual Suite**: **ArtifactsBench** (`tencent/ArtifactsBenchmark`), **MMSVGBench** (`OmniSVG/MMSVGBench`), & **AesBench** (`bolangxian/AesBench`)
