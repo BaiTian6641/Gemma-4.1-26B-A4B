@@ -188,8 +188,8 @@ def _acquire_g4_or_h100_with_30s_sniper(
 
 
 def main() -> None:
-    # Ensure we run inside `.isolated_colab_school/.venv/bin/python` with isolated env vars!
-    if Path(sys.executable).resolve() != ISOLATED_PY.resolve():
+    # Ensure we run inside `.isolated_colab_school/.venv` (`sys.prefix`, not `resolve()` of symlinked binary!)
+    if Path(sys.prefix).resolve() != (ISOLATED_ROOT / ".venv").resolve():
         real_hf_tok = _resolve_local_hf_token()
         env = dict(os.environ)
         env["HF_TOKEN"] = real_hf_tok
@@ -254,6 +254,10 @@ def main() -> None:
             "import subprocess, sys\n"
             "from pathlib import Path\n"
             "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'huggingface_hub', 'safetensors', 'datasets', 'accelerate', 'triton', 'transformers>=5.5.0'], check=True)\n"
+            "try:\n"
+            "    from transformers import Gemma4ForConditionalGeneration\n"
+            "except ImportError:\n"
+            "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'git+https://github.com/huggingface/transformers.git'], check=True)\n"
             "repo_dir = Path('/content/Gemma-4.1-26B-A4B')\n"
             "if not repo_dir.exists():\n"
             "    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git', str(repo_dir)], check=True)\n"
@@ -266,6 +270,16 @@ def main() -> None:
         # Sync latest local kernel/trainer scripts directly
         for rel in ("src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
             _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
+
+        # Verify all imports in `run_colab_300cu_long_sft.py --help` BEFORE downloading 18.8 GB!
+        verify_imports_py = (
+            "import subprocess, sys\n"
+            "p = subprocess.run([sys.executable, '/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py', '--help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
+            "print(p.stdout[:400], flush=True)\n"
+            "if p.returncode != 0:\n"
+            "    raise RuntimeError(f'Import check failed:\\n{p.stdout}')\n"
+        )
+        _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=verify_imports_py)
 
         # Ephemeral RAM-only token handoff (`/dev/shm/.gemma41_hf_tok` unlinked immediately on read!)
         cache_dir = ISOLATED_ROOT / "cache"
@@ -283,6 +297,15 @@ def main() -> None:
 import os, subprocess, sys
 from pathlib import Path
 
+def _stream_cmd(cmd, env):
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
 shm_tok = Path("/dev/shm/.gemma41_hf_tok")
 tok_val = shm_tok.read_text(encoding="utf-8").strip()
 shm_tok.unlink(missing_ok=True)
@@ -292,8 +315,8 @@ env["HF_TOKEN"] = tok_val
 env["PYTHONUNBUFFERED"] = "1"
 repo = "/content/Gemma-4.1-26B-A4B"
 
-subprocess.run([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env=env, check=True)
-subprocess.run([
+_stream_cmd([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env)
+_stream_cmd([
     sys.executable,
     f"{{repo}}/scripts/run_colab_300cu_long_sft.py",
     "--work-root", "/content/work",
@@ -304,7 +327,7 @@ subprocess.run([
     "--full-26b-upload-every-steps", "{args.full_26b_upload_every_steps}",
     "--max-wall-hours", "{args.max_wall_hours}",
     "--ckpt-subfolder", {args.ckpt_subfolder!r},
-], env=env, check=True)
+], env)
 """
         _emit("colab_maxflop_training_launching", session=sess, accelerator=acquired["accelerator"], max_seq_len=args.max_seq_len, target_steps=args.target_steps)
         _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=train_py)

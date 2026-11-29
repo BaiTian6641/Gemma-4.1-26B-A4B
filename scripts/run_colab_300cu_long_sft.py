@@ -39,7 +39,7 @@ if str(SRC_DIR) not in sys.path:
 from gemma41.apollo_optimizer import ApolloMergedOptimizer, build_gemma4_apollo_param_groups
 from gemma41.common import atomic_write_json, emit_event, resolve_hf_token, utc_now_iso
 from gemma41.full_gemma4_loader import LoadedSplitGemma4Bundle, load_split_memory_gemma4_nvfp4
-from gemma41.rolling_shuffler import (
+from gemma41.rolling_shuffle import (
     WindowedSampleMixer,
     interleave_macrobatch_anti_burst,
     pack_tokenized_samples_mask_isolated,
