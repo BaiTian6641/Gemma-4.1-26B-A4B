@@ -298,15 +298,23 @@ def main() -> None:
             "sz = log_p.stat().st_size if log_p.is_file() else 0\n"
             "print('@@GEMMA41_ALIVE@@' + json.dumps({'pid': alive_pid, 'log_size': sz}) + '@@END@@', flush=True)\n"
         )
-        cp_alive = subprocess.run(
-            [str(COLAB_SH), "exec", "-s", sess, "--timeout", "40"],
-            input=check_alive_py,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60.0,
-        )
-        alive_out = (cp_alive.stdout or "") + ("\n" + cp_alive.stderr if cp_alive.stderr else "")
+        alive_out = ""
+        for _att_alive in range(1, 5):
+            try:
+                cp_alive = subprocess.run(
+                    [str(COLAB_SH), "exec", "-s", sess, "--timeout", "40"],
+                    input=check_alive_py,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=55.0,
+                )
+                alive_out = (cp_alive.stdout or "") + ("\n" + cp_alive.stderr if cp_alive.stderr else "")
+                if "@@GEMMA41_ALIVE@@" in alive_out:
+                    break
+            except subprocess.TimeoutExpired:
+                _emit("colab_alive_check_retry", attempt=_att_alive)
+                time.sleep(3.0)
         a_s = alive_out.find("@@GEMMA41_ALIVE@@")
         a_e = alive_out.find("@@END@@", a_s + 17) if a_s >= 0 else -1
         reattached_pid: int | None = None
