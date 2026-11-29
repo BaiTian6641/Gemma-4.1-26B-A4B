@@ -56,13 +56,35 @@ def _resolve_local_hf_token() -> str:
     raise RuntimeError("HF_TOKEN not found in local environment or shell rc files.")
 
 
-def _run_school_colab(args: list[str], *, stdin_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(COLAB_SH), *args],
-        input=stdin_text,
-        text=True,
-        check=check,
-    )
+def _run_school_colab(
+    args: list[str],
+    *,
+    stdin_text: str | None = None,
+    check: bool = True,
+    retries: int = 4,
+    cmd_timeout: float = 360.0,
+) -> subprocess.CompletedProcess[str]:
+    last_exc: Exception | None = None
+    for att in range(1, max(1, retries) + 1):
+        try:
+            cp = subprocess.run(
+                [str(COLAB_SH), *args],
+                input=stdin_text,
+                text=True,
+                check=check,
+                timeout=cmd_timeout,
+            )
+            return cp
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            last_exc = exc
+            if not check or att >= retries:
+                if check:
+                    raise
+                return subprocess.CompletedProcess([str(COLAB_SH), *args], returncode=1, stdout="", stderr=str(exc))
+            _emit("colab_cmd_transient_retry", args=args[:3], attempt=att, error=type(exc).__name__)
+            time.sleep(5.0 * att)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _acquire_g4_or_h100_with_30s_sniper(
@@ -458,7 +480,7 @@ print("@@GEMMA41_DAEMON@@" + json.dumps({{"pid": proc.pid}}) + "@@END@@", flush=
     finally:
         if not args.keep_vm:
             _emit("colab_releasing_vm", session=sess, endpoint=acquired.get("endpoint"))
-            _run_school_colab(["stop", "-s", sess], check=False)
+            _run_school_colab(["stop", "-s", sess], check=False, retries=1, cmd_timeout=25.0)
             try:
                 from colab_cli.auth import AuthProvider, get_credentials
                 from colab_cli.client import Client, Prod
