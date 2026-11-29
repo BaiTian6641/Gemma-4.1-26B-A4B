@@ -272,128 +272,139 @@ def main() -> None:
             _emit("colab_dry_probe_complete", **acquired)
             return
 
-        bootstrap_py = (
-            "import subprocess, sys\n"
+        # Idempotent live-daemon check: if `g4_train.pid` is ALREADY actively training on this G4 VM,
+        # attach directly to `/content/g4_train.log` without disturbing or duplicating the GPU process!
+        check_alive_py = (
+            "import json, os\n"
             "from pathlib import Path\n"
-            "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'huggingface_hub', 'safetensors', 'datasets', 'accelerate', 'triton', 'transformers>=5.5.0'], check=True)\n"
-            "try:\n"
-            "    from transformers import Gemma4ForConditionalGeneration\n"
-            "except ImportError:\n"
-            "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'git+https://github.com/huggingface/transformers.git'], check=True)\n"
-            "repo_dir = Path('/content/Gemma-4.1-26B-A4B')\n"
-            "if not repo_dir.exists():\n"
-            "    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git', str(repo_dir)], check=True)\n"
-            "else:\n"
-            "    subprocess.run(['git', '-C', str(repo_dir), 'pull', '--ff-only'], check=True)\n"
-            "print('Bootstrap ready at', repo_dir, flush=True)\n"
+            "pid_p, log_p = Path('/content/g4_train.pid'), Path('/content/g4_train.log')\n"
+            "alive_pid = None\n"
+            "if pid_p.is_file():\n"
+            "    try:\n"
+            "        cand = int(pid_p.read_text().strip())\n"
+            "        os.kill(cand, 0)\n"
+            "        alive_pid = cand\n"
+            "    except Exception:\n"
+            "        alive_pid = None\n"
+            "sz = log_p.stat().st_size if log_p.is_file() else 0\n"
+            "print('@@GEMMA41_ALIVE@@' + json.dumps({'pid': alive_pid, 'log_size': sz}) + '@@END@@', flush=True)\n"
         )
-        _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=bootstrap_py)
-
-        # Sync latest local kernel/trainer scripts directly
-        for rel in ("src/gemma41/common.py", "src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
-            _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
-
-        # Verify all imports in `run_colab_300cu_long_sft.py --help` BEFORE downloading 18.8 GB!
-        verify_imports_py = (
-            "import subprocess, sys\n"
-            "p = subprocess.run([sys.executable, '/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py', '--help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
-            "print(p.stdout[:400], flush=True)\n"
-            "if p.returncode != 0:\n"
-            "    raise RuntimeError(f'Import check failed:\\n{p.stdout}')\n"
+        cp_alive = subprocess.run(
+            [str(COLAB_SH), "exec", "-s", sess, "--timeout", "40"],
+            input=check_alive_py,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60.0,
         )
-        _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=verify_imports_py)
+        alive_out = (cp_alive.stdout or "") + ("\n" + cp_alive.stderr if cp_alive.stderr else "")
+        a_s = alive_out.find("@@GEMMA41_ALIVE@@")
+        a_e = alive_out.find("@@END@@", a_s + 17) if a_s >= 0 else -1
+        reattached_pid: int | None = None
+        initial_log_offset = 0
+        if a_s >= 0 and a_e > a_s:
+            info_alive = json.loads(alive_out[a_s + 17 : a_e])
+            reattached_pid = info_alive.get("pid")
+            if reattached_pid is not None:
+                initial_log_offset = max(0, int(info_alive.get("log_size", 0)) - 4096)
 
-        # Ephemeral RAM-only token handoff (`/dev/shm/.gemma41_hf_tok` unlinked immediately on read!)
-        cache_dir = ISOLATED_ROOT / "cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_tok_path = tempfile.mkstemp(prefix=".hf_tok_", dir=str(cache_dir))
-        try:
-            os.chmod(tmp_tok_path, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as tf:
-                tf.write(hf_token)
-            _run_school_colab(["upload", "-s", sess, tmp_tok_path, "dev/shm/.gemma41_hf_tok"])
-        finally:
-            Path(tmp_tok_path).unlink(missing_ok=True)
+        if reattached_pid is not None:
+            _emit("colab_reattached_live_daemon", session=sess, pid=reattached_pid, log_offset=initial_log_offset)
+        else:
+            bootstrap_py = (
+                "import subprocess, sys\n"
+                "from pathlib import Path\n"
+                "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'huggingface_hub', 'safetensors', 'datasets', 'accelerate', 'triton', 'transformers>=5.5.0'], check=True)\n"
+                "try:\n"
+                "    from transformers import Gemma4ForConditionalGeneration\n"
+                "except ImportError:\n"
+                "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'git+https://github.com/huggingface/transformers.git'], check=True)\n"
+                "repo_dir = Path('/content/Gemma-4.1-26B-A4B')\n"
+                "if not repo_dir.exists():\n"
+                "    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git', str(repo_dir)], check=True)\n"
+                "else:\n"
+                "    subprocess.run(['git', '-C', str(repo_dir), 'pull', '--ff-only'], check=True)\n"
+                "print('Bootstrap ready at', repo_dir, flush=True)\n"
+            )
+            _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=bootstrap_py)
 
-        daemon_launch_py = f"""
-import json, os, subprocess, sys
-from pathlib import Path
+            for rel in ("src/gemma41/common.py", "src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
+                _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
 
-shm_tok = Path("/dev/shm/.gemma41_hf_tok")
-tok_val = shm_tok.read_text(encoding="utf-8").strip()
-shm_tok.unlink(missing_ok=True)
+            verify_imports_py = (
+                "import subprocess, sys\n"
+                "p = subprocess.run([sys.executable, '/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py', '--help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
+                "print(p.stdout[:400], flush=True)\n"
+                "if p.returncode != 0:\n"
+                "    raise RuntimeError(f'Import check failed:\\n{p.stdout}')\n"
+            )
+            _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=verify_imports_py)
 
-runner_path = Path("/content/g4_daemon_runner.py")
-log_path = Path("/content/g4_train.log")
-pid_path = Path("/content/g4_train.pid")
-exit_path = Path("/content/g4_train.exit")
-exit_path.unlink(missing_ok=True)
-log_path.unlink(missing_ok=True)
+            cache_dir = ISOLATED_ROOT / "cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_tok_path = tempfile.mkstemp(prefix=".hf_tok_", dir=str(cache_dir))
+            try:
+                os.chmod(tmp_tok_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                    tf.write(hf_token)
+                _run_school_colab(["upload", "-s", sess, tmp_tok_path, "dev/shm/.gemma41_hf_tok"])
+            finally:
+                Path(tmp_tok_path).unlink(missing_ok=True)
 
-runner_code = '''import os, subprocess, sys
-from pathlib import Path
-
-exit_p = Path("/content/g4_train.exit")
-rc = 1
-try:
-    env = dict(os.environ)
-    env["PYTHONUNBUFFERED"] = "1"
-    env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    repo = "/content/Gemma-4.1-26B-A4B"
-    subprocess.run([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env=env, check=True)
-    subprocess.run([
-        sys.executable,
-        f"{{repo}}/scripts/run_colab_300cu_long_sft.py",
-        "--work-root", "/content/work",
-        "--target-steps", "{args.target_steps}",
-        "--max-seq-len", "{args.max_seq_len}",
-        "--grad-accum", "{args.grad_accum}",
-        "--save-every-minutes", "{args.save_every_minutes}",
-        "--full-26b-upload-every-steps", "{args.full_26b_upload_every_steps}",
-        "--max-wall-hours", "{args.max_wall_hours}",
-        "--ckpt-subfolder", {args.ckpt_subfolder!r},
-    ], env=env, check=True)
-    rc = 0
-except subprocess.CalledProcessError as exc:
-    rc = exc.returncode or 1
-    print(f"DAEMON_SUBPROCESS_FAILED rc={{rc}}", flush=True)
-except Exception as exc:
-    rc = 1
-    print(f"DAEMON_EXCEPTION {{type(exc).__name__}}: {{exc}}", flush=True)
-finally:
-    tmp_e = Path("/content/g4_train.exit.tmp")
-    tmp_e.write_text(str(rc), encoding="utf-8")
-    tmp_e.replace(exit_p)
-sys.exit(rc)
-'''
-runner_path.write_text(runner_code, encoding="utf-8")
-
-child_env = dict(os.environ)
-child_env["HF_TOKEN"] = tok_val
-child_env["PYTHONUNBUFFERED"] = "1"
-child_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-child_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-log_fh = open(log_path, "ab", buffering=0)
-proc = subprocess.Popen(
-    [sys.executable, str(runner_path)],
-    env=child_env,
-    stdin=subprocess.DEVNULL,
-    stdout=log_fh,
-    stderr=subprocess.STDOUT,
-    start_new_session=True,
-)
-log_fh.close()
-del tok_val, child_env
-pid_path.write_text(str(proc.pid), encoding="utf-8")
-print("@@GEMMA41_DAEMON@@" + json.dumps({{"pid": proc.pid}}) + "@@END@@", flush=True)
-"""
-        _emit("colab_maxflop_training_launching", session=sess, accelerator=acquired["accelerator"], max_seq_len=args.max_seq_len, target_steps=args.target_steps)
-        _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=daemon_launch_py)
+            daemon_launch_py = (
+                "import json, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "shm_tok = Path('/dev/shm/.gemma41_hf_tok')\n"
+                "tok_val = shm_tok.read_text(encoding='utf-8').strip()\n"
+                "shm_tok.unlink(missing_ok=True)\n"
+                "runner_path, log_path = Path('/content/g4_daemon_runner.py'), Path('/content/g4_train.log')\n"
+                "pid_path, exit_path = Path('/content/g4_train.pid'), Path('/content/g4_train.exit')\n"
+                "exit_path.unlink(missing_ok=True)\n"
+                "log_path.unlink(missing_ok=True)\n"
+                "runner_code = (\n"
+                "    'import os, subprocess, sys\\n'\n"
+                "    'from pathlib import Path\\n'\n"
+                "    'exit_p = Path(\"/content/g4_train.exit\")\\n'\n"
+                "    'rc = 1\\n'\n"
+                "    'try:\\n'\n"
+                "    '    env = dict(os.environ)\\n'\n"
+                "    '    env[\"PYTHONUNBUFFERED\"] = \"1\"\\n'\n"
+                "    '    env[\"HF_HUB_DISABLE_PROGRESS_BARS\"] = \"1\"\\n'\n"
+                "    '    env.setdefault(\"PYTORCH_CUDA_ALLOC_CONF\", \"expandable_segments:True\")\\n'\n"
+                "    '    repo = \"/content/Gemma-4.1-26B-A4B\"\\n'\n"
+                f"    '    subprocess.run([sys.executable, f\"{{repo}}/scripts/colab_relay_sync.py\", \"--colab-pull-all\", \"--work-root\", \"/content/work\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
+                f"    '    subprocess.run([sys.executable, f\"{{repo}}/scripts/run_colab_300cu_long_sft.py\", \"--work-root\", \"/content/work\", \"--target-steps\", \"{args.target_steps}\", \"--max-seq-len\", \"{args.max_seq_len}\", \"--grad-accum\", \"{args.grad_accum}\", \"--save-every-minutes\", \"{args.save_every_minutes}\", \"--full-26b-upload-every-steps\", \"{args.full_26b_upload_every_steps}\", \"--max-wall-hours\", \"{args.max_wall_hours}\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
+                "    '    rc = 0\\n'\n"
+                "    'except subprocess.CalledProcessError as exc:\\n'\n"
+                "    '    rc = exc.returncode or 1\\n'\n"
+                "    '    print(f\"DAEMON_SUBPROCESS_FAILED rc={rc}\", flush=True)\\n'\n"
+                "    'except Exception as exc:\\n'\n"
+                "    '    rc = 1\\n'\n"
+                "    '    print(f\"DAEMON_EXCEPTION {type(exc).__name__}: {exc}\", flush=True)\\n'\n"
+                "    'finally:\\n'\n"
+                "    '    tmp_e = Path(\"/content/g4_train.exit.tmp\")\\n'\n"
+                "    '    tmp_e.write_text(str(rc), encoding=\"utf-8\")\\n'\n"
+                "    '    tmp_e.replace(exit_p)\\n'\n"
+                "    'sys.exit(rc)\\n'\n"
+                ")\n"
+                "runner_path.write_text(runner_code, encoding='utf-8')\n"
+                "child_env = dict(os.environ)\n"
+                "child_env['HF_TOKEN'] = tok_val\n"
+                "child_env['PYTHONUNBUFFERED'] = '1'\n"
+                "child_env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'\n"
+                "child_env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')\n"
+                "log_fh = open(log_path, 'ab', buffering=0)\n"
+                "proc = subprocess.Popen([sys.executable, str(runner_path)], env=child_env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "log_fh.close()\n"
+                "del tok_val, child_env\n"
+                "pid_path.write_text(str(proc.pid), encoding='utf-8')\n"
+                "print('@@GEMMA41_DAEMON@@' + json.dumps({'pid': proc.pid}) + '@@END@@', flush=True)\n"
+            )
+            _emit("colab_maxflop_training_launching", session=sess, accelerator=acquired["accelerator"], max_seq_len=args.max_seq_len, target_steps=args.target_steps)
+            _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=daemon_launch_py)
 
         # 25s heartbeat & auto-token-refreshing log tailer (immune to 1h proxy-token rotation & transient Wi-Fi blips!)
-        log_offset = 0
+        log_offset = initial_log_offset
         consecutive_poll_errors = 0
         dead_grace_checks = 0
         while True:
@@ -443,6 +454,9 @@ print("@@GEMMA41_DAEMON@@" + json.dumps({{"pid": proc.pid}}) + "@@END@@", flush=
                 consecutive_poll_errors += 1
                 _emit("colab_poll_transient_retry", retry=consecutive_poll_errors, rc=rc_poll)
                 if consecutive_poll_errors >= 24:
+                    if "Reauthentication is needed" in out_txt or "To authorize colab-cli" in out_txt:
+                        args.keep_vm = True
+                        _emit("colab_local_auth_expired_daemon_still_running", session=sess)
                     raise RuntimeError(f"Lost contact with Colab session `{sess}` after 24 consecutive retries:\n{out_txt[-600:]}")
                 time.sleep(15.0)
                 continue
