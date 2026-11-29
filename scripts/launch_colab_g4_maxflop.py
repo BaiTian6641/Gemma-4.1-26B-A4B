@@ -259,14 +259,21 @@ def main() -> None:
 
     try:
         probe_py = (
-            "import os, subprocess, torch\n"
-            "print(subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.total,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip())\n"
+            "import gc, os, subprocess\n"
+            "for _k in list(globals().keys()):\n"
+            "    if not _k.startswith('_') and _k not in ('In', 'Out', 'get_ipython', 'exit', 'quit', 'open', 'gc', 'os', 'subprocess'):\n"
+            "        globals().pop(_k, None)\n"
+            "gc.collect()\n"
+            "import torch\n"
+            "if torch.cuda.is_available():\n"
+            "    torch.cuda.empty_cache()\n"
+            "print(subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.used,memory.free,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip())\n"
             "p = torch.cuda.get_device_properties(0)\n"
             "ram_gb = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3\n"
             "print(f'GPU={p.name} | SMs={p.multi_processor_count} | VRAM={p.total_memory/1024**3:.2f} GiB | HostRAM={ram_gb:.1f} GiB | CC={p.major}.{p.minor} | PyTorch={torch.__version__}', flush=True)\n"
         )
-        _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=probe_py)
-        _run_school_colab(["usage"])
+        _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=probe_py, cmd_timeout=90.0)
+        _run_school_colab(["usage"], cmd_timeout=60.0)
 
         if args.dry_probe_only:
             _emit("colab_dry_probe_complete", **acquired)
