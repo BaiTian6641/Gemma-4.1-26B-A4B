@@ -70,6 +70,23 @@ def _cuda_supports_triton_fp8(dev: torch.device) -> bool:
     return (major, minor) >= (8, 9)
 
 
+_CUDA_ARCH_CACHE: dict[int, tuple[int, float, int, int]] = {}
+
+
+def _get_cuda_arch_profile(dev: torch.device) -> tuple[int, float, int, int]:
+    """Cached `(sm_count, total_vram_gib, cc_major, cc_minor)` lookup (`0` per-launch overhead)."""
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return (0, 0.0, 0, 0)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cached = _CUDA_ARCH_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(idx)
+    val = (int(props.multi_processor_count), float(props.total_memory) / (1024**3), int(props.major), int(props.minor))
+    _CUDA_ARCH_CACHE[idx] = val
+    return val
+
+
 # ---------------------------------------------------------------------------
 # 1. Fused 3D Triton `Block16FP8Master -> Block-16 NVFP4 E2M1 Tie-to-Even STE`
 # ---------------------------------------------------------------------------
@@ -489,34 +506,20 @@ def grouped_linear_nt(
         return torch.empty((0, n_out), dtype=x_perm.dtype, device=x_perm.device)
 
     if HAS_TRITON and x_perm.is_cuda and x_perm.dtype in (torch.bfloat16, torch.float16):
-        block_m, block_n, block_k = 64, 64, 64
+        sm_cnt, _, _, _ = _get_cuda_arch_profile(x_perm.device)
+        if sm_cnt >= 108 and n_tok >= 32768 and n_out >= 512:
+            block_m, block_n, block_k, n_warps, n_stages = 64, 128, 64, 8, 4
+        else:
+            block_m, block_n, block_k, n_warps, n_stages = 64, 64, 64, 4, 3
         if tile_meta is None:
             tile_meta = build_grouped_tile_metadata(offs_i32, n_tok, block_m=block_m)
         t_exp, t_start, t_end = tile_meta
         y = torch.empty((n_tok, n_out), dtype=x_perm.dtype, device=x_perm.device)
         grid = (t_exp.shape[0], triton.cdiv(n_out, block_n))
         _triton_grouped_linear_kernel[grid](
-            x_perm,
-            w_3d,
-            y,
-            t_exp,
-            t_start,
-            t_end,
-            n_out,
-            k_in,
-            x_perm.stride(0),
-            x_perm.stride(1),
-            w_3d.stride(0),
-            w_3d.stride(1),
-            w_3d.stride(2),
-            y.stride(0),
-            y.stride(1),
-            TRANSPOSE_W=0,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=3,
+            x_perm, w_3d, y, t_exp, t_start, t_end, n_out, k_in,
+            x_perm.stride(0), x_perm.stride(1), w_3d.stride(0), w_3d.stride(1), w_3d.stride(2), y.stride(0), y.stride(1),
+            TRANSPOSE_W=0, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=n_warps, num_stages=n_stages,
         )
         return y
 
@@ -543,34 +546,20 @@ def grouped_linear_nn(
         return torch.empty((0, c_out), dtype=dy_perm.dtype, device=dy_perm.device)
 
     if HAS_TRITON and dy_perm.is_cuda and dy_perm.dtype in (torch.bfloat16, torch.float16):
-        block_m, block_n, block_k = 64, 64, 64
+        sm_cnt, _, _, _ = _get_cuda_arch_profile(dy_perm.device)
+        if sm_cnt >= 108 and n_tok >= 32768 and c_out >= 512:
+            block_m, block_n, block_k, n_warps, n_stages = 64, 128, 64, 8, 4
+        else:
+            block_m, block_n, block_k, n_warps, n_stages = 64, 64, 64, 4, 3
         if tile_meta is None:
             tile_meta = build_grouped_tile_metadata(offs_i32, n_tok, block_m=block_m)
         t_exp, t_start, t_end = tile_meta
         dx = torch.empty((n_tok, c_out), dtype=dy_perm.dtype, device=dy_perm.device)
         grid = (t_exp.shape[0], triton.cdiv(c_out, block_n))
         _triton_grouped_linear_kernel[grid](
-            dy_perm,
-            w_3d,
-            dx,
-            t_exp,
-            t_start,
-            t_end,
-            c_out,
-            r_in,
-            dy_perm.stride(0),
-            dy_perm.stride(1),
-            w_3d.stride(0),
-            w_3d.stride(1),
-            w_3d.stride(2),
-            dx.stride(0),
-            dx.stride(1),
-            TRANSPOSE_W=1,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=3,
+            dy_perm, w_3d, dx, t_exp, t_start, t_end, c_out, r_in,
+            dy_perm.stride(0), dy_perm.stride(1), w_3d.stride(0), w_3d.stride(1), w_3d.stride(2), dx.stride(0), dx.stride(1),
+            TRANSPOSE_W=1, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=n_warps, num_stages=n_stages,
         )
         return dx
 
@@ -597,30 +586,18 @@ def grouped_wgrad_tn(
     c_in = int(x_perm.shape[1])
 
     if HAS_TRITON and dy_perm.is_cuda and dy_perm.dtype in (torch.bfloat16, torch.float16):
-        block_r, block_c, block_k = 64, 64, 64
+        sm_cnt, _, _, _ = _get_cuda_arch_profile(dy_perm.device)
+        if sm_cnt >= 108 and int(dy_perm.shape[0]) >= 16384 and r_out >= 512 and c_in >= 512:
+            block_r, block_c, block_k, n_warps, n_stages = 128, 128, 64, 8, 4
+        else:
+            block_r, block_c, block_k, n_warps, n_stages = 64, 64, 64, 4, 3
         num_r = triton.cdiv(r_out, block_r)
         num_c = triton.cdiv(c_in, block_c)
         dw = torch.empty((num_e, r_out, c_in), dtype=out_dtype, device=dy_perm.device)
         _triton_grouped_wgrad_kernel[(num_e, num_r * num_c)](
-            dy_perm,
-            x_perm,
-            dw,
-            offs_i32,
-            r_out,
-            c_in,
-            dy_perm.stride(0),
-            dy_perm.stride(1),
-            x_perm.stride(0),
-            x_perm.stride(1),
-            dw.stride(0),
-            dw.stride(1),
-            dw.stride(2),
-            num_c,
-            BLOCK_R=block_r,
-            BLOCK_C=block_c,
-            BLOCK_K=block_k,
-            num_warps=4,
-            num_stages=3,
+            dy_perm, x_perm, dw, offs_i32, r_out, c_in,
+            dy_perm.stride(0), dy_perm.stride(1), x_perm.stride(0), x_perm.stride(1), dw.stride(0), dw.stride(1), dw.stride(2),
+            num_c, BLOCK_R=block_r, BLOCK_C=block_c, BLOCK_K=block_k, num_warps=n_warps, num_stages=n_stages,
         )
         return dw
 
@@ -1046,21 +1023,32 @@ class Batched3DExpertApolloOptimizer:
         m_shape = (num_e, rank, cols) if proj_side == "left" else (num_e, rows, rank)
 
         skey = (layer_idx, proj_kind)
+        bank_in_hbm = bool(is_cuda and q_fp8_cpu.is_cuda)
         st = self.states.get(skey)
         if st is None:
-            zm = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
-            prev_cpu = torch.zeros((num_e,), dtype=torch.float32, device="cpu")
-            if is_cuda:
-                try:
-                    prev_cpu = prev_cpu.pin_memory()
-                except Exception:
-                    pass
-            st = _BatchedApolloLayerState(
-                step=0,
-                exp_avg_fp8=self._sync_dict_to_pinned_cpu(None, self.codec.encode(zm, signed=True), is_cuda),
-                exp_avg_sq_fp8=self._sync_dict_to_pinned_cpu(None, self.codec.encode(zm, signed=False), is_cuda),
-                prev_norms=prev_cpu,
-            )
+            if bank_in_hbm:
+                # 80GB/96GB All-HBM mode (e.g. G4 RTX PRO 6000 96GB / H100 / A100): keep all FP8 moments in GDDR7/HBM (`0` PCIe traffic!)
+                zm_gpu = torch.zeros(m_shape, device=dev, dtype=torch.float32)
+                st = _BatchedApolloLayerState(
+                    step=0,
+                    exp_avg_fp8=self.codec.encode(zm_gpu, signed=True),
+                    exp_avg_sq_fp8=self.codec.encode(zm_gpu, signed=False),
+                    prev_norms=torch.zeros((num_e,), dtype=torch.float32, device=dev),
+                )
+            else:
+                zm = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
+                prev_cpu = torch.zeros((num_e,), dtype=torch.float32, device="cpu")
+                if is_cuda:
+                    try:
+                        prev_cpu = prev_cpu.pin_memory()
+                    except Exception:
+                        pass
+                st = _BatchedApolloLayerState(
+                    step=0,
+                    exp_avg_fp8=self._sync_dict_to_pinned_cpu(None, self.codec.encode(zm, signed=True), is_cuda),
+                    exp_avg_sq_fp8=self._sync_dict_to_pinned_cpu(None, self.codec.encode(zm, signed=False), is_cuda),
+                    prev_norms=prev_cpu,
+                )
             self.states[skey] = st
 
         st.step += 1
@@ -1069,7 +1057,7 @@ class Batched3DExpertApolloOptimizer:
         basis_all = self._basis_3d(num_e, rank, proj_dim, epoch, dev)
         exp_avg_all = self.codec.decode(st.exp_avg_fp8, device=dev)
         exp_avg_sq_all = self.codec.decode(st.exp_avg_sq_fp8, device=dev)
-        prev_n_all = st.prev_norms.to(device=dev, non_blocking=True)
+        prev_n_all = st.prev_norms if st.prev_norms.device == dev else st.prev_norms.to(device=dev, non_blocking=True)
         updated_prev_all = prev_n_all.clone()
         active_i8 = torch.zeros((num_e,), dtype=torch.int8, device=dev)
 
@@ -1079,8 +1067,8 @@ class Batched3DExpertApolloOptimizer:
         rdim = 1 if proj_side == "left" else 2
         n_blk = cols // NVFP4_BLOCK_SIZE
 
-        # Compute APOLLO rank-64 scaling factors in 32-expert slices and write `scaled_g` in-place into `grad_3d_gpu` (BF16)
-        chunk_e = 32
+        # In All-HBM mode (`96GB` RTX PRO 6000 / `80GB` H100), fuse all 128 experts into ONE single batched `torch.bmm`!
+        chunk_e = num_e if bank_in_hbm else 32
         for e0 in range(0, num_e, chunk_e):
             e1 = min(num_e, e0 + chunk_e)
             ce = e1 - e0
@@ -1121,14 +1109,18 @@ class Batched3DExpertApolloOptimizer:
             del g
 
         st.prev_norms.copy_(updated_prev_all, non_blocking=True)
-        self._sync_dict_to_pinned_cpu(st.exp_avg_fp8, self.codec.encode(exp_avg_all, signed=True), is_cuda)
-        self._sync_dict_to_pinned_cpu(st.exp_avg_sq_fp8, self.codec.encode(exp_avg_sq_all, signed=False), is_cuda)
+        if bank_in_hbm:
+            st.exp_avg_fp8 = self.codec.encode(exp_avg_all, signed=True)
+            st.exp_avg_sq_fp8 = self.codec.encode(exp_avg_sq_all, signed=False)
+        else:
+            self._sync_dict_to_pinned_cpu(st.exp_avg_fp8, self.codec.encode(exp_avg_all, signed=True), is_cuda)
+            self._sync_dict_to_pinned_cpu(st.exp_avg_sq_fp8, self.codec.encode(exp_avg_sq_all, signed=False), is_cuda)
         del exp_avg_all, exp_avg_sq_all
 
         if HAS_TRITON and is_cuda and grad_3d_gpu.dtype == torch.bfloat16 and _cuda_supports_triton_fp8(dev):
             total_blk = rows * n_blk
-            q_out_gpu = torch.empty_like(q_fp8_gpu_cur)
-            s_out_gpu = torch.empty_like(scale_f32_gpu_cur)
+            q_out_gpu = q_fp8_cpu if (bank_in_hbm and q_fp8_cpu.data_ptr() != q_fp8_gpu_cur.data_ptr()) else torch.empty_like(q_fp8_gpu_cur)
+            s_out_gpu = scale_f32_cpu if (bank_in_hbm and scale_f32_cpu.data_ptr() != scale_f32_gpu_cur.data_ptr()) else torch.empty_like(scale_f32_gpu_cur)
             g_cta = 64
             _fused_fp8_master_step_3d_kernel[(num_e, triton.cdiv(total_blk, g_cta))](
                 q_fp8_gpu_cur.contiguous(),
@@ -1143,8 +1135,9 @@ class Batched3DExpertApolloOptimizer:
                 int(self.seed + t * 131 + layer_idx * 17),
                 GROUPS_PER_CTA=g_cta,
             )
-            q_fp8_cpu.copy_(q_out_gpu, non_blocking=True)
-            scale_f32_cpu.copy_(s_out_gpu, non_blocking=True)
+            if q_fp8_cpu.data_ptr() != q_out_gpu.data_ptr():
+                q_fp8_cpu.copy_(q_out_gpu, non_blocking=True)
+                scale_f32_cpu.copy_(s_out_gpu, non_blocking=True)
             return num_e
 
         # CPU / non-BF16 fallback
@@ -1496,6 +1489,10 @@ def fused_softcapped_gemma4_lm_loss(
     position_ids: torch.Tensor | None = None,
     chunk_size: int = 512,
 ) -> torch.Tensor:
+    if chunk_size == 512 and input_ids.is_cuda:
+        _, vram_gib, _, _ = _get_cuda_arch_profile(input_ids.device)
+        if vram_gib >= 70.0:
+            chunk_size = 2048  # Full Tensor Core occupancy for `[2048, 2816] x [2816, 262144]` on 96GB G4 / 80GB H100!
     base_out = model.model(
         input_ids=input_ids,
         attention_mask=attention_mask,

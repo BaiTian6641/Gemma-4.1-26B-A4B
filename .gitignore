@@ -26,6 +26,7 @@ __pycache__/
 .mypy_cache/
 
 # Secrets & local overrides (NEVER commit tokens or credentials)
+.isolated_colab_school/
 .env
 .env.*
 *secret*

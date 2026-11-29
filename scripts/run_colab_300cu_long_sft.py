@@ -77,26 +77,40 @@ def _load_shard_rows(shards_dir: Path, shard_names: list[str]) -> dict[tuple[str
 
 def _detect_colab_gpu_profile(allow_small_gpu: bool) -> dict[str, Any]:
     if not torch.cuda.is_available():
-        raise RuntimeError("No CUDA GPU detected! Switch Colab Runtime -> Change runtime type -> A100 or H100 GPU.")
+        raise RuntimeError("No CUDA GPU detected! Switch Colab Runtime to G4 (RTX PRO 6000), H100, or A100.")
     dev = torch.device("cuda:0")
     props = torch.cuda.get_device_properties(dev)
     vram_gib = props.total_memory / (1024**3)
+    sm_count = int(props.multi_processor_count)
     name = props.name
     cc = (props.major, props.minor)
 
     if vram_gib < 35.0 and not allow_small_gpu:
         raise RuntimeError(
-            f"Detected `{name}` ({vram_gib:.1f} GiB). Do NOT spend your 300 CU on T4/L4 (slower than your local Blackwell SFF)! "
-            "Select `A100 GPU` or `H100 GPU` in Colab Runtime settings (or pass `--allow-small-gpu` to override)."
+            f"Detected `{name}` ({vram_gib:.1f} GiB). Do NOT spend your 300 CU on T4/L4! "
+            "Provision `--gpu G4` (RTX PRO 6000 Blackwell 96GB), `H100`, or `A100`."
         )
 
+    # First-class Colab `G4` tier: NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB GDDR7, 188 SMs, SM120 GB202)
+    if vram_gib >= 85.0 and cc >= (10, 0):
+        return {
+            "tier": "g4_rtx_pro_6000_blackwell_96gb",
+            "gpu": name,
+            "vram_gib": round(vram_gib, 1),
+            "sm_count": sm_count,
+            "cc": cc,
+            "hbm_layers": 30,
+            "max_seq_len": 24576,
+            "grad_accum": 2,
+            "zero_recompute_below_seq": 20480,
+        }
     if vram_gib >= 65.0 and cc >= (9, 0):
-        return {"gpu": name, "vram_gib": round(vram_gib, 1), "cc": cc, "hbm_layers": 30, "max_seq_len": 24576, "grad_accum": 2}
+        return {"tier": "h100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 24576, "grad_accum": 2, "zero_recompute_below_seq": 16384}
     if vram_gib >= 65.0:
-        return {"gpu": name, "vram_gib": round(vram_gib, 1), "cc": cc, "hbm_layers": 30, "max_seq_len": 16384, "grad_accum": 2}
+        return {"tier": "a100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 16384, "grad_accum": 2, "zero_recompute_below_seq": 12288}
     if vram_gib >= 35.0:
-        return {"gpu": name, "vram_gib": round(vram_gib, 1), "cc": cc, "hbm_layers": 18, "max_seq_len": 12288, "grad_accum": 2}
-    return {"gpu": name, "vram_gib": round(vram_gib, 1), "cc": cc, "hbm_layers": 0, "max_seq_len": 8192, "grad_accum": 2}
+        return {"tier": "a100_40gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 18, "max_seq_len": 12288, "grad_accum": 2, "zero_recompute_below_seq": 0}
+    return {"tier": "small_gpu", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 0, "max_seq_len": 8192, "grad_accum": 2, "zero_recompute_below_seq": 0}
 
 
 def _save_and_push_colab_checkpoint(
@@ -153,7 +167,8 @@ def main() -> None:
     ap.add_argument("--allow-stdin-token", action="store_true")
     ap.add_argument("--allow-small-gpu", action="store_true")
     ap.add_argument("--target-steps", type=int, default=2200)
-    ap.add_argument("--max-seq-len", type=int, default=0, help="0 = auto-select by GPU tier (12K / 16K / 24K)")
+    ap.add_argument("--max-seq-len", type=int, default=0, help="0 = auto-select by GPU tier (24K on G4/H100, 16K on A100 80GB)")
+    ap.add_argument("--grad-accum", type=int, default=0, help="0 = auto-select by GPU tier")
     ap.add_argument("--lr", type=float, default=8.0e-6)
     ap.add_argument("--save-every-minutes", type=float, default=30.0)
     ap.add_argument("--full-26b-upload-every-steps", type=int, default=250)
@@ -170,10 +185,22 @@ def main() -> None:
     hf_user = HfApi(token=hf_token).whoami()["name"]
     ckpt_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-checkpoints"
 
+    # Unlock full Tensor Core TF32 + Flash/MemEfficient SDPA paths on Blackwell GB202 / Hopper
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
+    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+        torch.backends.cuda.enable_flash_sdp(True)
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+
     prof = _detect_colab_gpu_profile(args.allow_small_gpu)
     max_seq_len = int(args.max_seq_len) if args.max_seq_len > 0 else int(prof["max_seq_len"])
-    grad_accum = int(prof["grad_accum"])
-    emit_event("colab_gpu_profile_locked", **{**prof, "effective_max_seq_len": max_seq_len})
+    grad_accum = int(args.grad_accum) if args.grad_accum > 0 else int(prof["grad_accum"])
+    use_grad_ckpt = max_seq_len > int(prof.get("zero_recompute_below_seq", 0))
+    emit_event(
+        "colab_gpu_profile_locked",
+        **{**prof, "effective_max_seq_len": max_seq_len, "effective_grad_accum": grad_accum, "gradient_checkpointing": use_grad_ckpt},
+    )
 
     stop_requested = False
 
@@ -191,6 +218,7 @@ def main() -> None:
         device="cuda:0",
         expert_lr=args.lr,
         nvfp4_qat=True,
+        gradient_checkpointing=use_grad_ckpt,
         hbm_resident_layers=int(prof["hbm_layers"]),
     )
 
@@ -291,12 +319,15 @@ def main() -> None:
             except torch.cuda.OutOfMemoryError:
                 raw_loss = None
                 input_ids = labels = pos_ids = attn_mask = None
-                bundle.model.zero_grad(set_to_none=True)
+                if not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
+                    bundle.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                    use_grad_ckpt = True
+                    emit_event("colab_enabled_grad_checkpointing_dynamically", seq_len=len(cur_ids))
                 if bundle.prefetcher is not None:
                     bundle.prefetcher.synchronize_and_invalidate()
                 gc.collect()
                 torch.cuda.empty_cache()
-                fb = min(8192, len(cur_ids))
+                fb = min(16384 if prof["vram_gib"] >= 85.0 else 8192, len(cur_ids))
                 input_ids = torch.tensor([cur_ids[:fb]], dtype=torch.long, device=dev)
                 labels = torch.tensor([cur_lbl[:fb]], dtype=torch.long, device=dev)
                 pos_ids = torch.tensor([cur_pos[:fb]], dtype=torch.long, device=dev)
