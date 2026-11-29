@@ -406,7 +406,10 @@ def load_split_memory_gemma4_nvfp4(
                 child_mod.to(device="cpu")
                 child_mod.requires_grad_(False)
         if hasattr(model.model, "_modules") and "language_model" in model.model._modules:
-            model.model._modules.move_to_end("language_model", last=False)
+            mods = model.model._modules
+            reordered = {"language_model": mods["language_model"], **{k: v for k, v in mods.items() if k != "language_model"}}
+            mods.clear()
+            mods.update(reordered)
         torch.cuda.empty_cache()
 
     if gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
