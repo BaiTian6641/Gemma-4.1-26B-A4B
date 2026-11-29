@@ -107,12 +107,12 @@ def _detect_colab_gpu_profile(allow_small_gpu: bool) -> dict[str, Any]:
             "hbm_layers": 30,
             "max_seq_len": 24576,
             "grad_accum": 2,
-            "zero_recompute_below_seq": 20480,
+            "zero_recompute_below_seq": 8192,
         }
     if vram_gib >= 65.0 and cc >= (9, 0):
-        return {"tier": "h100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 24576, "grad_accum": 2, "zero_recompute_below_seq": 16384}
+        return {"tier": "h100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 20480, "grad_accum": 2, "zero_recompute_below_seq": 6144}
     if vram_gib >= 65.0:
-        return {"tier": "a100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 16384, "grad_accum": 2, "zero_recompute_below_seq": 12288}
+        return {"tier": "a100_80gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 30, "max_seq_len": 16384, "grad_accum": 2, "zero_recompute_below_seq": 0}
     if vram_gib >= 35.0:
         return {"tier": "a100_40gb", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 18, "max_seq_len": 12288, "grad_accum": 2, "zero_recompute_below_seq": 0}
     return {"tier": "small_gpu", "gpu": name, "vram_gib": round(vram_gib, 1), "sm_count": sm_count, "cc": cc, "hbm_layers": 0, "max_seq_len": 8192, "grad_accum": 2, "zero_recompute_below_seq": 0}
@@ -307,45 +307,46 @@ def main() -> None:
         step_toks = 0
         for b in interleaved:
             cur_ids, cur_lbl, cur_pos, cur_seg = b["input_ids"], b["labels"], b["position_ids"], b["segment_ids"]
-            raw_loss = None
-            input_ids = labels = pos_ids = attn_mask = None
-            try:
-                input_ids = torch.tensor([cur_ids], dtype=torch.long, device=dev)
-                labels = torch.tensor([cur_lbl], dtype=torch.long, device=dev)
-                pos_ids = torch.tensor([cur_pos], dtype=torch.long, device=dev)
-                attn_mask = (torch.tensor([cur_seg], dtype=torch.long, device=dev) > 0).long()
-                raw_loss = fused_softcapped_gemma4_lm_loss(
-                    bundle.model, input_ids=input_ids, attention_mask=attn_mask, labels=labels, position_ids=pos_ids
-                )
-                (raw_loss / len(interleaved)).backward()
-                step_loss += float(raw_loss.detach().item()) / len(interleaved)
-                step_toks += len(cur_ids)
-                del raw_loss, input_ids, labels, pos_ids, attn_mask
-            except torch.cuda.OutOfMemoryError:
+            rungs = [len(cur_ids)] + [r for r in (16384, 12288, 8192) if r < len(cur_ids)]
+            for r_idx, try_len in enumerate(rungs):
+                hit_oom = False
                 raw_loss = None
                 input_ids = labels = pos_ids = attn_mask = None
-                if not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
-                    bundle.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-                    use_grad_ckpt = True
-                    emit_event("colab_enabled_grad_checkpointing_dynamically", seq_len=len(cur_ids))
-                if bundle.prefetcher is not None:
-                    bundle.prefetcher.synchronize_and_invalidate()
-                gc.collect()
-                torch.cuda.empty_cache()
-                fb = min(16384 if prof["vram_gib"] >= 85.0 else 8192, len(cur_ids))
-                input_ids = torch.tensor([cur_ids[:fb]], dtype=torch.long, device=dev)
-                labels = torch.tensor([cur_lbl[:fb]], dtype=torch.long, device=dev)
-                pos_ids = torch.tensor([cur_pos[:fb]], dtype=torch.long, device=dev)
-                attn_mask = (torch.tensor([cur_seg[:fb]], dtype=torch.long, device=dev) > 0).long()
-                if (labels != -100).any():
+                try:
+                    s_ids = cur_ids[:try_len]
+                    s_lbl = cur_lbl[:try_len]
+                    s_pos = cur_pos[:try_len]
+                    s_seg = cur_seg[:try_len]
+                    if not any(x != -100 for x in s_lbl):
+                        break
+                    input_ids = torch.tensor([s_ids], dtype=torch.long, device=dev)
+                    labels = torch.tensor([s_lbl], dtype=torch.long, device=dev)
+                    pos_ids = torch.tensor([s_pos], dtype=torch.long, device=dev)
+                    attn_mask = (torch.tensor([s_seg], dtype=torch.long, device=dev) > 0).long()
                     raw_loss = fused_softcapped_gemma4_lm_loss(
                         bundle.model, input_ids=input_ids, attention_mask=attn_mask, labels=labels, position_ids=pos_ids
                     )
                     (raw_loss / len(interleaved)).backward()
                     step_loss += float(raw_loss.detach().item()) / len(interleaved)
-                    step_toks += fb
-                    del raw_loss
-                del input_ids, labels, pos_ids, attn_mask
+                    step_toks += len(s_ids)
+                    del raw_loss, input_ids, labels, pos_ids, attn_mask
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    hit_oom = True
+                    raw_loss = None
+                    input_ids = labels = pos_ids = attn_mask = None
+                    if r_idx + 1 >= len(rungs):
+                        raise
+                # Outside `except:` block so Python drops `sys.exc_info()[2]` traceback frame refs before freeing VRAM!
+                if hit_oom:
+                    if not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
+                        bundle.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                        use_grad_ckpt = True
+                    if bundle.prefetcher is not None:
+                        bundle.prefetcher.synchronize_and_invalidate()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    emit_event("colab_oom_stepdown", failed_seq_len=try_len, next_seq_len=rungs[r_idx + 1], grad_ckpt=use_grad_ckpt)
 
         diag = opt.step(max_grad_norm=0.8)
         bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)

@@ -78,8 +78,8 @@ def _acquire_g4_or_h100_with_30s_sniper(
     from colab_cli.state import SessionState, StateStore
 
     acc_map = {"G4": Accelerator.G4, "H100": Accelerator.H100}
-    allowed_set = {Accelerator.G4, Accelerator.H100}
     ordered_accs = [acc_map[g] for g in priority_order if g in acc_map]
+    allowed_set = set(ordered_accs)
 
     store = StateStore(str(SESSION_CFG))
     t_start = time.monotonic()
@@ -210,7 +210,7 @@ def main() -> None:
     ap.add_argument("--poll-interval", type=float, default=30.0, help="Seconds to wait between sniper rounds (default: 30s)")
     ap.add_argument("--max-poll-hours", type=float, default=48.0)
     ap.add_argument("--target-steps", type=int, default=1800)
-    ap.add_argument("--max-seq-len", type=int, default=20480, help="20480 unlocks zero-recompute turbo mode on 96GB G4 (+35% TFLOPS)")
+    ap.add_argument("--max-seq-len", type=int, default=0, help="0 = auto by GPU tier (24576 on 96GB G4, 20480 on 80GB H100)")
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--save-every-minutes", type=float, default=25.0)
     ap.add_argument("--full-26b-upload-every-steps", type=int, default=200)
@@ -293,48 +293,175 @@ def main() -> None:
         finally:
             Path(tmp_tok_path).unlink(missing_ok=True)
 
-        train_py = f"""
-import os, subprocess, sys
+        daemon_launch_py = f"""
+import json, os, subprocess, sys
 from pathlib import Path
-
-def _stream_cmd(cmd, env):
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        print(line, end="", flush=True)
-    rc = proc.wait()
-    if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd)
 
 shm_tok = Path("/dev/shm/.gemma41_hf_tok")
 tok_val = shm_tok.read_text(encoding="utf-8").strip()
 shm_tok.unlink(missing_ok=True)
 
-env = dict(os.environ)
-env["HF_TOKEN"] = tok_val
-env["PYTHONUNBUFFERED"] = "1"
-repo = "/content/Gemma-4.1-26B-A4B"
+runner_path = Path("/content/g4_daemon_runner.py")
+log_path = Path("/content/g4_train.log")
+pid_path = Path("/content/g4_train.pid")
+exit_path = Path("/content/g4_train.exit")
+exit_path.unlink(missing_ok=True)
+log_path.unlink(missing_ok=True)
 
-_stream_cmd([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env)
-_stream_cmd([
-    sys.executable,
-    f"{{repo}}/scripts/run_colab_300cu_long_sft.py",
-    "--work-root", "/content/work",
-    "--target-steps", "{args.target_steps}",
-    "--max-seq-len", "{args.max_seq_len}",
-    "--grad-accum", "{args.grad_accum}",
-    "--save-every-minutes", "{args.save_every_minutes}",
-    "--full-26b-upload-every-steps", "{args.full_26b_upload_every_steps}",
-    "--max-wall-hours", "{args.max_wall_hours}",
-    "--ckpt-subfolder", {args.ckpt_subfolder!r},
-], env)
+runner_code = '''import os, subprocess, sys
+from pathlib import Path
+
+exit_p = Path("/content/g4_train.exit")
+rc = 1
+try:
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    repo = "/content/Gemma-4.1-26B-A4B"
+    subprocess.run([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env=env, check=True)
+    subprocess.run([
+        sys.executable,
+        f"{{repo}}/scripts/run_colab_300cu_long_sft.py",
+        "--work-root", "/content/work",
+        "--target-steps", "{args.target_steps}",
+        "--max-seq-len", "{args.max_seq_len}",
+        "--grad-accum", "{args.grad_accum}",
+        "--save-every-minutes", "{args.save_every_minutes}",
+        "--full-26b-upload-every-steps", "{args.full_26b_upload_every_steps}",
+        "--max-wall-hours", "{args.max_wall_hours}",
+        "--ckpt-subfolder", {args.ckpt_subfolder!r},
+    ], env=env, check=True)
+    rc = 0
+except subprocess.CalledProcessError as exc:
+    rc = exc.returncode or 1
+    print(f"DAEMON_SUBPROCESS_FAILED rc={{rc}}", flush=True)
+except Exception as exc:
+    rc = 1
+    print(f"DAEMON_EXCEPTION {{type(exc).__name__}}: {{exc}}", flush=True)
+finally:
+    tmp_e = Path("/content/g4_train.exit.tmp")
+    tmp_e.write_text(str(rc), encoding="utf-8")
+    tmp_e.replace(exit_p)
+sys.exit(rc)
+'''
+runner_path.write_text(runner_code, encoding="utf-8")
+
+child_env = dict(os.environ)
+child_env["HF_TOKEN"] = tok_val
+child_env["PYTHONUNBUFFERED"] = "1"
+child_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
+log_fh = open(log_path, "ab", buffering=0)
+proc = subprocess.Popen(
+    [sys.executable, str(runner_path)],
+    env=child_env,
+    stdin=subprocess.DEVNULL,
+    stdout=log_fh,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+log_fh.close()
+del tok_val, child_env
+pid_path.write_text(str(proc.pid), encoding="utf-8")
+print("@@GEMMA41_DAEMON@@" + json.dumps({{"pid": proc.pid}}) + "@@END@@", flush=True)
 """
         _emit("colab_maxflop_training_launching", session=sess, accelerator=acquired["accelerator"], max_seq_len=args.max_seq_len, target_steps=args.target_steps)
-        _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=train_py)
+        _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=daemon_launch_py)
+
+        # 25s heartbeat & auto-token-refreshing log tailer (immune to 1h proxy-token rotation & transient Wi-Fi blips!)
+        log_offset = 0
+        consecutive_poll_errors = 0
+        dead_grace_checks = 0
+        while True:
+            poll_py = (
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "log_p, exit_p, pid_p = Path('/content/g4_train.log'), Path('/content/g4_train.exit'), Path('/content/g4_train.pid')\n"
+                f"off = {log_offset}\n"
+                "raw = b''\n"
+                "if log_p.is_file():\n"
+                "    with open(log_p, 'rb') as fh:\n"
+                "        fh.seek(off)\n"
+                "        raw = fh.read(262144)\n"
+                "        off += len(raw)\n"
+                "exit_rc = None\n"
+                "if exit_p.is_file():\n"
+                "    try:\n"
+                "        exit_rc = int(exit_p.read_text().strip())\n"
+                "    except Exception:\n"
+                "        exit_rc = 1\n"
+                "alive = False\n"
+                "if pid_p.is_file():\n"
+                "    try:\n"
+                "        os.kill(int(pid_p.read_text().strip()), 0)\n"
+                "        alive = True\n"
+                "    except OSError:\n"
+                "        alive = False\n"
+                "print('@@GEMMA41_POLL@@' + json.dumps({'offset': off, 'alive': alive, 'exit_rc': exit_rc, 'more': len(raw) == 262144, 'chunk': raw.decode('utf-8', errors='replace')}) + '@@END@@', flush=True)\n"
+            )
+            cp = subprocess.run(
+                [str(COLAB_SH), "exec", "-s", sess, "--timeout", "60"],
+                input=poll_py,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            out_txt = (cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")
+            s_idx = out_txt.find("@@GEMMA41_POLL@@")
+            e_idx = out_txt.find("@@END@@", s_idx + 16) if s_idx >= 0 else -1
+            if cp.returncode != 0 or s_idx < 0 or e_idx < 0:
+                consecutive_poll_errors += 1
+                _emit("colab_poll_transient_retry", retry=consecutive_poll_errors, rc=cp.returncode)
+                if consecutive_poll_errors >= 24:
+                    raise RuntimeError(f"Lost contact with Colab session `{sess}` after 24 consecutive retries:\n{out_txt[-600:]}")
+                time.sleep(15.0)
+                continue
+
+            consecutive_poll_errors = 0
+            payload = json.loads(out_txt[s_idx + 16 : e_idx])
+            chunk = str(payload.get("chunk", ""))
+            if chunk:
+                sys.stdout.write(chunk)
+                if not chunk.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            log_offset = int(payload["offset"])
+            exit_rc = payload.get("exit_rc")
+            alive = bool(payload.get("alive"))
+            has_more = bool(payload.get("more"))
+
+            if has_more:
+                time.sleep(1.0)
+                continue
+            if exit_rc is not None:
+                _emit("colab_daemon_finished", session=sess, exit_rc=exit_rc)
+                if int(exit_rc) != 0:
+                    raise subprocess.CalledProcessError(int(exit_rc), ["run_colab_300cu_long_sft.py"])
+                break
+            if not alive:
+                dead_grace_checks += 1
+                if dead_grace_checks >= 2:
+                    _emit("colab_daemon_unexpected_exit", session=sess)
+                    raise RuntimeError(f"Remote training daemon exited without status file on `{sess}`.")
+                time.sleep(3.0)
+                continue
+            dead_grace_checks = 0
+            time.sleep(25.0)
     finally:
         if not args.keep_vm:
-            _emit("colab_releasing_vm", session=sess)
+            _emit("colab_releasing_vm", session=sess, endpoint=acquired.get("endpoint"))
             _run_school_colab(["stop", "-s", sess], check=False)
+            try:
+                from colab_cli.auth import AuthProvider, get_credentials
+                from colab_cli.client import Client, Prod
+
+                cli_end = Client(Prod(), get_credentials(provider=AuthProvider.OAUTH2))
+                ep = str(acquired.get("endpoint", ""))
+                if ep and any(a.endpoint == ep for a in cli_end.list_assignments()):
+                    cli_end.unassign(ep)
+                    _emit("colab_endpoint_unassigned_fallback", endpoint=ep)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
