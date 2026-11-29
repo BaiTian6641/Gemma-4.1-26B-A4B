@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-29T13:12:00-06:00",
+  "updated_at": "2026-11-29T14:42:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -57,8 +57,8 @@
     "export_bytes_gb": 18.79
   },
   "turbo_engine_qualification": {
-    "status": "verified_and_hot_swapped",
-    "unit_tests_passed": "10/10",
+    "status": "v2_sm120_flex_and_swizzled_gemm_verified",
+    "unit_tests_passed": "11/11 (CPU + SM120 CUDA)",
     "pinned_layers": 30,
     "safetensors_gpu_direct_load_seconds": 6.62,
     "h2d_dma_ms": 37.55,
@@ -119,12 +119,12 @@
       "report_path": "work/reports/EVAL_v2_full_STAGE2.json"
     },
     "phase_5_stage3_guard_rsi_round1_and_distillation": {
-      "status": "in_progress",
-      "gate": "Running 4 outer rounds of 10240-context Google GUARD RSI (Soft-HURT gate across 6 domain tracks + APOLLO/COAT self-distillation)"
+      "status": "completed",
+      "gate": "GUARD RSI Round 1 PASS (gain_rate=0.3333, hurt_rate=0.0, pinned_regressions=0, pinned_rules=5, 20-step APOLLO/COAT distill_loss=0.4211)"
     },
     "phase_6_stage4_guard_rsi_round2_and_distillation": {
-      "status": "pending",
-      "gate": "GUARD pinned-rule expansion + Soft-HURT promotion + reshuffled outer-loop weight distillation #2-4"
+      "status": "in_progress",
+      "gate": "GUARD RSI Round 2 PASS (hurt_rate=0.0, pinned_rules=6, 20-step distill_loss=0.7363); running mid-RSI 8-track eval + Rounds 3-4"
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "pending",
@@ -132,19 +132,20 @@
     }
   },
   "colab_g4_maxflop_campaign": {
-    "status": "running",
+    "status": "sniper_reacquiring_for_v2_resume",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
+    "engine_version": "v2_sm120_flex_sliding_20unckpt_swizzled_triton_moe",
     "max_seq_len": 24576,
     "grad_accum": 2,
     "hbm_resident_layers": 30,
     "target_steps": 1800,
-    "latest_verified_step": 295,
-    "latest_loss": 0.7636,
-    "steady_tok_per_s": 674.4,
-    "peak_vram_gb": 63.07,
+    "latest_verified_step": 320,
+    "latest_loss": 0.5192,
+    "v1_steady_tok_per_s": 674.4,
+    "peak_vram_gb": 63.13,
     "private_hf_checkpoint_subfolder": "colab_g4_pro_max",
-    "verified_hf_full_26b_sync_steps": [160, 295],
-    "verified_hf_sync_steps": [23, 44, 66, 87, 108, 141, 160, 193, 227, 261, 295]
+    "verified_hf_full_26b_sync_steps": [160, 295, 320],
+    "verified_hf_sync_steps": [23, 44, 66, 87, 108, 141, 160, 193, 227, 261, 295, 320]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
