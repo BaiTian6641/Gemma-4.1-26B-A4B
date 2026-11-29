@@ -152,6 +152,10 @@ def update_state_ledger(
     return state
 
 
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 def emit_event(event: str, **fields: Any) -> None:
     rec = {
         "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),

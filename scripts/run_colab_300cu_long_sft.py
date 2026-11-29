@@ -36,8 +36,13 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from datetime import datetime, timezone
 from gemma41.apollo_optimizer import ApolloMergedOptimizer, build_gemma4_apollo_param_groups
-from gemma41.common import atomic_write_json, emit_event, resolve_hf_token, utc_now_iso
+from gemma41.common import atomic_write_json, emit_event, resolve_hf_token
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 from gemma41.full_gemma4_loader import LoadedSplitGemma4Bundle, load_split_memory_gemma4_nvfp4
 from gemma41.rolling_shuffle import (
     WindowedSampleMixer,

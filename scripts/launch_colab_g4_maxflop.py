@@ -268,7 +268,7 @@ def main() -> None:
         _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=bootstrap_py)
 
         # Sync latest local kernel/trainer scripts directly
-        for rel in ("src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
+        for rel in ("src/gemma41/common.py", "src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
             _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
 
         # Verify all imports in `run_colab_300cu_long_sft.py --help` BEFORE downloading 18.8 GB!
