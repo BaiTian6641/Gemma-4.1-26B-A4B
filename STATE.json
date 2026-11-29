@@ -1,12 +1,39 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-29T15:40:00-06:00",
+  "updated_at": "2026-11-29T16:51:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
   "target_hf_release_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4",
-  "target_hf_checkpoint_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-checkpoints",
+  "target_hf_checkpoint_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-{a,b}",
+  "audit_gates": {
+    "gate_0_operator_and_pingpong_backup": {
+      "status": "passed",
+      "verified_at": "2026-11-29T16:49:53-06:00",
+      "device": "NVIDIA RTX PRO 4000 Blackwell SFF (cuda:0, SM120)",
+      "pytest_suite": "tests/test_gate0_operator_and_backup.py + tests/test_phase1_engine.py (15/15 passed)",
+      "metrics": {
+        "packed_2seg_seg2_max_abs_diff": 0.0,
+        "packed_2seg_ckpt_seg2_max_abs_diff": 0.0,
+        "buggy_flat_mask_leak_ref": 3.528707,
+        "grad_accum_4_microbatch_1_to_3_byte_diff": 0,
+        "down_moment_shape": [4, 64, 704],
+        "gate_up_moment_shape": [4, 1408, 64],
+        "apollo_clip_ratio_at_0_25": 0.25,
+        "pingpong_two_phase_crash_and_sha_fault_survival": true
+      }
+    },
+    "gate_1_multiturn_causal_mask_and_13gram_dedup": {
+      "status": "in_progress"
+    },
+    "gate_2_onpolicy_ftpo_and_dynamic_guard_rsi": {
+      "status": "pending"
+    },
+    "gate_3_real_sandbox_and_hfe_pass4_eval": {
+      "status": "pending"
+    }
+  },
   "workstation": {
     "host": "192.168.8.235",
     "hostname": "fedora-ms-02-ultra",

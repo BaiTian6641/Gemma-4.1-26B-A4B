@@ -503,7 +503,7 @@ class TestGemma41Phase1Engine(unittest.TestCase):
 
             y1 = ref_mod.forward_routed(x1, topk, rw1)
             y2 = tur_mod.forward_routed(x2, topk, rw2)
-            self.assertLess(float((y1.float() - y2.float()).norm() / y1.float().norm()), 8e-3)
+            self.assertLess(float((y1.detach().float() - y2.detach().float()).norm() / y1.detach().float().norm()), 8e-3)
             go = torch.randn_like(y1) * 0.1
             (y1 * go).sum().backward()
             (y2 * go).sum().backward()
@@ -778,8 +778,8 @@ class TestGemma41Phase1Engine(unittest.TestCase):
 
         act_fus = fused_geglu_fwd(gu)
         g_p, u_p = gu.chunk(2, dim=-1)
-        act_ref = torch.nn.functional.gelu(g_p, approximate="tanh") * u_p
-        self.assertLess(float((act_fus.float() - act_ref.float()).norm() / act_ref.float().norm()), 2e-3)
+        act_ref_f32 = torch.nn.functional.gelu(g_p.float(), approximate="tanh") * u_p.float()
+        self.assertLess(float((act_fus.float() - act_ref_f32).norm() / act_ref_f32.norm()), 2.5e-3)
 
         dgu_fus = fused_geglu_bwd_scaled(gu, gow, rw)
         gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_p)

@@ -530,3 +530,219 @@ class TwoSlotHFCheckpointManager:
             pruned.append(oldest.name)
         receipt["pruned_slots"] = pruned
         return receipt
+
+
+class PingPongHFCheckpointManager:
+    """Zero-Single-Point-Loss Dual-Repo Ping-Pong HF Checkpoint Synchronizer (`-ckpt-a` <-> `-ckpt-b`).
+
+    Guarantees that `live_repo` is NEVER deleted or mutated while `standby_repo` is uploading:
+    1. Identifies whichever of `repo_a` / `repo_b` holds the highest verified `step` (`live_repo`).
+    2. Uploads the new checkpoint to the opposite `standby_repo`.
+    3. Verifies remote file existence, exact byte counts, and LFS SHA-256 digests on `standby_repo`.
+    4. ONLY AFTER `standby_repo` passes 100% verification (and contains a complete full-26B snapshot
+       if `live_repo` held full-26B weights) does it prune `live_repo` to reclaim HF storage quota.
+    """
+
+    def __init__(
+        self,
+        *,
+        hf_user: str,
+        api: Any,
+        repo_a_suffix: str = "Gemma-4.1-26B-A4B-NVFP4-ckpt-a",
+        repo_b_suffix: str = "Gemma-4.1-26B-A4B-NVFP4-ckpt-b",
+        legacy_repo_suffix: str = "Gemma-4.1-26B-A4B-NVFP4-checkpoints",
+        download_fn: Any = None,
+    ) -> None:
+        self.hf_user = hf_user
+        self.api = api
+        self.repo_a = f"{hf_user}/{repo_a_suffix}"
+        self.repo_b = f"{hf_user}/{repo_b_suffix}"
+        self.legacy_repo = f"{hf_user}/{legacy_repo_suffix}"
+        self._download_fn = download_fn
+
+    def _download_json(self, repo_id: str, path_in_repo: str) -> dict[str, Any] | None:
+        try:
+            if self._download_fn is not None:
+                raw_path = self._download_fn(repo_id=repo_id, filename=path_in_repo, repo_type="model")
+            else:
+                from huggingface_hub import hf_hub_download
+
+                tok = getattr(self.api, "token", None)
+                raw_path = hf_hub_download(repo_id=repo_id, filename=path_in_repo, repo_type="model", token=tok)
+            return json.loads(Path(raw_path).read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def verify_remote_slot(
+        self,
+        repo_id: str,
+        *,
+        subfolder: str,
+        expected_files: Sequence[dict[str, Any]],
+        require_committed_marker: bool = True,
+    ) -> bool:
+        sub = subfolder.strip("/")
+        remote_tree = {
+            item.path: item
+            for item in self.api.list_repo_tree(
+                repo_id,
+                path_in_repo=sub,
+                repo_type="model",
+                recursive=True,
+                expand=True,
+            )
+        }
+        if require_committed_marker:
+            committed_rpath = f"{sub}/COMMITTED.json" if sub else "COMMITTED.json"
+            if committed_rpath not in remote_tree or int(getattr(remote_tree[committed_rpath], "size", 0) or 0) <= 0:
+                raise RuntimeError(f"Missing remote COMMITTED.json in {repo_id}:{committed_rpath}")
+        for f in expected_files:
+            rpath = f"{sub}/{f['path']}" if sub else str(f["path"])
+            if rpath not in remote_tree:
+                raise RuntimeError(f"Missing remote file {rpath} in {repo_id}")
+            r_item = remote_tree[rpath]
+            if int(getattr(r_item, "size", -1)) != int(f["bytes"]):
+                raise RuntimeError(
+                    f"Remote size mismatch for {repo_id}:{rpath} (got {getattr(r_item, 'size', -1)}, expected {f['bytes']})"
+                )
+            lfs = getattr(r_item, "lfs", None)
+            r_sha = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
+            if r_sha is not None and r_sha != f["sha256"]:
+                raise RuntimeError(
+                    f"Remote SHA256 mismatch for {repo_id}:{rpath} (got {r_sha}, expected {f['sha256']})"
+                )
+        return True
+
+    def find_latest_valid_remote(
+        self,
+        subfolder: str,
+        *,
+        include_legacy_fallback: bool = False,
+        require_full_26b: bool = False,
+    ) -> dict[str, Any] | None:
+        sub = subfolder.strip("/")
+        committed_rel = f"{sub}/COMMITTED.json" if sub else "COMMITTED.json"
+        candidates = [self.repo_a, self.repo_b] + ([self.legacy_repo] if include_legacy_fallback else [])
+        valid_hits: list[dict[str, Any]] = []
+        for rid in candidates:
+            meta = self._download_json(rid, committed_rel)
+            if not isinstance(meta, dict) or "step" not in meta:
+                continue
+            if require_full_26b and not bool(meta.get("uploaded_full_26b", True)):
+                continue
+            exp_files = meta.get("uploaded_files")
+            try:
+                if isinstance(exp_files, list) and exp_files:
+                    self.verify_remote_slot(rid, subfolder=sub, expected_files=exp_files)
+                else:
+                    tree_paths = {
+                        item.path
+                        for item in self.api.list_repo_tree(rid, path_in_repo=sub, repo_type="model", recursive=True)
+                    }
+                    bb_rel = f"{sub}/active_backbone.safetensors" if sub else "active_backbone.safetensors"
+                    if bb_rel not in tree_paths:
+                        continue
+            except Exception:
+                continue
+            valid_hits.append({"repo_id": rid, "step": int(meta["step"]), "committed": meta})
+        if not valid_hits:
+            return None
+        valid_hits.sort(key=lambda x: (x["step"], 1 if x["repo_id"] in (self.repo_a, self.repo_b) else 0))
+        return valid_hits[-1]
+
+    def upload_and_rotate(
+        self,
+        slot_dir: str | Path,
+        *,
+        subfolder: str,
+        step: int,
+        stage: str,
+        sampler_state: dict[str, Any],
+        metrics: dict[str, Any] | None = None,
+        sizes: dict[str, int] | None = None,
+        upload_full: bool = True,
+        prune_old_live: bool = True,
+    ) -> dict[str, Any]:
+        sdir = Path(slot_dir)
+        sub = subfolder.strip("/")
+        live_info = self.find_latest_valid_remote(sub, include_legacy_fallback=False)
+        live_repo = live_info["repo_id"] if live_info is not None else None
+        standby_repo = self.repo_b if live_repo == self.repo_a else self.repo_a
+
+        ignore = [] if upload_full else ["routed_experts_master.safetensors"]
+        uploaded_files: list[dict[str, Any]] = []
+        for fp in sorted(sdir.rglob("*")):
+            if not fp.is_file() or fp.name == "COMMITTED.json":
+                continue
+            rel = str(fp.relative_to(sdir))
+            if rel in ignore:
+                continue
+            uploaded_files.append({"path": rel, "bytes": fp.stat().st_size, "sha256": sha256_file(fp)})
+
+        committed = {
+            "status": "COMMITTED",
+            "stage": str(stage),
+            "step": int(step),
+            "uploaded_full_26b": bool(upload_full),
+            "uploaded_files": uploaded_files,
+            "sampler_state": sampler_state,
+            "metrics": metrics or {},
+            "sizes": sizes or {},
+            "timestamp": time.time(),
+        }
+        atomic_write_json(sdir / "COMMITTED.json", committed)
+
+        # Two-Phase Atomic Upload to `standby_repo` (`live_repo` stays 100% untouched!):
+        # Phase A: Upload all payload tensors WITHOUT `COMMITTED.json`, then verify remote sizes + LFS SHA-256.
+        #          If upload or verification fails, roll back `standby_repo` so an unverified commit never lingers!
+        # Phase B: Seal `standby_repo` by uploading `COMMITTED.json`, re-verify seal, and ONLY THEN prune `live_repo`.
+        try:
+            self.api.delete_repo(repo_id=standby_repo, repo_type="model", missing_ok=True)
+        except Exception:
+            pass
+        try:
+            self.api.create_repo(repo_id=standby_repo, repo_type="model", private=True, exist_ok=True)
+            self.api.upload_folder(
+                repo_id=standby_repo,
+                repo_type="model",
+                folder_path=str(sdir),
+                path_in_repo=sub,
+                ignore_patterns=list(ignore) + ["COMMITTED.json"],
+                commit_message=f"PingPong stage-A payload {stage} step {step}",
+            )
+            self.verify_remote_slot(
+                standby_repo, subfolder=sub, expected_files=uploaded_files, require_committed_marker=False
+            )
+            committed_rpath = f"{sub}/COMMITTED.json" if sub else "COMMITTED.json"
+            self.api.upload_file(
+                path_or_fileobj=str(sdir / "COMMITTED.json"),
+                path_in_repo=committed_rpath,
+                repo_id=standby_repo,
+                repo_type="model",
+                commit_message=f"PingPong stage-B seal {stage} step {step} ({'full 26B' if upload_full else 'backbone+cursor'})",
+            )
+            self.verify_remote_slot(
+                standby_repo, subfolder=sub, expected_files=uploaded_files, require_committed_marker=True
+            )
+        except Exception:
+            try:
+                self.api.delete_repo(repo_id=standby_repo, repo_type="model", missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+        pruned_prev = False
+        live_had_full = bool(live_info["committed"].get("uploaded_full_26b", True)) if live_info is not None else False
+        can_prune_live = bool(prune_old_live and live_repo and live_repo != standby_repo and (upload_full or not live_had_full))
+        if can_prune_live:
+            self.api.delete_repo(repo_id=live_repo, repo_type="model", missing_ok=True)
+            pruned_prev = True
+
+        return {
+            "active_repo": standby_repo,
+            "previous_live_repo": live_repo,
+            "pruned_previous_live": pruned_prev,
+            "step": int(step),
+            "uploaded_full_26b": bool(upload_full),
+            "verified_files": len(uploaded_files),
+        }

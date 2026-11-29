@@ -1148,14 +1148,18 @@ class Batched3DExpertApolloOptimizer:
         q_fp8_gpu_cur: torch.Tensor,
         scale_f32_gpu_cur: torch.Tensor,
         grad_3d_gpu: torch.Tensor,
-        grad_accum_scale: float = 1.0,
+        clip_coef: float = 1.0,
+        grad_accum_scale: float | None = None,
     ) -> int:
-        if self.lr <= 0.0:
+        eff_clip = float(grad_accum_scale) if (grad_accum_scale is not None and clip_coef == 1.0) else float(clip_coef)
+        if self.lr <= 0.0 or eff_clip <= 0.0:
             return 0
         dev = grad_3d_gpu.device
         is_cuda = dev.type == "cuda"
         num_e, rows, cols = grad_3d_gpu.shape
-        proj_side = "left" if rows <= cols else "right"
+        # APOLLO (`arXiv:2412.05270`): compress the LARGER dimension (`rows >= cols` -> `"left"`, else `"right"`),
+        # saving 4x moment RAM on `down_proj` `[E, 2816, 704]` and 2x on `gate_up` `[E, 1408, 2816]`!
+        proj_side = "left" if rows >= cols else "right"
         proj_dim = rows if proj_side == "left" else cols
         rank = min(self.rank, rows, cols)
         m_shape = (num_e, rank, cols) if proj_side == "left" else (num_e, rows, rank)
@@ -1195,6 +1199,18 @@ class Batched3DExpertApolloOptimizer:
         basis_all = self._basis_3d(num_e, rank, proj_dim, epoch, dev)
         exp_avg_all = self.codec.decode(st.exp_avg_fp8, device=dev)
         exp_avg_sq_all = self.codec.decode(st.exp_avg_sq_fp8, device=dev)
+
+        if t > 1 and (t - 1) % self.update_proj_gap == 0:
+            old_basis = self._basis_3d(num_e, rank, proj_dim, epoch - 1, dev)
+            transfer = torch.bmm(basis_all, old_basis.transpose(1, 2))
+            if proj_side == "left":
+                exp_avg_all = torch.bmm(transfer, exp_avg_all)
+                exp_avg_sq_all = exp_avg_sq_all.mean(dim=1, keepdim=True).expand_as(exp_avg_sq_all).clone()
+            else:
+                exp_avg_all = torch.bmm(exp_avg_all, transfer.transpose(1, 2))
+                exp_avg_sq_all = exp_avg_sq_all.mean(dim=2, keepdim=True).expand_as(exp_avg_sq_all).clone()
+            del old_basis, transfer
+
         prev_n_all = st.prev_norms if st.prev_norms.device == dev else st.prev_norms.to(device=dev, non_blocking=True)
         updated_prev_all = prev_n_all.clone()
         active_i8 = torch.zeros((num_e,), dtype=torch.int8, device=dev)
@@ -1214,16 +1230,11 @@ class Batched3DExpertApolloOptimizer:
             g_norms = torch.linalg.vector_norm(g, dim=(1, 2))
             active = (g_norms > 0.0) & torch.isfinite(g_norms)
             active_i8[e0:e1] = active.to(torch.int8)
-            clip_s = torch.where(
-                active,
-                torch.where(g_norms > 1.0, 1.0 / (g_norms + 1e-6), torch.ones_like(g_norms)) * float(grad_accum_scale),
-                torch.zeros_like(g_norms),
-            )
-            g.mul_(clip_s.view(ce, 1, 1))
+            act_m = active.view(ce, 1, 1)
+            g = torch.where(act_m, g, torch.zeros_like(g))
 
             b_sub = basis_all[e0:e1]
             r_grad = torch.bmm(b_sub, g) if proj_side == "left" else torch.bmm(g, b_sub.transpose(1, 2))
-            act_m = active.view(ce, 1, 1)
 
             m_sub = exp_avg_all[e0:e1]
             v_sub = exp_avg_sq_all[e0:e1]
@@ -1243,6 +1254,9 @@ class Batched3DExpertApolloOptimizer:
             lim = torch.where(over, (prev_n * 1.01) / (cur_norms + self.eps), torch.ones_like(cur_norms))
             g.mul_(lim.view(ce, 1, 1))
             updated_prev_all[e0:e1] = torch.where(active, cur_norms * lim, prev_n)
+            # Apply global `clip_coef` AFTER scale-invariant `c_scale` so gradient clipping is exact!
+            if eff_clip != 1.0:
+                g.mul_(eff_clip)
             grad_3d_gpu[e0:e1].copy_(g.to(grad_3d_gpu.dtype))
             del g
 
@@ -1254,6 +1268,10 @@ class Batched3DExpertApolloOptimizer:
             self._sync_dict_to_pinned_cpu(st.exp_avg_fp8, self.codec.encode(exp_avg_all, signed=True), is_cuda)
             self._sync_dict_to_pinned_cpu(st.exp_avg_sq_fp8, self.codec.encode(exp_avg_sq_all, signed=False), is_cuda)
         del exp_avg_all, exp_avg_sq_all
+
+        active_count = int((active_i8 > 0).sum().item())
+        if active_count == 0:
+            return 0
 
         if HAS_TRITON and is_cuda and grad_3d_gpu.dtype == torch.bfloat16 and _cuda_supports_triton_fp8(dev):
             total_blk = rows * n_blk
@@ -1276,9 +1294,9 @@ class Batched3DExpertApolloOptimizer:
             if q_fp8_cpu.data_ptr() != q_out_gpu.data_ptr():
                 q_fp8_cpu.copy_(q_out_gpu, non_blocking=True)
                 scale_f32_cpu.copy_(s_out_gpu, non_blocking=True)
-            return num_e
+            return active_count
 
-        # CPU / non-BF16 fallback
+        # CPU / FP32 / non-BF16 exact fallback
         rng = self._rng(dev)
         for e0 in range(0, num_e, chunk_e):
             e1 = min(num_e, e0 + chunk_e)
@@ -1304,7 +1322,7 @@ class Batched3DExpertApolloOptimizer:
             q_new = blocks.to(torch.float8_e4m3fn).reshape(ce, rows, cols)
             q_fp8_cpu[e0:e1].copy_(torch.where(act_m, q_new, q_fp8_gpu_cur[e0:e1]), non_blocking=True)
             scale_f32_cpu[e0:e1].copy_(torch.where(active.view(ce, 1, 1), new_scale, scale_f32_gpu_cur[e0:e1]), non_blocking=True)
-        return num_e
+        return active_count
 
 
 class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
@@ -1482,71 +1500,17 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                 del w_gu
             del hidden_flat
 
-            # 2. Sequenced Grouped `dW` + Batched 3D Zero-Sync `APOLLO` (`dw_dn` freed before `dw_gu` -> `-484 MiB` peak VRAM!)
-            bank = moe_mod.contiguous_bank
-            opt_stream = moe_mod.prefetcher.opt_stream
-            use_async_opt = opt_stream is not None and dev.type == "cuda"
-
+            # 2. Sequenced Grouped `dW` + Microbatch-Exact Deferred Accumulation (`0` in-backward weight mutation!)
+            # Expert master weights stay 100% byte-identical across microbatches `1..grad_accum` until `opt.step()`!
             dw_dn = grouped_wgrad_tn(dy_perm, act, offs, out_dtype=dt)
             del dy_perm, act
-            if use_async_opt:
-                assert opt_stream is not None
-                opt_stream.wait_stream(torch.cuda.current_stream(dev))
-                with torch.cuda.stream(opt_stream):
-                    moe_mod.batched_opt.update_3d_bank(
-                        layer_idx=moe_mod.layer_idx,
-                        proj_kind="down",
-                        q_fp8_cpu=bank.dn_q_fp8,
-                        scale_f32_cpu=bank.dn_scale_f32,
-                        q_fp8_gpu_cur=dn_q,
-                        scale_f32_gpu_cur=dn_s,
-                        grad_3d_gpu=dw_dn,
-                        grad_accum_scale=moe_mod.grad_accum_scale,
-                    )
-                dw_dn.record_stream(opt_stream)
-            else:
-                moe_mod.batched_opt.update_3d_bank(
-                    layer_idx=moe_mod.layer_idx,
-                    proj_kind="down",
-                    q_fp8_cpu=bank.dn_q_fp8,
-                    scale_f32_cpu=bank.dn_scale_f32,
-                    q_fp8_gpu_cur=dn_q,
-                    scale_f32_gpu_cur=dn_s,
-                    grad_3d_gpu=dw_dn,
-                    grad_accum_scale=moe_mod.grad_accum_scale,
-                )
+            moe_mod.accumulate_3d_grad("down", dw_dn)
             del dw_dn
 
             dw_gu = grouped_wgrad_tn(d_gu, x_perm, offs, out_dtype=dt)
             del d_gu, x_perm
-            if use_async_opt:
-                assert opt_stream is not None
-                opt_stream.wait_stream(torch.cuda.current_stream(dev))
-                with torch.cuda.stream(opt_stream):
-                    moe_mod.batched_opt.update_3d_bank(
-                        layer_idx=moe_mod.layer_idx,
-                        proj_kind="gate_up",
-                        q_fp8_cpu=bank.gu_q_fp8,
-                        scale_f32_cpu=bank.gu_scale_f32,
-                        q_fp8_gpu_cur=gu_q,
-                        scale_f32_gpu_cur=gu_s,
-                        grad_3d_gpu=dw_gu,
-                        grad_accum_scale=moe_mod.grad_accum_scale,
-                    )
-                dw_gu.record_stream(opt_stream)
-            else:
-                moe_mod.batched_opt.update_3d_bank(
-                    layer_idx=moe_mod.layer_idx,
-                    proj_kind="gate_up",
-                    q_fp8_cpu=bank.gu_q_fp8,
-                    scale_f32_cpu=bank.gu_scale_f32,
-                    q_fp8_gpu_cur=gu_q,
-                    scale_f32_gpu_cur=gu_s,
-                    grad_3d_gpu=dw_gu,
-                    grad_accum_scale=moe_mod.grad_accum_scale,
-                )
+            moe_mod.accumulate_3d_grad("gate_up", dw_gu)
             del dw_gu
-            moe_mod.fused_updates_count += moe_mod.num_experts * 3
             moe_mod.prefetcher.on_backward_layer_done(moe_mod.layer_idx)
 
         return grad_hidden, None, grad_topk_w, None

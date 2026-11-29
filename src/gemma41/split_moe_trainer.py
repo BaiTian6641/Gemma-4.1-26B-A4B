@@ -20,8 +20,11 @@ Architecture highlights:
 """
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 from typing import Any, Sequence
@@ -193,8 +196,14 @@ class DDR5ExpertBankOptimizer:
         grad_scale: float = 1.0,
         compute_device: torch.device | None = None,
     ) -> None:
+        eff_clip = float(grad_scale)
+        if self.lr <= 0.0 or eff_clip <= 0.0:
+            return
         dev = compute_device or grad_gpu.device
-        g = grad_gpu.to(device=dev, dtype=torch.float32) * float(grad_scale)
+        g = grad_gpu.to(device=dev, dtype=torch.float32)
+        gn = float(torch.linalg.vector_norm(g).item())
+        if not (gn > 0.0 and math.isfinite(gn)):
+            return
         rows, cols = g.shape
         proj_side = "left" if rows >= cols else "right"
         proj_dim = rows if proj_side == "left" else cols
@@ -249,6 +258,10 @@ class DDR5ExpertBankOptimizer:
             scaled_g.mul_(lim)
             cur_norm *= lim
         st.prev_scaled_norm = cur_norm
+
+        # Apply global `grad_scale` (`clip_coef`) AFTER scale-invariant `c_scale` so clipping is never canceled!
+        if eff_clip != 1.0:
+            scaled_g.mul_(eff_clip)
 
         # Store encoded FP8 moments on CPU (`~1.04 GiB` across all 11,520 matrices -> 0 MB leaked on GPU!)
         m_enc = self.codec.encode(exp_avg, signed=True)
@@ -423,10 +436,14 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self.masters = expert_masters
         self.expert_opt = expert_opt
         self.nvfp4_qat = bool(nvfp4_qat)
-        self.fused_backward_step = True
+        self.fused_backward_step = False
         self.grad_accum_scale = 1.0
         self.fused_updates_count = 0
         self.pending_grads_cpu: dict[tuple[int, str], torch.Tensor] = {}
+        self._pending_3d_grads: dict[str, torch.Tensor] = {}
+        self._pending_3d_count: dict[str, int] = {}
+        self._pending_3d_sq_norm: dict[str, torch.Tensor] = {}
+        self._mmap_grad_dir: Path | None = None
         # 3D contiguous GDDR7 NVFP4 bank `{proj: (u8 [E, R, C//2], ws [E, R, C//16], ws2 [E, 1, 1])}` for zero-sync decode!
         self.gpu_nvfp4_3d_bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         # Option 1 Bit-Exact Turbo Engine attachments (3D pinned banks + 2-stream prefetch + batched 3D APOLLO)
@@ -476,12 +493,118 @@ class SplitMemoryMoEExpertModule(nn.Module):
         return torch.stack([self.masters[(int(e), proj)].dequantize(device=device, dtype=dtype) for e in e_ids], dim=0)
 
     def accumulate_cpu_grad(self, ekey: tuple[int, str], grad_gpu: torch.Tensor) -> None:
-        g_cpu = grad_gpu.detach().to(device="cpu", dtype=torch.bfloat16, non_blocking=False)
+        g_cpu = grad_gpu.detach().to(device="cpu", dtype=torch.float32, non_blocking=False)
         prev = self.pending_grads_cpu.get(ekey)
         if prev is None:
             self.pending_grads_cpu[ekey] = g_cpu
         else:
-            prev.copy_((prev.float() + g_cpu.float()).to(torch.bfloat16))
+            prev.add_(g_cpu)
+
+    def _get_or_alloc_3d_grad_buf(self, proj_kind: str, shape: tuple[int, int, int], is_cuda: bool) -> torch.Tensor:
+        existing = self._pending_3d_grads.get(proj_kind)
+        if existing is not None and tuple(existing.shape) == shape:
+            return existing
+
+        numel = int(shape[0] * shape[1] * shape[2])
+        # Small/unit-test banks (`<= 64 MB` in FP32): keep exact FP32 CPU accumulator!
+        if numel * 4 <= 64 * 1024 * 1024:
+            buf = torch.empty(shape, dtype=torch.float32, device="cpu")
+            if is_cuda and torch.cuda.is_available():
+                try:
+                    buf = buf.pin_memory()
+                except Exception:
+                    pass
+            self._pending_3d_grads[proj_kind] = buf
+            return buf
+
+        try:
+            host_ram_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+        except Exception:
+            host_ram_bytes = 0
+
+        # High-RAM tier (e.g. Colab G4 `176.9 GiB` Host DDR5): pinned BF16 in Host RAM (`0` GDDR7 VRAM, `0` disk I/O!)
+        if host_ram_bytes >= int(96 * (1024**3)):
+            buf = torch.empty(shape, dtype=torch.bfloat16, device="cpu")
+            if is_cuda and torch.cuda.is_available():
+                try:
+                    buf = buf.pin_memory()
+                except Exception:
+                    pass
+            self._pending_3d_grads[proj_kind] = buf
+            return buf
+
+        # 62 GiB Workstation tier (`192.168.8.235`): NVMe `MAP_SHARED` file-backed BF16 tensor (`0` OOM risk!)
+        base_mmap_dir = self._mmap_grad_dir
+        if base_mmap_dir is None:
+            tmp_base = Path(os.environ.get("TMPDIR", "/var/tmp") if os.path.isdir("/var/tmp") else "/tmp")
+            base_mmap_dir = tmp_base / f"gemma41_exp_grad_{os.getpid()}"
+            self._mmap_grad_dir = base_mmap_dir
+            atexit.register(shutil.rmtree, str(base_mmap_dir), True)
+        base_mmap_dir.mkdir(parents=True, exist_ok=True)
+        mmap_fp = base_mmap_dir / f"L{self.layer_idx:02d}_{proj_kind}.bf16.mmap"
+        buf = torch.from_file(str(mmap_fp), shared=True, size=numel, dtype=torch.bfloat16).view(shape)
+        self._pending_3d_grads[proj_kind] = buf
+        return buf
+
+    @torch.no_grad()
+    def accumulate_3d_grad(self, proj_kind: str, dw_gpu: torch.Tensor) -> None:
+        dev = dw_gpu.device
+        is_cuda = dev.type == "cuda"
+        buf = self._get_or_alloc_3d_grad_buf(proj_kind, tuple(dw_gpu.shape), is_cuda)
+        cnt = self._pending_3d_count.get(proj_kind, 0)
+        opt_stream = self.prefetcher.opt_stream if (is_cuda and self.prefetcher is not None) else None
+
+        if cnt == 0:
+            self._pending_3d_sq_norm[proj_kind] = dw_gpu.detach().float().square().sum()
+            if opt_stream is not None and buf.is_pinned():
+                opt_stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(opt_stream):
+                    buf.copy_(dw_gpu.detach(), non_blocking=True)
+                dw_gpu.record_stream(opt_stream)
+            else:
+                buf.copy_(dw_gpu.detach())
+        else:
+            if opt_stream is not None:
+                torch.cuda.current_stream(dev).wait_stream(opt_stream)
+            dw_acc_f32 = buf.to(device=dev, dtype=torch.float32, non_blocking=buf.is_pinned()) + dw_gpu.detach().float()
+            self._pending_3d_sq_norm[proj_kind] = dw_acc_f32.square().sum()
+            if opt_stream is not None and buf.is_pinned():
+                dw_save = dw_acc_f32.to(buf.dtype)
+                del dw_acc_f32
+                opt_stream.wait_stream(torch.cuda.current_stream(dev))
+                with torch.cuda.stream(opt_stream):
+                    buf.copy_(dw_save, non_blocking=True)
+                dw_save.record_stream(opt_stream)
+                del dw_save
+            else:
+                buf.copy_(dw_acc_f32.to(buf.dtype))
+                del dw_acc_f32
+        self._pending_3d_count[proj_kind] = cnt + 1
+
+    def zero_pending_grads(self) -> None:
+        self._pending_3d_count.clear()
+        self._pending_3d_sq_norm.clear()
+        self.pending_grads_cpu.clear()
+        self.fused_updates_count = 0
+
+    def release_3d_grad_buffers(self) -> None:
+        self.zero_pending_grads()
+        self._pending_3d_grads.clear()
+        if self._mmap_grad_dir is not None and self._mmap_grad_dir.exists():
+            shutil.rmtree(self._mmap_grad_dir, ignore_errors=True)
+
+    @torch.no_grad()
+    def pending_grad_sq_norm_tensor(self) -> torch.Tensor | None:
+        if self._pending_3d_sq_norm:
+            vals = list(self._pending_3d_sq_norm.values())
+            acc = vals[0].float()
+            for v in vals[1:]:
+                acc = acc + v.to(device=acc.device, dtype=torch.float32)
+            return acc
+        if self.pending_grads_cpu:
+            sq = sum(float(g.float().square().sum().item()) for g in self.pending_grads_cpu.values())
+            return torch.tensor(sq, dtype=torch.float32)
+        return None
 
     def forward(
         self,
@@ -565,12 +688,56 @@ class SplitMemoryMoEExpertModule(nn.Module):
 
     @torch.no_grad()
     def apply_accumulated_expert_step(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
-        if self.prefetcher is not None:
-            self.prefetcher.synchronize_and_invalidate()
+        eff_scale = float(grad_scale)
+        if self.prefetcher is not None and self.prefetcher.opt_stream is not None and compute_device.type == "cuda":
+            torch.cuda.current_stream(compute_device).wait_stream(self.prefetcher.opt_stream)
+
+        if self.contiguous_bank is not None and self.batched_opt is not None:
+            if not self._pending_3d_count:
+                if self.fused_backward_step and self.fused_updates_count > 0:
+                    cnt = self.fused_updates_count
+                    self.fused_updates_count = 0
+                    return cnt
+                return 0
+            if eff_scale <= 0.0:
+                self.zero_pending_grads()
+                return 0
+            bank = self.contiguous_bank
+            updated_matrices = 0
+            for proj_kind, q_cpu, s_cpu, mult in (
+                ("down", bank.dn_q_fp8, bank.dn_scale_f32, 1),
+                ("gate_up", bank.gu_q_fp8, bank.gu_scale_f32, 2),
+            ):
+                if self._pending_3d_count.get(proj_kind, 0) <= 0:
+                    continue
+                buf = self._pending_3d_grads[proj_kind]
+                g_gpu = buf.to(device=compute_device, non_blocking=buf.is_pinned())
+                q_cur = q_cpu if q_cpu.device == compute_device else q_cpu.to(device=compute_device, non_blocking=q_cpu.is_pinned())
+                s_cur = s_cpu if s_cpu.device == compute_device else s_cpu.to(device=compute_device, non_blocking=s_cpu.is_pinned())
+                n_act = self.batched_opt.update_3d_bank(
+                    layer_idx=self.layer_idx,
+                    proj_kind=proj_kind,
+                    q_fp8_cpu=q_cpu,
+                    scale_f32_cpu=s_cpu,
+                    q_fp8_gpu_cur=q_cur,
+                    scale_f32_gpu_cur=s_cur,
+                    grad_3d_gpu=g_gpu,
+                    clip_coef=eff_scale,
+                )
+                updated_matrices += int(n_act) * mult
+                del g_gpu, q_cur, s_cur
+            self.zero_pending_grads()
+            if self.prefetcher is not None:
+                self.prefetcher.synchronize_and_invalidate()
+            return updated_matrices
+
         if self.fused_backward_step:
             cnt = self.fused_updates_count
             self.fused_updates_count = 0
             return cnt
+        if eff_scale <= 0.0:
+            self.pending_grads_cpu.clear()
+            return 0
         updated = 0
         for (e_int, proj_name), g_cpu in list(self.pending_grads_cpu.items()):
             key = f"L{self.layer_idx}.E{e_int}.{proj_name}"
@@ -578,7 +745,7 @@ class SplitMemoryMoEExpertModule(nn.Module):
                 key,
                 self.masters[(e_int, proj_name)],
                 g_cpu,
-                grad_scale=grad_scale,
+                grad_scale=eff_scale,
                 compute_device=compute_device,
             )
             updated += 1

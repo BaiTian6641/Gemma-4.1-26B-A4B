@@ -45,6 +45,7 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 from gemma41.full_gemma4_loader import LoadedSplitGemma4Bundle, load_split_memory_gemma4_nvfp4
 from gemma41.rolling_shuffle import (
+    PingPongHFCheckpointManager,
     WindowedSampleMixer,
     interleave_macrobatch_anti_burst,
     pack_tokenized_samples_mask_isolated,
@@ -126,7 +127,7 @@ def _save_and_push_colab_checkpoint(
     bundle: LoadedSplitGemma4Bundle,
     *,
     slot_dir: Path,
-    ckpt_repo: str,
+    hf_user: str,
     subfolder: str,
     hf_token: str,
     step: int,
@@ -140,89 +141,83 @@ def _save_and_push_colab_checkpoint(
     t0 = time.monotonic()
     slot_dir.mkdir(parents=True, exist_ok=True)
     sizes = bundle.save_full_split_state(slot_dir, include_experts=True)
-    committed = {
-        "committed_at": utc_now_iso(),
-        "stage": "colab_v3_long_sft",
-        "step": step,
-        "sampler_state": sampler_state,
-        "metrics": metrics,
-        "sizes": sizes,
-    }
-    atomic_write_json(slot_dir / "COMMITTED.json", committed)
-
     api = HfApi(token=hf_token)
+    pingpong = PingPongHFCheckpointManager(hf_user=hf_user, api=api)
 
-    def _do_upload(reset_repo_first: bool, upload_full: bool) -> None:
-        if reset_repo_first:
-            try:
-                api.delete_repo(repo_id=ckpt_repo, repo_type="model", missing_ok=True)
-                time.sleep(2.0)
-            except Exception:
-                pass
-        api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
-        ignore = [] if upload_full else ["routed_experts_master.safetensors"]
-        api.upload_folder(
-            repo_id=ckpt_repo,
-            repo_type="model",
-            folder_path=str(slot_dir),
-            path_in_repo=subfolder.strip("/"),
-            ignore_patterns=ignore,
-            commit_message=f"Colab v3_long step {step} ({'full 26B' if upload_full else 'backbone+cursor'})",
-        )
-
-    # Proactive HF Xet private-quota guard (`100 GB` free tier): since `super_squash_history` does not
-    # immediately GC Xet `used_storage`, rotate `ckpt_repo` cleanly whenever `include_experts_hf` is True
-    # or `used_storage >= 52 GB`, uploading full 26B (`32.5 GB` total -> `>35 GB` quota headroom!).
-    need_repo_reset = bool(include_experts_hf)
-    if not need_repo_reset:
-        try:
-            mi = api.model_info(ckpt_repo, files_metadata=True)
-            used_gb = float(getattr(mi, "used_storage", 0) or 0) / 1e9
-            if used_gb >= 52.0:
-                need_repo_reset = True
-                include_experts_hf = True
-        except Exception:
-            pass
-
+    # Dual-Repo Ping-Pong (`-ckpt-a` <-> `-ckpt-b`): NEVER deletes `live_repo` until `standby_repo`
+    # finishes uploading AND passes full SHA-256 + byte-size verification!
     try:
-        _do_upload(reset_repo_first=need_repo_reset, upload_full=include_experts_hf)
+        receipt = pingpong.upload_and_rotate(
+            slot_dir,
+            subfolder=subfolder,
+            step=step,
+            stage="colab_v4_long_sft",
+            sampler_state=sampler_state,
+            metrics=metrics,
+            sizes=sizes,
+            upload_full=bool(include_experts_hf),
+            prune_old_live=True,
+        )
         emit_event(
             "colab_checkpoint_synced",
             step=step,
-            repo=ckpt_repo,
+            active_repo=receipt["active_repo"],
+            previous_live_repo=receipt["previous_live_repo"],
+            pruned_previous_live=receipt["pruned_previous_live"],
             subfolder=subfolder,
-            uploaded_full_26b=include_experts_hf,
-            repo_reset=need_repo_reset,
+            uploaded_full_26b=receipt["uploaded_full_26b"],
+            verified_files=receipt["verified_files"],
             sync_s=round(time.monotonic() - t0, 1),
         )
     except Exception as first_exc:
-        emit_event("colab_checkpoint_upload_retrying_with_reset", step=step, error=str(first_exc)[:200])
+        emit_event("colab_checkpoint_upload_retrying_pingpong", step=step, error=str(first_exc)[:200])
         try:
-            _do_upload(reset_repo_first=True, upload_full=True)
+            time.sleep(3.0)
+            receipt = pingpong.upload_and_rotate(
+                slot_dir,
+                subfolder=subfolder,
+                step=step,
+                stage="colab_v4_long_sft",
+                sampler_state=sampler_state,
+                metrics=metrics,
+                sizes=sizes,
+                upload_full=True,
+                prune_old_live=True,
+            )
             emit_event(
                 "colab_checkpoint_synced",
                 step=step,
-                repo=ckpt_repo,
+                active_repo=receipt["active_repo"],
+                previous_live_repo=receipt["previous_live_repo"],
+                pruned_previous_live=receipt["pruned_previous_live"],
                 subfolder=subfolder,
                 uploaded_full_26b=True,
-                repo_reset=True,
+                verified_files=receipt["verified_files"],
                 sync_s=round(time.monotonic() - t0, 1),
             )
         except Exception as retry_exc:
             if is_final:
-                # Final fallback: try backbone+cursor alone after reset so final step is never lost!
-                _do_upload(reset_repo_first=True, upload_full=False)
+                receipt = pingpong.upload_and_rotate(
+                    slot_dir,
+                    subfolder=subfolder,
+                    step=step,
+                    stage="colab_v4_long_sft",
+                    sampler_state=sampler_state,
+                    metrics=metrics,
+                    sizes=sizes,
+                    upload_full=False,
+                    prune_old_live=False,
+                )
                 emit_event(
                     "colab_checkpoint_synced",
                     step=step,
-                    repo=ckpt_repo,
+                    active_repo=receipt["active_repo"],
                     subfolder=subfolder,
                     uploaded_full_26b=False,
-                    repo_reset=True,
                     sync_s=round(time.monotonic() - t0, 1),
                 )
             else:
-                emit_event("colab_checkpoint_sync_warning_continuing", step=step, error=str(retry_exc)[:240])
+                emit_event("colab_checkpoint_sync_warning_live_preserved", step=step, error=str(retry_exc)[:240])
 
 
 def main() -> None:
@@ -247,7 +242,6 @@ def main() -> None:
     from huggingface_hub import HfApi
 
     hf_user = HfApi(token=hf_token).whoami()["name"]
-    ckpt_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-checkpoints"
 
     # Unlock full Tensor Core TF32 + Flash/MemEfficient SDPA paths on Blackwell GB202 / Hopper
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -423,7 +417,8 @@ def main() -> None:
                     torch.cuda.empty_cache()
                     emit_event("colab_oom_stepdown", failed_seq_len=try_len, next_seq_len=rungs[r_idx + 1], grad_ckpt=use_grad_ckpt, unckpt_sliding_layers=unckpt_sliding_layers)
 
-        diag = opt.step(max_grad_norm=0.8)
+        exp_sq_norm = bundle.pending_expert_grad_sq_norm()
+        diag = opt.step(max_grad_norm=0.8, extra_grad_sq_norm=exp_sq_norm)
         bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
         mixer.commit_optimizer_step(step + 1, [mb_id])
         step += 1
@@ -442,6 +437,7 @@ def main() -> None:
                 max_seq_len=max_seq_len,
                 loss=round(step_loss, 4),
                 grad_norm=round(diag.grad_norm, 4),
+                clip_coef=round(diag.clip_coef, 4),
                 step_s=round(dt_s, 2),
                 tok_per_s=round(step_toks / dt_s, 1),
                 cum_tokens_m=round(total_trained_tokens / 1e6, 2),
@@ -454,13 +450,13 @@ def main() -> None:
             _save_and_push_colab_checkpoint(
                 bundle,
                 slot_dir=slot_dir,
-                ckpt_repo=ckpt_repo,
+                hf_user=hf_user,
                 subfolder=args.ckpt_subfolder,
                 hf_token=hf_token,
                 step=step,
                 sampler_state=mixer.state(),
                 metrics={"mean_recent_loss": round(sum(recent_losses) / max(1, len(recent_losses)), 4), "cum_tokens": total_trained_tokens},
-                include_experts_hf=due_full,
+                include_experts_hf=True,
             )
             t_last_save = time.monotonic()
 
@@ -468,7 +464,7 @@ def main() -> None:
     _save_and_push_colab_checkpoint(
         bundle,
         slot_dir=slot_dir,
-        ckpt_repo=ckpt_repo,
+        hf_user=hf_user,
         subfolder=args.ckpt_subfolder,
         hf_token=hf_token,
         step=step,

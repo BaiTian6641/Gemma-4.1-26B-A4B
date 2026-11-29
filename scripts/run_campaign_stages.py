@@ -57,13 +57,13 @@ from gemma41.sandbox_verifiers import (
     verify_python_snippet,
 )
 from gemma41.split_moe_trainer import compute_ftpo_token_antislop_loss, compute_orpo_preference_loss
-from gemma41.turbo_engine import fused_softcapped_gemma4_lm_loss
+from gemma41.turbo_engine import build_turbo_packed_attention_mapping, fused_softcapped_gemma4_lm_loss
 
 
 def compute_chunked_gemma4_lm_loss(
     model: Any,
     input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
+    attention_mask: Any,
     labels: torch.Tensor,
     *,
     position_ids: torch.Tensor | None = None,
@@ -236,7 +236,9 @@ def run_stage1_shuffled_sft(
             step += 1
             continue
 
+        sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
         opt.zero_grad(set_to_none=True)
+        bundle.zero_routed_expert_grads()
         step_loss_accum = 0.0
         for b in interleaved:
             cur_ids = b["input_ids"]
@@ -251,10 +253,12 @@ def run_stage1_shuffled_sft(
                 loss = None
                 input_ids = labels = pos_ids = attn_mask = None
                 try:
+                    s_seg = cur_seg[:try_len]
                     input_ids = torch.tensor([cur_ids[:try_len]], dtype=torch.long, device=dev)
                     labels = torch.tensor([cur_lbl[:try_len]], dtype=torch.long, device=dev)
                     pos_ids = torch.tensor([cur_pos[:try_len]], dtype=torch.long, device=dev)
-                    attn_mask = (torch.tensor([cur_seg[:try_len]], dtype=torch.long, device=dev) > 0).long()
+                    # Strict segment-isolated `TurboPackedAttentionMeta` (`0` cross-sample attention leakage!)
+                    attn_mask = build_turbo_packed_attention_mapping(s_seg, sliding_window=sw_cfg, device=dev)
                     if not (labels != -100).any():
                         del input_ids, labels, pos_ids, attn_mask
                         break
@@ -282,7 +286,8 @@ def run_stage1_shuffled_sft(
                     if r_i + 1 >= len(rungs):
                         raise
 
-        diag = opt.step(max_grad_norm=0.8)
+        exp_sq_norm = bundle.pending_expert_grad_sq_norm()
+        diag = opt.step(max_grad_norm=0.8, extra_grad_sq_norm=exp_sq_norm)
         updated_exp = bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
         mixer.commit_optimizer_step(step + 1, [mb_id])
         step += 1
@@ -415,6 +420,7 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
         n_lbl = torch.tensor([neg_enc["labels"] + [-100] * (max_l - len(neg_enc["labels"]))], device=dev)
 
         opt.zero_grad(set_to_none=True)
+        bundle.zero_routed_expert_grads()
         pos_out = bundle.model(input_ids=p_ids, attention_mask=(p_ids != pad_id).long(), use_cache=False)
         neg_out = bundle.model(input_ids=n_ids, attention_mask=(n_ids != pad_id).long(), use_cache=False)
 
@@ -432,7 +438,8 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
 
         total_loss = orpo_loss + 0.35 * ftpo_loss
         total_loss.backward()
-        diag = opt.step(max_grad_norm=0.8)
+        exp_sq_norm = bundle.pending_expert_grad_sq_norm()
+        diag = opt.step(max_grad_norm=0.8, extra_grad_sq_norm=exp_sq_norm)
         bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
 
         orpo_losses.append(round(float(orpo_loss.detach().item()), 5))
@@ -736,32 +743,37 @@ def run_guard_rsi_outer_round(
             )
             full_ids = enc["input_ids"]
             full_lbl = enc["labels"]
+            sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
             d_rungs = [len(full_ids)] + [r for r in (8192, 6144, 4096) if r < len(full_ids)]
             opt.zero_grad(set_to_none=True)
+            bundle.zero_routed_expert_grads()
             for d_i, d_len in enumerate(d_rungs):
-                inp = lbl = raw_d_loss = None
+                inp = lbl = raw_d_loss = d_attn = None
                 try:
                     inp = torch.tensor([full_ids[:d_len]], dtype=torch.long, device=dev)
                     lbl = torch.tensor([full_lbl[:d_len]], dtype=torch.long, device=dev)
                     if not (lbl != -100).any():
                         del inp, lbl
                         break
+                    d_attn = build_turbo_packed_attention_mapping([1] * d_len, sliding_window=sw_cfg, device=dev)
                     raw_d_loss = compute_chunked_gemma4_lm_loss(
                         bundle.model,
                         input_ids=inp,
-                        attention_mask=torch.ones_like(inp),
+                        attention_mask=d_attn,
                         labels=lbl,
                     )
                     raw_d_loss.backward()
-                    diag = opt.step(max_grad_norm=0.8)
+                    exp_sq_norm = bundle.pending_expert_grad_sq_norm()
+                    diag = opt.step(max_grad_norm=0.8, extra_grad_sq_norm=exp_sq_norm)
                     bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
                     distill_losses.append(round(float(raw_d_loss.detach().item()), 5))
-                    del raw_d_loss, inp, lbl
+                    del raw_d_loss, inp, lbl, d_attn
                     break
                 except torch.cuda.OutOfMemoryError:
                     raw_d_loss = None
-                    inp = lbl = None
+                    inp = lbl = d_attn = None
                     bundle.model.zero_grad(set_to_none=True)
+                    bundle.zero_routed_expert_grads()
                     if bundle.prefetcher is not None:
                         bundle.prefetcher.synchronize_and_invalidate()
                     gc.collect()

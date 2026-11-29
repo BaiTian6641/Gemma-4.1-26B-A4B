@@ -17,7 +17,7 @@ from typing import Any
 from safetensors import safe_open
 import torch
 from torch import nn
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, Gemma4ForConditionalGeneration
+from transformers import AutoConfig, AutoTokenizer, Gemma4ForConditionalGeneration
 
 from .coat_gemma import CoatGemmaController, install_gemma4_coat
 from .common import emit_event
@@ -106,6 +106,26 @@ class LoadedSplitGemma4Bundle:
             torch.cuda.empty_cache()
         emit_event("gpu_nvfp4_eval_cache_released")
 
+    def zero_routed_expert_grads(self) -> None:
+        for mod in self.expert_modules:
+            mod.zero_pending_grads()
+
+    @torch.no_grad()
+    def pending_expert_grad_sq_norm(self) -> float:
+        acc: torch.Tensor | None = None
+        cpu_sum = 0.0
+        for mod in self.expert_modules:
+            t = mod.pending_grad_sq_norm_tensor()
+            if t is None:
+                continue
+            if t.is_cuda:
+                acc = t.float() if acc is None else (acc + t.to(device=acc.device, dtype=torch.float32))
+            else:
+                cpu_sum += float(t.item())
+        if acc is not None:
+            cpu_sum += float(acc.item())
+        return cpu_sum
+
     def step_all_routed_experts(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
         total = 0
         for mod in self.expert_modules:
@@ -176,6 +196,8 @@ class LoadedSplitGemma4Bundle:
         self.release_gpu_nvfp4_eval_cache()
         if self.prefetcher is not None:
             self.prefetcher.release_vram_buffers()
+        for mod in self.expert_modules:
+            mod.release_3d_grad_buffers()
         self.model.zero_grad(set_to_none=True)
         self.expert_opt.states.clear()
         if self.batched_opt is not None:
@@ -432,6 +454,8 @@ def load_split_memory_gemma4_nvfp4(
 
     tokenizer = AutoTokenizer.from_pretrained(str(bdir))
     try:
+        from transformers import AutoProcessor
+
         processor = AutoProcessor.from_pretrained(str(bdir))
     except Exception:
         processor = None

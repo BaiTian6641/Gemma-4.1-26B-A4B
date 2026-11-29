@@ -27,6 +27,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from gemma41.common import emit_event, resolve_hf_token
+from gemma41.rolling_shuffle import PingPongHFCheckpointManager
 
 
 def main() -> None:
@@ -36,8 +37,9 @@ def main() -> None:
     ap.add_argument("--push-shards", action="store_true")
     ap.add_argument("--colab-pull-all", action="store_true")
     ap.add_argument("--local-pull-colab-ckpt", action="store_true")
-    ap.add_argument("--ckpt-subfolder", type=str, default="colab_v3_long")
-    ap.add_argument("--prefer-official-base", action="store_true")
+    ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_clean_s1")
+    ap.add_argument("--prefer-official-base", action="store_true", default=True)
+    ap.add_argument("--allow-release-warmstart", action="store_true")
     args = ap.parse_args()
 
     hf_token = resolve_hf_token(allow_stdin_json=args.allow_stdin_token)
@@ -49,7 +51,7 @@ def main() -> None:
     api = HfApi(token=hf_token)
     hf_user = api.whoami()["name"]
     shards_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-shards"
-    ckpt_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-checkpoints"
+    pingpong = PingPongHFCheckpointManager(hf_user=hf_user, api=api)
     release_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4"
 
     if args.push_shards:
@@ -75,11 +77,11 @@ def main() -> None:
         emit_event("pushing_stratified_shards_done", repo=shards_repo, commit_url=str(commit))
 
     if args.colab_pull_all:
-        # 1. Pull warmstart NVFP4 model (`<hf_user>/Gemma-4.1-26B-A4B-NVFP4` if ready, else official NVIDIA base)
+        # 1. Pull warmstart NVFP4 model (strictly official `nvidia/Gemma-4-26B-A4B-NVFP4` unless `--allow-release-warmstart` is explicitly set!)
         base_dst = args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4"
         base_dst.mkdir(parents=True, exist_ok=True)
         chosen_model_repo = "nvidia/Gemma-4-26B-A4B-NVFP4"
-        if not args.prefer_official_base:
+        if args.allow_release_warmstart and not args.prefer_official_base:
             try:
                 files = set(api.list_repo_files(repo_id=release_repo, repo_type="model"))
                 if "model.safetensors.index.json" in files:
@@ -107,37 +109,46 @@ def main() -> None:
         )
         emit_event("colab_pull_shards_done", repo=shards_repo)
 
-        # 3. Check for existing resumable Colab checkpoint (`colab_v3_long/COMMITTED.json`)
-        try:
-            ckpt_files = set(api.list_repo_files(repo_id=ckpt_repo, repo_type="model"))
-            sub = args.ckpt_subfolder.strip("/")
-            if f"{sub}/COMMITTED.json" in ckpt_files and f"{sub}/active_backbone.safetensors" in ckpt_files:
-                slot_dst = args.work_root / "checkpoints" / f"slot_{sub}"
-                slot_dst.mkdir(parents=True, exist_ok=True)
-                emit_event("colab_pull_resume_checkpoint_start", repo=ckpt_repo, subfolder=sub)
-                dl_tmp = args.work_root / "_tmp_ckpt_dl"
-                snapshot_download(
-                    repo_id=ckpt_repo,
-                    allow_patterns=[f"{sub}/*"],
-                    local_dir=str(dl_tmp),
-                    token=hf_token,
-                )
-                for item in (dl_tmp / sub).iterdir():
-                    shutil.move(str(item), str(slot_dst / item.name))
-                shutil.rmtree(dl_tmp, ignore_errors=True)
-                committed = json.loads((slot_dst / "COMMITTED.json").read_text(encoding="utf-8"))
-                emit_event("colab_pull_resume_checkpoint_done", step=committed.get("step"), slot=str(slot_dst))
-        except Exception as exc:
-            emit_event("colab_no_prior_resume_checkpoint", detail=str(exc)[:160])
+        # 3. Check Dual-Repo Ping-Pong (`-ckpt-a` / `-ckpt-b` + legacy fallback) for latest verified checkpoint
+        sub = args.ckpt_subfolder.strip("/")
+        live_hit = pingpong.find_latest_valid_remote(sub, include_legacy_fallback=True)
+        if live_hit is not None:
+            active_ckpt_repo = live_hit["repo_id"]
+            slot_dst = args.work_root / "checkpoints" / f"slot_{sub}"
+            slot_dst.mkdir(parents=True, exist_ok=True)
+            emit_event("colab_pull_resume_checkpoint_start", repo=active_ckpt_repo, subfolder=sub, step=live_hit["step"])
+            dl_tmp = args.work_root / "_tmp_ckpt_dl"
+            snapshot_download(
+                repo_id=active_ckpt_repo,
+                allow_patterns=[f"{sub}/*"],
+                local_dir=str(dl_tmp),
+                token=hf_token,
+            )
+            for item in (dl_tmp / sub).iterdir():
+                target = slot_dst / item.name
+                if target.exists():
+                    target.unlink()
+                shutil.move(str(item), str(target))
+            shutil.rmtree(dl_tmp, ignore_errors=True)
+            committed = json.loads((slot_dst / "COMMITTED.json").read_text(encoding="utf-8"))
+            emit_event("colab_pull_resume_checkpoint_done", repo=active_ckpt_repo, step=committed.get("step"), slot=str(slot_dst))
+        else:
+            emit_event("colab_no_prior_resume_checkpoint", subfolder=sub)
 
     if args.local_pull_colab_ckpt:
         sub = args.ckpt_subfolder.strip("/")
+        live_hit = pingpong.find_latest_valid_remote(sub, include_legacy_fallback=True, require_full_26b=True)
+        if live_hit is None:
+            live_hit = pingpong.find_latest_valid_remote(sub, include_legacy_fallback=True, require_full_26b=False)
+        if live_hit is None:
+            raise RuntimeError(f"No valid remote checkpoint found for subfolder {sub!r} across ping-pong repos.")
+        active_ckpt_repo = live_hit["repo_id"]
         slot_dst = args.work_root / "checkpoints" / f"slot_{sub}"
         slot_dst.mkdir(parents=True, exist_ok=True)
         dl_tmp = args.work_root / "_tmp_colab_pull"
-        emit_event("local_pull_colab_ckpt_start", repo=ckpt_repo, subfolder=sub, dst=str(slot_dst))
+        emit_event("local_pull_colab_ckpt_start", repo=active_ckpt_repo, subfolder=sub, step=live_hit["step"], dst=str(slot_dst))
         snapshot_download(
-            repo_id=ckpt_repo,
+            repo_id=active_ckpt_repo,
             allow_patterns=[f"{sub}/*"],
             local_dir=str(dl_tmp),
             token=hf_token,
@@ -148,7 +159,7 @@ def main() -> None:
                 target.unlink()
             shutil.move(str(item), str(target))
         shutil.rmtree(dl_tmp, ignore_errors=True)
-        emit_event("local_pull_colab_ckpt_done", slot=str(slot_dst))
+        emit_event("local_pull_colab_ckpt_done", repo=active_ckpt_repo, step=live_hit["step"], slot=str(slot_dst))
 
 
 if __name__ == "__main__":

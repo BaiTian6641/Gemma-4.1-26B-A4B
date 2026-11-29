@@ -468,24 +468,37 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
         return new_basis, False
 
     @torch.no_grad()
-    def step(self, closure: Any = None, *, max_grad_norm: float | None = 0.8) -> StepDiagnostics:
+    def step(
+        self,
+        closure: Any = None,
+        *,
+        max_grad_norm: float | None = 0.8,
+        extra_grad_sq_norm: float = 0.0,
+    ) -> StepDiagnostics:
         if closure is not None:
             with torch.enable_grad():
                 closure()
 
         sq_sum = 0.0
         has_nonfinite = False
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                gf = p.grad.detach().float()
-                if not torch.isfinite(gf).all():
-                    has_nonfinite = True
+        extra_sq = float(extra_grad_sq_norm)
+        if not math.isfinite(extra_sq) or extra_sq < 0.0:
+            has_nonfinite = True
+        else:
+            sq_sum += extra_sq
+
+        if not has_nonfinite:
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    gf = p.grad.detach().float()
+                    if not torch.isfinite(gf).all():
+                        has_nonfinite = True
+                        break
+                    sq_sum += float(gf.square().sum().item())
+                if has_nonfinite:
                     break
-                sq_sum += float(gf.square().sum().item())
-            if has_nonfinite:
-                break
 
         if has_nonfinite:
             for group in self.param_groups:
@@ -495,8 +508,14 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
 
         grad_norm = math.sqrt(sq_sum)
         clip_coef = 1.0
-        if max_grad_norm is not None and max_grad_norm > 0 and grad_norm > max_grad_norm:
-            clip_coef = max_grad_norm / (grad_norm + 1e-12)
+        if max_grad_norm is not None:
+            if max_grad_norm <= 0.0:
+                clip_coef = 0.0
+            elif grad_norm > max_grad_norm:
+                clip_coef = max_grad_norm / (grad_norm + 1e-12)
+
+        if clip_coef <= 0.0:
+            return StepDiagnostics(applied=False, finite=True, grad_norm=grad_norm, clip_coef=0.0, step=self.global_step)
 
         self.global_step += 1
         for group in self.param_groups:
@@ -607,11 +626,11 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
                 exp_avg = exp_avg @ transfer.t()
                 exp_avg_sq = exp_avg_sq.mean(dim=1, keepdim=True).expand_as(exp_avg_sq).clone()
 
+        if grad_scale <= 0.0:
+            return
         fast = (rows <= self.chunk_rows) or (rows * cols <= 33_554_432)
         if fast:
             g_f32 = grad_raw.detach().float()
-            if grad_scale != 1.0:
-                g_f32.mul_(grad_scale)
             r_grad = (basis @ g_f32) if proj_side == "left" else (g_f32 @ basis.t())
         else:
             g_f32 = None
@@ -619,13 +638,13 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
                 r_grad = torch.zeros((rank, cols), device=p.device, dtype=torch.float32)
                 for s in range(0, rows, self.chunk_rows):
                     e = min(rows, s + self.chunk_rows)
-                    r_grad.addmm_(basis[:, s:e], grad_raw[s:e].detach().float() * grad_scale)
+                    r_grad.addmm_(basis[:, s:e], grad_raw[s:e].detach().float())
             else:
                 r_grad = torch.zeros((rows, rank), device=p.device, dtype=torch.float32)
                 bt = basis.t()
                 for s in range(0, rows, self.chunk_rows):
                     e = min(rows, s + self.chunk_rows)
-                    r_grad[s:e] = (grad_raw[s:e].detach().float() * grad_scale) @ bt
+                    r_grad[s:e] = grad_raw[s:e].detach().float() @ bt
 
         exp_avg.mul_(beta1).add_(r_grad, alpha=1.0 - beta1)
         exp_avg_sq.mul_(beta2).addcmul_(r_grad, r_grad, value=1.0 - beta2)
@@ -643,7 +662,7 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
             sq_norm = torch.zeros((), device=p.device, dtype=torch.float32)
             for s in range(0, rows, self.chunk_rows):
                 e = min(rows, s + self.chunk_rows)
-                gc = grad_raw[s:e].detach().float() * grad_scale
+                gc = grad_raw[s:e].detach().float()
                 sc = gc * (channel_scale.unsqueeze(0) if proj_side == "left" else channel_scale[s:e].unsqueeze(1))
                 sq_norm = sq_norm + sc.square().sum()
 
@@ -659,7 +678,8 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
             limiter = torch.ones((), device=p.device, dtype=torch.float32)
         state["prev_scaled_norm"] = cur_norm
 
-        eff_scale = channel_scale * (limiter * float(group.get("apollo_scale", 1.0)))
+        # Apply `grad_scale` (`clip_coef`) AFTER scale-invariant `channel_scale` so clipping is never canceled!
+        eff_scale = channel_scale * (limiter * float(group.get("apollo_scale", 1.0)) * float(grad_scale))
         state["exp_avg"] = self.fp8_codec.encode(exp_avg, signed=True) if use_fp8 else exp_avg
         state["exp_avg_sq"] = self.fp8_codec.encode(exp_avg_sq, signed=False) if use_fp8 else exp_avg_sq
 
@@ -678,7 +698,7 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
             for s in range(0, rows, self.chunk_rows):
                 e = min(rows, s + self.chunk_rows)
                 wc = p.data[s:e].float()
-                gc = grad_raw[s:e].detach().float() * grad_scale
+                gc = grad_raw[s:e].detach().float()
                 gc.mul_(eff_scale.unsqueeze(0) if proj_side == "left" else eff_scale[s:e].unsqueeze(1))
                 if wd != 0.0:
                     wc.mul_(1.0 - lr * wd)
