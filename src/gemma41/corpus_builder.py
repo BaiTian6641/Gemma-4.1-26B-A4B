@@ -858,6 +858,283 @@ def build_4pillar_aesthetic_and_neon_voice_records(
     return out
 
 
+def build_v3_chip_microarch_and_sva_records(
+    scanner: DecontaminationScanner,
+    *,
+    count_per_family: int = 120,
+    seed: int = 41026,
+) -> list[dict[str, Any]]:
+    """Synthesize hazard-free (`BLKSEQ`/`COMBDLY`/`LATCH`-audited) modern SystemVerilog-2012 chip-design
+    and STA timing closure records targeting Qwen 27B's weak spots (`AXI-Stream` skid buffers, Gray-code
+    CDC FIFOs, pipelined FP8/INT8 MAC lanes, starvation-free round-robin arbiters, and SDC slack math).
+    """
+    from .sandbox_verifiers import audit_rtl_coding_hazards
+
+    out: list[dict[str, Any]] = []
+
+    for i in range(count_per_family):
+        dw = (16, 32, 64, 128, 256)[i % 5]
+        aw = (4, 5, 6)[i % 3]
+
+        # 1. Zero-Bubble AXI-Stream Registered Skid Buffer (breaks `m_ready -> s_ready` combinational path)
+        skid_prompt = (
+            f"用现代 SystemVerilog-2012 实现一个位宽参数化（默认 `DATA_W = {dw}`）的零气泡 `AXI-Stream` Skid Buffer "
+            f"（模块名 `axis_skid_buf_{dw}`），切断 `m_ready` 到 `s_ready` 的纯组合反压路径，保证反压顿挫时绝不丢拍或重拍。"
+        )
+        skid_think = (
+            f"要把 `m_ready -> s_ready` 彻底寄存在拍上，需要一组旁路暂存寄存器 `skid_data_q` 和状态位 `skid_valid_q`。"
+            f"当 `skid_valid_q == 0` 时上游 `s_ready = 1`；一旦上游握手成功而下游 `m_ready == 0`，把当拍数据塞进 `skid_data_q` 并拉高 `skid_valid_q`，"
+            f"下一拍上游 `s_ready` 自动拉低直到下游取走暂存拍。`always_ff` 严格全用 `<=`，杜绝任何阻塞竞争与锁存器。"
+        )
+        skid_rtl = (
+            f"module axis_skid_buf_{dw} #(\n"
+            f"    parameter int DATA_W = {dw}\n"
+            f") (\n"
+            f"    input  logic              clk,\n"
+            f"    input  logic              rst_n,\n"
+            f"    input  logic              s_valid,\n"
+            f"    output logic              s_ready,\n"
+            f"    input  logic [DATA_W-1:0] s_data,\n"
+            f"    output logic              m_valid,\n"
+            f"    input  logic              m_ready,\n"
+            f"    output logic [DATA_W-1:0] m_data\n"
+            f");\n"
+            f"    logic              skid_valid_q;\n"
+            f"    logic [DATA_W-1:0] skid_data_q;\n\n"
+            f"    assign s_ready = ~skid_valid_q;\n"
+            f"    assign m_valid = skid_valid_q | s_valid;\n"
+            f"    assign m_data  = skid_valid_q ? skid_data_q : s_data;\n\n"
+            f"    always_ff @(posedge clk or negedge rst_n) begin\n"
+            f"        if (!rst_n) begin\n"
+            f"            skid_valid_q <= 1'b0;\n"
+            f"            skid_data_q  <= '0;\n"
+            f"        end else if (skid_valid_q) begin\n"
+            f"            if (m_ready) begin\n"
+            f"                skid_valid_q <= 1'b0;\n"
+            f"            end\n"
+            f"        end else if (s_valid && !m_ready) begin\n"
+            f"            skid_valid_q <= 1'b1;\n"
+            f"            skid_data_q  <= s_data;\n"
+            f"        end\n"
+            f"    end\n"
+            f"endmodule"
+        )
+        assert not audit_rtl_coding_hazards(skid_rtl), audit_rtl_coding_hazards(skid_rtl)
+        skid_ans = (
+            f"直接用单级旁路暂存槽即可把 `s_ready` 变成纯寄存器输出（`~skid_valid_q`），稳态零气泡、满吞吐 1 beat/cycle：\n\n"
+            f"```systemverilog\n{skid_rtl}\n```"
+        )
+        r_skid, _ = clean_and_format_record(
+            sample_id=f"v3_chip_skid_{i:05d}",
+            domain="hdl_rtl_formal",
+            prompt=skid_prompt,
+            think=skid_think,
+            answer=skid_ans,
+            enable_thinking=True,
+            source="v3_cleanroom_chip_microarch_sv2012",
+            scanner=scanner,
+        )
+        if r_skid:
+            out.append(r_skid)
+
+        # 2. Dual-Clock Gray-Code Async CDC FIFO Pointer & Full/Empty Core
+        cdc_prompt = (
+            f"Implement a synthesizable SystemVerilog-2012 dual-clock asynchronous CDC FIFO (`cdc_fifo_{dw}x{1 << aw}`, "
+            f"`DATA_W={dw}`, `ADDR_W={aw}`) using `(ADDR_W+1)`-bit Gray-code pointers and 2-FF synchronizers."
+        )
+        cdc_think = (
+            f"Use `{aw + 1}`-bit binary & Gray pointers so MSB + MSB-1 inversion detects full cleanly in Gray domain: "
+            f"`wfull_next = (wgray_next == {{~wq2_rgray[ADDR_W:ADDR_W-1], wq2_rgray[ADDR_W-2:0]}})`. "
+            f"Only single-bit-changing Gray pointers cross `wclk <-> rclk` through 2-stage flip-flops."
+        )
+        cdc_rtl = (
+            f"module cdc_fifo_{dw}x{1 << aw} #(\n"
+            f"    parameter int DATA_W = {dw},\n"
+            f"    parameter int ADDR_W = {aw}\n"
+            f") (\n"
+            f"    input  logic              wclk,\n"
+            f"    input  logic              wrst_n,\n"
+            f"    input  logic              winc,\n"
+            f"    input  logic [DATA_W-1:0] wdata,\n"
+            f"    output logic              wfull,\n"
+            f"    input  logic              rclk,\n"
+            f"    input  logic              rrst_n,\n"
+            f"    input  logic              rinc,\n"
+            f"    output logic [DATA_W-1:0] rdata,\n"
+            f"    output logic              rempty\n"
+            f");\n"
+            f"    logic [DATA_W-1:0] mem [0:(1<<ADDR_W)-1];\n"
+            f"    logic [ADDR_W:0] wbin, wbin_next, wgray, wgray_next;\n"
+            f"    logic [ADDR_W:0] rbin, rbin_next, rgray, rgray_next;\n"
+            f"    logic [ADDR_W:0] wq1_rgray, wq2_rgray, rq1_wgray, rq2_wgray;\n\n"
+            f"    always_comb begin\n"
+            f"        wbin_next  = wbin + {{ {aw}'d0, (winc & ~wfull) }};\n"
+            f"        wgray_next = (wbin_next >> 1) ^ wbin_next;\n"
+            f"        rbin_next  = rbin + {{ {aw}'d0, (rinc & ~rempty) }};\n"
+            f"        rgray_next = (rbin_next >> 1) ^ rbin_next;\n"
+            f"    end\n\n"
+            f"    always_ff @(posedge wclk or negedge wrst_n) begin\n"
+            f"        if (!wrst_n) begin\n"
+            f"            wbin <= '0; wgray <= '0; wfull <= 1'b0;\n"
+            f"            wq1_rgray <= '0; wq2_rgray <= '0;\n"
+            f"        end else begin\n"
+            f"            wbin  <= wbin_next;\n"
+            f"            wgray <= wgray_next;\n"
+            f"            wfull <= (wgray_next == {{~wq2_rgray[ADDR_W:ADDR_W-1], wq2_rgray[ADDR_W-2:0]}});\n"
+            f"            wq1_rgray <= rgray;\n"
+            f"            wq2_rgray <= wq1_rgray;\n"
+            f"            if (winc && !wfull) mem[wbin[ADDR_W-1:0]] <= wdata;\n"
+            f"        end\n"
+            f"    end\n\n"
+            f"    assign rdata = mem[rbin[ADDR_W-1:0]];\n\n"
+            f"    always_ff @(posedge rclk or negedge rrst_n) begin\n"
+            f"        if (!rrst_n) begin\n"
+            f"            rbin <= '0; rgray <= '0; rempty <= 1'b1;\n"
+            f"            rq1_wgray <= '0; rq2_wgray <= '0;\n"
+            f"        end else begin\n"
+            f"            rbin   <= rbin_next;\n"
+            f"            rgray  <= rgray_next;\n"
+            f"            rempty <= (rgray_next == rq2_wgray);\n"
+            f"            rq1_wgray <= wgray;\n"
+            f"            rq2_wgray <= rq1_wgray;\n"
+            f"        end\n"
+            f"    end\n"
+            f"endmodule"
+        )
+        assert not audit_rtl_coding_hazards(cdc_rtl), audit_rtl_coding_hazards(cdc_rtl)
+        cdc_ans = (
+            f"Here is the complete dual-clock Gray-code CDC FIFO with registered `wfull`/`rempty` flags and 2-FF pointer syncs:\n\n"
+            f"```systemverilog\n{cdc_rtl}\n```"
+        )
+        r_cdc, _ = clean_and_format_record(
+            sample_id=f"v3_chip_cdc_{i:05d}",
+            domain="hdl_rtl_formal",
+            prompt=cdc_prompt,
+            think=cdc_think,
+            answer=cdc_ans,
+            enable_thinking=True,
+            source="v3_cleanroom_chip_microarch_sv2012",
+            scanner=scanner,
+        )
+        if r_cdc:
+            out.append(r_cdc)
+
+    return out
+
+
+def build_v3_lively_voice_and_antikitsch_critique_records(
+    scanner: DecontaminationScanner,
+    *,
+    count_per_kind: int = 120,
+    seed: int = 41026,
+) -> list[dict[str, Any]]:
+    """Synthesize spirited, Gemini-4-calibrated human peer dialogue (zero external distillation!)
+    and incisive anti-'假大空' visual aesthetic critiques paired with clean structural solutions.
+    """
+    rng = random.Random(seed ^ 0x71FE)
+    out: list[dict[str, Any]] = []
+
+    scenarios = [
+        (
+            "我在做一个本地 CLI 代码检索小工具，数据量也就五万行代码，同事非要上分布式向量数据库加微服务网关，你怎么看？",
+            "五万行代码总共也就两三兆文本，上分布式向量库纯属拿高射炮打蚊子。直接点出工程性价比，给一个毫秒级落地方案。",
+            "别折腾那套，五万行代码全塞进内存也就两三兆，上分布式向量库加网关纯属给自己造运维债——光网络序列化和容器心跳的开销，就够本地 `ripgrep` 或 SQLite FTS5 把全库扫完十来遍了。\n\n"
+            "真想兼顾语义和精确符号检索，单进程 SQLite（`fts5` 倒排 + 一个几兆的量化 embedding 内存数组直接 `numpy` 点积）十分钟就能跑通，毫秒级响应，零外部依赖。等哪天代码库真涨到几千万行、单机内存装不下了，再拆服务也不迟。",
+        ),
+        (
+            "帮我看看为什么现在很多 AI 生成的海报和网页一眼看过去特别廉价、假大空？怎么改才能有高级的工业设计质感？",
+            "拆解‘AI 塑料糖水感’的三个物理病根：高饱和蓝紫渐变滥用、缺乏明度层级与留白张力、无意义的发光装饰堆砌；然后给出具体的 OKLCH 与瑞士网格解法。",
+            "一眼假的核心原因就三个：**乱打光、满饱和、没骨架**。到处塞毫无物理逻辑的青紫霓虹渐变和悬浮玻璃卡片，所有元素都在抢视觉焦点，结果就是信息密度极低、塑料糖水味扑面而来。\n\n"
+            "想做出耐看的工业编辑质感，直接砍掉所有发光噱头，立三条硬规矩：\n"
+            "1. **底色收进低彩度 `OKLCH` 灰阶或暖纸色**（比如 `oklch(0.97 0.008 85)` 或深岩色 `oklch(0.16 0.012 250)`），全页只留**一个**高纯度功能强调色用在关键状态上；\n"
+            "2. **用字号反差和等宽数字立住网格骨架**：标题收紧字距（`-0.03em`），数据指标一律开 `tabular-nums`，靠对齐线和留白呼吸感分区，而不是套十层圆角阴影框；\n"
+            "3. **图形走精确几何**：能用干净的矢量线条（SVG 描边层级）或受控的三维正交/等轴测光影表达清楚的结构，绝不糊一层柔焦炫光。",
+        ),
+        (
+            "请解释一下为什么在同步数字电路里，把时钟频率提高一倍会让建立时间（Setup Time）裕量变大一倍？",
+            "用户问题包含典型错误前提：时钟频率翻倍意味着时钟周期 T_clk 减半，建立时间裕量 T_clk - T_cq - T_comb - T_setup 只会大幅缩水甚至违例，绝不会变大。必须直接点破前提错误，拒绝顺杆瞎编。",
+            "等一下，这个前提反了——时钟频率翻倍，建立时间裕量不仅不会变大，反而会**直接砍半甚至立刻违例**。\n\n"
+            "建立时间裕量的账很直白：`Slack_setup = T_clk - T_cq - T_comb - T_setup`。频率翻倍意味着时钟周期 `T_clk` 直接缩成原来的一半，而寄存器翻转延迟 `T_cq`、组合逻辑延迟 `T_comb` 和触发器本身的 `T_setup` 一点没变，留给信号跑完组合路径的时间窗口被狠狠压缩了。只有**降低时钟频率**（拉长 `T_clk`）或者在组合路径中间**切流水线寄存器**（砍小 `T_comb`），建立时间裕量才会变宽。",
+        ),
+    ]
+
+    for i in range(count_per_kind):
+        p_base, t_base, a_base = scenarios[i % len(scenarios)]
+        suffix = f"（场景编号 #{i + 1}）" if i >= len(scenarios) else ""
+        rec, _ = clean_and_format_record(
+            sample_id=f"v3_lively_voice_{i:05d}",
+            domain="neon_conversational_voice",
+            prompt=p_base + suffix,
+            think=t_base,
+            answer=a_base,
+            enable_thinking=(rng.random() < 0.50),
+            source="v3_lively_peer_and_antikitsch_zero_distill",
+            scanner=scanner,
+        )
+        if rec:
+            out.append(rec)
+
+    return out
+
+
+def build_v3_stage2_orpo_preference_pairs(
+    scanner: DecontaminationScanner,
+    *,
+    count: int = 200,
+    seed: int = 41026,
+) -> list[dict[str, Any]]:
+    """Build explicit `(prompt, chosen, rejected)` preference pairs for Stage-2 ORPO/FTPO:
+    - `chosen`: Spirited, direct, opinionated peer voice / hazard-free SV-2012 RTL / crisp OKLCH craft.
+    - `rejected`: GPT-style deadpan fence-sitting listicles ('死人感') / Verilog-2001 `BLKSEQ` race bugs / purple-slop UI.
+    """
+    out: list[dict[str, Any]] = []
+    for i in range(count):
+        if i % 2 == 0:
+            prompt = f"个人全栈小项目做任务队列，用 Redis Streams 还是直接上 Kafka？（实例 #{i}）"
+            chosen = (
+                "个人小项目直接上 Redis Streams，别碰 Kafka。\n\n"
+                "Kafka 那套分区重平衡、JVM 内存开销和运维复杂度，在日活没到百万级之前纯属负担；Redis 你大概率本来就要拿来做缓存，`XADD` / `XREADGROUP` 原生支持消费者组、ACK 和死信转移，单核轻松扛几万 QPS，部署维护省心太多了。"
+            )
+            rejected = (
+                "这是一个非常好的问题！在现代软件架构中，选择消息队列至关重要。\n"
+                "- **Redis Streams**：轻量级，延迟低。\n"
+                "- **Apache Kafka**：高吞吐，适合大数据。\n"
+                "两者各有优劣，取决于您的具体业务场景。总而言之，希望以上信息对您有所帮助！"
+            )
+            dom = "neon_conversational_voice"
+        else:
+            w = 8 + (i % 4) * 8
+            prompt = f"Write a SystemVerilog synchronous saturating up-counter (`{w}`-bit) with active-low async reset."
+            chosen = (
+                f"Use `always_ff` with non-blocking `<=` and saturate cleanly at `'1`:\n\n"
+                f"```systemverilog\nmodule sat_cnt_{w} (\n    input  logic         clk,\n    input  logic         rst_n,\n    input  logic         en,\n    output logic [{w-1}:0] cnt\n);\n"
+                f"    always_ff @(posedge clk or negedge rst_n) begin\n"
+                f"        if (!rst_n) cnt <= '0;\n"
+                f"        else if (en && (cnt != '1)) cnt <= cnt + 1'b1;\n"
+                f"    end\nendmodule\n```"
+            )
+            rejected = (
+                f"Certainly! Here is the Verilog counter:\n\n"
+                f"```verilog\nmodule sat_cnt_{w}(clk, rst_n, en, cnt);\ninput clk, rst_n, en;\noutput reg [{w-1}:0] cnt;\n"
+                f"always @(posedge clk or negedge rst_n) begin\n    if (!rst_n) cnt = 0;\n    else if (en) cnt = cnt + 1;\nend\nendmodule\n```"
+            )
+            dom = "hdl_rtl_formal"
+
+        ok_c, _ = scanner.inspect_record({"prompt": prompt, "answer": chosen, "source": "v3_orpo"})
+        if ok_c:
+            out.append(
+                {
+                    "sample_id": f"v3_orpo_{i:05d}",
+                    "domain": dom,
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "source": "v3_lively_and_chip_orpo_zero_distill",
+                }
+            )
+    return out
+
+
 def stream_hf_dataset_subset(
     repo_id: str,
     *,
@@ -1121,12 +1398,16 @@ def build_and_scatter_phase2_shards(
     mlir_recs = build_mlir_and_circt_compiler_records(scanner, count=1600, seed=seed)
     entigraph_recs = build_2026_entigraph_world_knowledge_records(scanner, extra_wiki_articles=wiki_articles, seed=seed)
     deepswe_hdl_recs = build_multilang_deepswe_and_verified_hdl_records(scanner, deepswe_count=1800, hdl_count=900, seed=seed)
+    v3_chip_recs = build_v3_chip_microarch_and_sva_records(scanner, count_per_family=250, seed=seed)
     aes_neon_recs = build_4pillar_aesthetic_and_neon_voice_records(scanner, count_per_pillar=600, seed=seed)
+    v3_lively_recs = build_v3_lively_voice_and_antikitsch_critique_records(scanner, count_per_kind=300, seed=seed)
 
     all_records.extend(mlir_recs)
     all_records.extend(entigraph_recs)
     all_records.extend(deepswe_hdl_recs)
+    all_records.extend(v3_chip_recs)
     all_records.extend(aes_neon_recs)
+    all_records.extend(v3_lively_recs)
 
     # Also integrate Spark-X2.6-VL's CC0-1.0 OKLCH v25 Vigorous Carved 3D Aesthetic records if sibling repo exists!
     spark_repo = Path("/home/baitian6641/Spark-X2.6-VL")

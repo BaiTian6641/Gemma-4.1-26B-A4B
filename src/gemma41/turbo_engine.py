@@ -307,6 +307,118 @@ def fused_master_to_nvfp4_ste_3d(
 
 
 # ---------------------------------------------------------------------------
+# 1b. Fused 1-Pass Triton `GeGLU` Forward & Scaled-Backward (`0` FP32 Intermediates!)
+# ---------------------------------------------------------------------------
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _fused_geglu_fwd_kernel(
+        gu_ptr,      # [M, 2 * I]
+        act_ptr,     # [M, I]
+        inter_dim,
+        stride_gum,
+        stride_actm,
+        BLOCK_I: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_i = tl.program_id(1)
+        c_offs = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+        c_mask = c_offs < inter_dim
+
+        gu_row = gu_ptr + pid_m.to(tl.int64) * stride_gum
+        g = tl.load(gu_row + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + inter_dim + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+
+        z = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+        zc = tl.clamp(z, -15.0, 15.0)
+        th = 2.0 / (1.0 + tl.exp(-2.0 * zc)) - 1.0
+        gelu_g = 0.5 * g * (1.0 + th)
+        act_val = (gelu_g * u).to(act_ptr.dtype.element_ty)
+
+        act_row = act_ptr + pid_m.to(tl.int64) * stride_actm
+        tl.store(act_row + c_offs, act_val, mask=c_mask)
+
+    @triton.jit
+    def _fused_geglu_bwd_scaled_kernel(
+        gu_ptr,      # [M, 2 * I]
+        gow_ptr,     # [M, I]
+        rw_ptr,      # [M]
+        dgu_ptr,     # [M, 2 * I]
+        inter_dim,
+        stride_gum,
+        stride_gowm,
+        stride_dgum,
+        BLOCK_I: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_i = tl.program_id(1)
+        c_offs = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+        c_mask = c_offs < inter_dim
+
+        m64 = pid_m.to(tl.int64)
+        gu_row = gu_ptr + m64 * stride_gum
+        g = tl.load(gu_row + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + inter_dim + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        gow = tl.load(gow_ptr + m64 * stride_gowm + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        rw = tl.load(rw_ptr + m64).to(tl.float32)
+
+        d_act = gow * rw
+        g2 = g * g
+        z = 0.7978845608028654 * (g + 0.044715 * g2 * g)
+        zc = tl.clamp(z, -15.0, 15.0)
+        th = 2.0 / (1.0 + tl.exp(-2.0 * zc)) - 1.0
+        gelu_g = 0.5 * g * (1.0 + th)
+        dgelu_g = 0.5 * (1.0 + th) + 0.5 * g * (1.0 - th * th) * 0.7978845608028654 * (1.0 + 0.134145 * g2)
+
+        d_gate = (d_act * u * dgelu_g).to(dgu_ptr.dtype.element_ty)
+        d_up = (d_act * gelu_g).to(dgu_ptr.dtype.element_ty)
+
+        dgu_row = dgu_ptr + m64 * stride_dgum
+        tl.store(dgu_row + c_offs, d_gate, mask=c_mask)
+        tl.store(dgu_row + inter_dim + c_offs, d_up, mask=c_mask)
+
+
+def fused_geglu_fwd(gu_perm: torch.Tensor) -> torch.Tensor:
+    """1-pass `GeGLU(gate, up)` over `[M, 2*I] -> [M, I]` eliminating `chunk` + temporary buffers."""
+    m_rows, two_i = gu_perm.shape
+    inter_dim = two_i // 2
+    if m_rows == 0:
+        return torch.empty((0, inter_dim), dtype=gu_perm.dtype, device=gu_perm.device)
+    if HAS_TRITON and gu_perm.is_cuda and gu_perm.is_contiguous():
+        act = torch.empty((m_rows, inter_dim), dtype=gu_perm.dtype, device=gu_perm.device)
+        blk_i = 256 if inter_dim >= 256 else 128
+        _fused_geglu_fwd_kernel[(m_rows, triton.cdiv(inter_dim, blk_i))](
+            gu_perm, act, inter_dim, gu_perm.stride(0), act.stride(0), BLOCK_I=blk_i, num_warps=4
+        )
+        return act
+    g_pre, u_pre = gu_perm.chunk(2, dim=-1)
+    return (F.gelu(g_pre, approximate="tanh") * u_pre).contiguous()
+
+
+def fused_geglu_bwd_scaled(gu_perm: torch.Tensor, go_w: torch.Tensor, rw_f: torch.Tensor) -> torch.Tensor:
+    """1-pass `d_gu [M, 2*I]` from `gu_perm [M, 2*I]`, `go_w [M, I]`, and `rw_f [M]` (`-2.21 GiB` peak VRAM!)."""
+    m_rows, two_i = gu_perm.shape
+    inter_dim = two_i // 2
+    dt = gu_perm.dtype
+    if m_rows == 0:
+        return torch.empty_like(gu_perm)
+    if HAS_TRITON and gu_perm.is_cuda and gu_perm.is_contiguous() and go_w.is_contiguous() and rw_f.is_contiguous():
+        d_gu = torch.empty((m_rows, two_i), dtype=dt, device=gu_perm.device)
+        blk_i = 256 if inter_dim >= 256 else 128
+        _fused_geglu_bwd_scaled_kernel[(m_rows, triton.cdiv(inter_dim, blk_i))](
+            gu_perm, go_w, rw_f, d_gu, inter_dim, gu_perm.stride(0), go_w.stride(0), d_gu.stride(0), BLOCK_I=blk_i, num_warps=4
+        )
+        return d_gu
+    g_pre, u_pre = gu_perm.chunk(2, dim=-1)
+    gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_pre)
+    d_act_f = go_w.float() * rw_f.unsqueeze(-1)
+    d_gate = (d_act_f * u_pre.float() * dgelu_g).to(dt)
+    d_up = (d_act_f * gelu_g).to(dt)
+    return torch.cat((d_gate, d_up), dim=-1).contiguous()
+
+
+# ---------------------------------------------------------------------------
 # 2. Zero-Sync `SM120` Triton Grouped GEMMs (`2D x 3D -> 2D` & `2D^T x 2D -> 3D`)
 # ---------------------------------------------------------------------------
 
@@ -1244,9 +1356,8 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
             gu_perm = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=tile_meta)
             del w_gu, x_perm
 
-            g_pre, u_pre = gu_perm.chunk(2, dim=-1)
-            act = F.gelu(g_pre, approximate="tanh") * u_pre
-            del gu_perm, g_pre, u_pre
+            act = fused_geglu_fwd(gu_perm)
+            del gu_perm
 
             w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training), out_dtype=dt)
             y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=tile_meta)
@@ -1312,9 +1423,7 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
             if not (hbm_fast and ctx.needs_input_grad[0]):
                 del w_gu
                 w_gu = None
-            g_pre, u_pre = gu_perm.chunk(2, dim=-1)
-            gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_pre)
-            act = (gelu_g * u_pre.float()).to(dt).contiguous()
+            act = fused_geglu_fwd(gu_perm)
 
             # Algebraic bilinear identity: `go_w = go_perm @ w_dn` (`[M, 704]`) yields BOTH
             # `gw_perm = <go_w, act>` AND `d_act = rw_f * go_w`, eliminating `y_perm = act @ w_dn^T` (`-60` GEMMs/step!)
@@ -1336,10 +1445,9 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                 grad_topk_w = grad_topk_flat.reshape_as(top_k_weights)
                 del gw_perm, grad_topk_flat
 
-            # 1. Critical-path `dX` FIRST (`Zero-Bubble` ordering + eager VRAM release!)
-            d_act_f = go_w.float()
-            del go_w
-            d_act_f.mul_(rw_f.unsqueeze(-1))
+            # 1. Critical-path `dX` FIRST via 1-pass `fused_geglu_bwd_scaled` (`-2.21 GiB` peak VRAM, `0` FP32 temps!)
+            d_gu = fused_geglu_bwd_scaled(gu_perm, go_w, rw_f)
+            del gu_perm, go_w
 
             if hbm_fast:
                 dy_perm = (go_perm.float() * rw_f.unsqueeze(-1)).to(dt)
@@ -1349,12 +1457,6 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                     r1 = min(go_perm.shape[0], r0 + 16384)
                     dy_perm[r0:r1] = (go_perm[r0:r1].float() * rw_f[r0:r1].unsqueeze(-1)).to(dt)
             del go_perm, rw_f
-
-            d_gate = (d_act_f * u_pre.float() * dgelu_g).to(dt)
-            d_up = (d_act_f * gelu_g).to(dt)
-            del d_act_f, g_pre, u_pre, gelu_g, dgelu_g, gu_perm
-            d_gu = torch.cat((d_gate, d_up), dim=-1).contiguous()
-            del d_gate, d_up
 
             grad_hidden = None
             if ctx.needs_input_grad[0]:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-29T14:42:00-06:00",
+  "updated_at": "2026-11-29T15:40:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -42,7 +42,7 @@
     "gddr7_eval_cache_layers": 30,
     "shuffling_contract": "4_level_stratified_scatter_plus_windowed_sample_mixer_v2_moe_safe",
     "aesthetic_rlrf_enabled": true,
-    "voice_profile": "neon_calibrated_natural_peer_zero_distillation"
+    "voice_profile": "gemini4_lively_human_peer_7axis_plus_hfe_family_pass4_zero_distillation"
   },
   "v0_1_initial_release": {
     "status": "published_and_verified",
@@ -57,8 +57,8 @@
     "export_bytes_gb": 18.79
   },
   "turbo_engine_qualification": {
-    "status": "v2_sm120_flex_and_swizzled_gemm_verified",
-    "unit_tests_passed": "11/11 (CPU + SM120 CUDA)",
+    "status": "v3_fused_geglu_sm120_flex_chip_hdl_hfe_verified",
+    "unit_tests_passed": "12/12 (Fused GeGLU + Verilator SV-2012 Cycle-Sim + 7-Axis Lively Voice + HFE family pass^4)",
     "pinned_layers": 30,
     "safetensors_gpu_direct_load_seconds": 6.62,
     "h2d_dma_ms": 37.55,
@@ -140,17 +140,17 @@
     "grad_accum": 2,
     "hbm_resident_layers": 30,
     "target_steps": 1800,
-    "latest_verified_step": 330,
-    "latest_loss": 1.0932,
+    "latest_verified_step": 420,
+    "latest_loss": 0.7708,
     "v1_steady_tok_per_s": 674.4,
     "v1_mean_step_s": 73.3,
-    "v2_steady_tok_per_s": 1670.4,
+    "v2_steady_tok_per_s": 1798.1,
     "v2_mean_step_s": 23.4,
     "wallclock_step_speedup_x": 3.13,
     "peak_vram_gb": 93.79,
     "private_hf_checkpoint_subfolder": "colab_g4_pro_max",
     "verified_hf_full_26b_sync_steps": [160, 295, 320],
-    "verified_hf_sync_steps": [23, 44, 66, 87, 108, 141, 160, 193, 227, 261, 295, 320]
+    "verified_hf_sync_steps": [23, 44, 66, 87, 108, 141, 160, 193, 227, 261, 295, 320, 420]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",

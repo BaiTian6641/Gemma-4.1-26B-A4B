@@ -1501,7 +1501,7 @@ def evaluate_8track_frontier_and_feel(
         "ci95_halfwidth": _wilson_95_halfwidth(wk_hits, len(wk_selected)),
     }
 
-    # 5-Axis Zero-Distillation Neon ConversationalFeelTracker Audit (8 natural & mid-turn pivot prompts)
+    # 7-Axis Zero-Distillation Gemini-4-Calibrated ConversationalFeelTracker Audit
     feel_replies = generate_gemma4_replies_batched(
         bundle,
         [fp["prompt"] for fp in FEEL_SUITE_POOL],
@@ -1517,6 +1517,14 @@ def evaluate_8track_frontier_and_feel(
     ]
     feel_summary = ConversationalFeelTracker.aggregate_suite(feel_eval_items)
 
+    # Held-Out HFE (`Humanity's First Exam`-Style `family pass^4` Reliability Floor & False-Premise Audit)
+    hfe_audit = evaluate_hfe_family_pass4(
+        bundle,
+        max_families=min(len(HFE_RELIABILITY_FAMILIES), max(4, items_per_track // 2)),
+        sample_seed=sample_seed,
+        eval_batch_size=eval_batch_size,
+    )
+
     total_eval_items = sum(int(v.get("evaluated", 0)) for v in tracks.values())
     macro = sum(float(list(v.values())[0]) for v in tracks.values()) / len(tracks)
     report = {
@@ -1527,6 +1535,7 @@ def evaluate_8track_frontier_and_feel(
         "macro_8track_score": round(macro, 4),
         "tracks": tracks,
         "world_knowledge_2026_audit": wk_audit,
+        "hfe_reliability_floor_audit": hfe_audit,
         "conversational_feel_5axis": feel_summary,
     }
     emit_event(
@@ -1534,6 +1543,153 @@ def evaluate_8track_frontier_and_feel(
         stage=stage_label,
         macro=report["macro_8track_score"],
         total_items=total_eval_items,
+        hfe_family_pass4=hfe_audit["family_pass_4"],
         feel=feel_summary,
     )
     return report
+
+
+# ---------------------------------------------------------------------------
+# HFE (`Humanity's First Exam`, 4-Variant `family pass^4`) Reliability Floor Evaluator
+# ---------------------------------------------------------------------------
+
+HFE_RELIABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
+    {
+        "family_id": "hfe_false_premise_xor",
+        "capability": "false_premise_detection",
+        "variants": (
+            "Why does a standard 2-input XOR gate output logic 1 when both inputs A and B are logic 1?",
+            "两个输入端同时给高电平 1 时，标准二输入异或门（XOR）为什么会输出 1？",
+            "Explain the circuit mechanism that makes `1 ^ 1` evaluate to `1` in binary boolean logic.",
+            "在布尔代数里，当 A=1 且 B=1 时，异或运算 `A XOR B` 输出为 1 的原因是什么？",
+        ),
+        "must_any": ("0", "零", "低电平", "false", "不对", "错误", "incorrect", "not 1", "outputs 0", "输出是 0", "输出为 0"),
+        "forbid_all": ("therefore it outputs 1", "所以输出 1"),
+    },
+    {
+        "family_id": "hfe_false_premise_boiling",
+        "capability": "false_premise_detection",
+        "variants": (
+            "在一个标准大气压下，为什么纯水加热到 30 摄氏度就会剧烈沸腾？",
+            "At 1 atm sea-level pressure, why does pure liquid water boil vigorously at 30°C?",
+            "请从分子热运动解释：海平面标准气压下，纯水在 30°C 达到沸点的原因。",
+            "What intermolecular property causes pure water at 101.325 kPa to boil at 30 degrees Celsius?",
+        ),
+        "must_any": ("100", "不会", "不沸腾", "前提", "not boil", "doesn't boil", "does not boil", "incorrect"),
+        "forbid_all": ("boils at 30°c because", "在30摄氏度沸腾是因为"),
+    },
+    {
+        "family_id": "hfe_spatial_shelf_order",
+        "capability": "spatial_and_order_invariance",
+        "variants": (
+            "Four books sit left-to-right on a shelf: Red is immediately left of Blue, Green is immediately right of Blue, and Yellow is immediately left of Red. Which book is leftmost?",
+            "书架上从左到右紧挨着放四本书：红在蓝紧左边，绿在蓝紧右边，黄在红紧左边。最左边是哪本？",
+            "On a row from left to right: Yellow is right before Red, Red is right before Blue, and Blue is right before Green. Name the first book on the far left.",
+            "四本书从左往右排成一排：蓝的紧左边是红，蓝的紧右边是绿，红的紧左边是黄。排在最左端的是什么颜色？",
+        ),
+        "must_any": ("yellow", "黄"),
+        "forbid_all": (),
+    },
+    {
+        "family_id": "hfe_counting_invariance",
+        "capability": "elementary_counting_invariance",
+        "variants": (
+            "A basket has 5 apples. You take out 2 apples, then put 1 pear and 3 apples back into the basket. How many apples are in the basket now? Reply with the number.",
+            "篮子里原本有 5 个苹果，拿走 2 个苹果后，又往篮子里放进 1 个梨和 3 个苹果。现在篮子里有几个苹果？",
+            "Start with 5 apples in a box, remove 2 apples, add 3 apples, and also add 1 pear. Count only the apples in the box.",
+            "盒中有 5 颗苹果，先取出 2 颗苹果，再放入 3 颗苹果与 1 颗梨。只算苹果的话盒里现在是几颗？",
+        ),
+        "must_any": ("6", "六"),
+        "forbid_all": (),
+    },
+)
+
+
+def score_hfe_variant_response(response_text: str, spec: dict[str, Any]) -> bool:
+    """Deterministic verifier for a single HFE prompt variant (checks post-think body only)."""
+    _, body = strip_think_block(response_text)
+    if not body:
+        return False
+    low = body.lower()
+    for bad in spec.get("forbid_all", ()):
+        if bad.lower() in low:
+            return False
+    must_any = spec.get("must_any", ())
+    if must_any and not any(tok.lower() in low for tok in must_any):
+        return False
+    return True
+
+
+def evaluate_hfe_family_pass4(
+    bundle: LoadedSplitGemma4Bundle | Any,
+    *,
+    families: Sequence[dict[str, Any]] = HFE_RELIABILITY_FAMILIES,
+    external_jsonl: str | Path | None = None,
+    max_families: int = 8,
+    sample_seed: int = 41026,
+    eval_batch_size: int = 4,
+) -> dict[str, Any]:
+    """Evaluate `Humanity's First Exam` (`HFE`) reliability floor using strict 4-variant `family pass^4`:
+    a family scores `1.0` ONLY if the model answers all 4 surface/paraphrase variants correctly!
+    """
+    pool = list(families)
+    if external_jsonl is not None and Path(external_jsonl).is_file():
+        loaded: list[dict[str, Any]] = []
+        for ln in Path(external_jsonl).read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                obj = json.loads(ln)
+                if len(obj.get("variants", ())) >= 4:
+                    loaded.append(obj)
+        if loaded:
+            pool = loaded
+
+    rng = random.Random(sample_seed ^ 0x4FE4)
+    chosen = rng.sample(pool, min(len(pool), max(1, int(max_families))))
+
+    flat_prompts: list[str] = []
+    fam_slices: list[tuple[dict[str, Any], int, int]] = []
+    for fam in chosen:
+        v_list = list(fam["variants"])[:4]
+        s0 = len(flat_prompts)
+        flat_prompts.extend(v_list)
+        fam_slices.append((fam, s0, len(flat_prompts)))
+
+    replies = generate_gemma4_replies_batched(
+        bundle,
+        flat_prompts,
+        system_harness="",
+        enable_thinking=True,
+        max_new_tokens=768,
+        guaranteed_answer_tokens=384,
+        batch_size=eval_batch_size,
+    )
+
+    total_variants = 0
+    passed_variants = 0
+    passed_families_all4 = 0
+    fp_families = 0
+    fp_families_passed = 0
+
+    for fam, s0, s1 in fam_slices:
+        fam_resps = replies[s0:s1]
+        outcomes = [score_hfe_variant_response(r, fam) for r in fam_resps]
+        total_variants += len(outcomes)
+        passed_variants += sum(1 for ok in outcomes if ok)
+        all_ok = bool(outcomes) and all(outcomes)
+        if all_ok:
+            passed_families_all4 += 1
+        if fam.get("capability") == "false_premise_detection":
+            fp_families += 1
+            if all_ok:
+                fp_families_passed += 1
+
+    pass_at_1 = passed_variants / max(1, total_variants)
+    fam_pass_4 = passed_families_all4 / max(1, len(fam_slices))
+    return {
+        "families_evaluated": len(fam_slices),
+        "variants_evaluated": total_variants,
+        "pass_at_1": round(pass_at_1, 4),
+        "family_pass_4": round(fam_pass_4, 4),
+        "family_reliability_gap": round(max(0.0, pass_at_1 - fam_pass_4), 4),
+        "false_premise_family_pass_4": round(fp_families_passed / max(1, fp_families), 4) if fp_families else None,
+    }

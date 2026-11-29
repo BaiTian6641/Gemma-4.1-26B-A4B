@@ -264,7 +264,7 @@ class TestGemma41Phase1Engine(unittest.TestCase):
             activated_checklist_items=["Check full/empty wrap-around MSB"],
             winning_response_with_think="<think>Pointers wrap cleanly.</think>\n```systemverilog\nmodule fifo; endmodule\n```",
         )
-        self.assertIn("[x] Check full/empty wrap-around MSB", distilled["answer"])
+        self.assertIn("Check full/empty wrap-around MSB", distilled["answer"])
 
         # Neon-calibrated Zero-Distillation ConversationalFeelTracker + Aesthetic scorer
         wooden = ConversationalFeelTracker.score_turn(
@@ -752,6 +752,157 @@ class TestGemma41Phase1Engine(unittest.TestCase):
             if lt == "full_attention":
                 self.assertTrue(fake_layers[idx].gradient_checkpointing)
         self.assertEqual(sum(1 for lyr in fake_layers if not lyr.gradient_checkpointing), 16)
+
+    def test_v3_fused_geglu_chip_hdl_and_lively_voice_engine(self) -> None:
+        from gemma41.coat_gemma import _gelu_tanh_forward_and_grad
+        from gemma41.corpus_builder import (
+            build_v3_chip_microarch_and_sva_records,
+            build_v3_lively_voice_and_antikitsch_critique_records,
+            build_v3_stage2_orpo_preference_pairs,
+        )
+        from gemma41.guard_rsi import ConversationalFeelTracker, DecontaminationScanner, GuardRSIEngine
+        from gemma41.sandbox_verifiers import (
+            audit_rtl_coding_hazards,
+            build_hdl_repair_feedback_prompt,
+            verify_hdl_rtl_code,
+        )
+        from gemma41.turbo_engine import fused_geglu_bwd_scaled, fused_geglu_fwd
+
+        dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        torch.manual_seed(41026)
+
+        # 1. Verify `fused_geglu_fwd` & `fused_geglu_bwd_scaled` parity!
+        gu = (torch.randn(128, 512, device=dev, dtype=torch.bfloat16) * 0.6).contiguous()
+        gow = (torch.randn(128, 256, device=dev, dtype=torch.bfloat16) * 0.3).contiguous()
+        rw = torch.softmax(torch.randn(128, 4, device=dev), dim=-1)[:, 0].float().contiguous()
+
+        act_fus = fused_geglu_fwd(gu)
+        g_p, u_p = gu.chunk(2, dim=-1)
+        act_ref = torch.nn.functional.gelu(g_p, approximate="tanh") * u_p
+        self.assertLess(float((act_fus.float() - act_ref.float()).norm() / act_ref.float().norm()), 2e-3)
+
+        dgu_fus = fused_geglu_bwd_scaled(gu, gow, rw)
+        gelu_g, dgelu_g = _gelu_tanh_forward_and_grad(g_p)
+        dact_f = gow.float() * rw.unsqueeze(-1)
+        dgu_ref = torch.cat(((dact_f * u_p.float() * dgelu_g).to(gu.dtype), (dact_f * gelu_g).to(gu.dtype)), dim=-1)
+        self.assertLess(float((dgu_fus.float() - dgu_ref.float()).norm() / dgu_ref.float().norm()), 3e-3)
+
+        # 2. Verify Chip-Design RTL Hazard Scanner & Cycle-Accurate Testbench Simulation!
+        buggy_blkseq_sv = (
+            "```systemverilog\n"
+            "module bad_cnt(input logic clk, input logic rst_n, output logic [7:0] q);\n"
+            "  always_ff @(posedge clk or negedge rst_n) begin\n"
+            "    if (!rst_n) q = 8'd0;\n"
+            "    else q = q + 8'd1;\n"
+            "  end\n"
+            "endmodule\n```"
+        )
+        rep_bad = verify_hdl_rtl_code(buggy_blkseq_sv)
+        self.assertFalse(rep_bad["passed"])
+        self.assertTrue(any("BLKSEQ" in h for h in rep_bad["hazards"]))
+        repair_p = build_hdl_repair_feedback_prompt("Build 8-bit counter", buggy_blkseq_sv, rep_bad)
+        self.assertIn("BLKSEQ", repair_p)
+
+        scanner = DecontaminationScanner()
+        chip_recs = build_v3_chip_microarch_and_sva_records(scanner, count_per_family=2, seed=41026)
+        self.assertEqual(len(chip_recs), 4)
+        self.assertEqual(audit_rtl_coding_hazards(chip_recs[0]["answer"]), [])
+
+        # Test clean SV-2012 AXI-Stream Skid Buffer with a live cycle-accurate self-checking testbench!
+        skid_tb = (
+            "module tb;\n"
+            "  logic clk = 0, rst_n = 0, s_valid = 0, s_ready, m_valid, m_ready = 0;\n"
+            "  logic [15:0] s_data = 16'h0, m_data;\n"
+            "  axis_skid_buf_16 dut(.*);\n"
+            "  always #5 clk = ~clk;\n"
+            "  initial begin\n"
+            "    #12 rst_n = 1;\n"
+            "    @(posedge clk); s_valid <= 1; s_data <= 16'hA55A; m_ready <= 0;\n"
+            "    @(posedge clk); s_valid <= 0; m_ready <= 1;\n"
+            "    @(posedge clk);\n"
+            "    if (!m_valid || m_data !== 16'hA55A) begin $display(\"FAIL mismatch %h\", m_data); $finish; end\n"
+            "    @(posedge clk);\n"
+            "    $display(\"PASS\");\n"
+            "    $finish;\n"
+            "  end\n"
+            "endmodule\n"
+        )
+        rep_skid = verify_hdl_rtl_code(chip_recs[0]["answer"], testbench_sv=skid_tb)
+        self.assertTrue(rep_skid["passed"], msg=str(rep_skid))
+
+        # 3. Verify 7-Axis `ConversationalFeelTracker` v2 (Lively Peer > 0.92 vs Deadpan GPT < 0.65) & Natural `<think>`!
+        prompt_q = "小团队内部工具选 SQLite 还是直接部署分布式集群？"
+        lively_resp = (
+            "直接用单文件 SQLite 开 WAL 模式就够了，千万别一上来搞分布式集群。\n\n"
+            "内部工具并发也就百来号人，SQLite WAL 单机每秒几万次读、几千次写跟玩一样，备份就是拷一个文件；"
+            "真上分布式，光运维节点心跳和网络分区排查就够折腾半个月。"
+        )
+        deadpan_gpt_resp = (
+            "这是一个非常好的问题！在系统架构中，数据库选型至关重要。\n"
+            "- **SQLite**：轻量级嵌入式方案。\n"
+            "- **分布式数据库**：高可用可扩展方案。\n"
+            "- **运维成本**：各有不同。\n"
+            "- **适用规模**：视情况而定。\n"
+            "两者各有优劣，取决于您的具体业务场景。总而言之，希望以上信息对您有所帮助！"
+        )
+        s_live = ConversationalFeelTracker.score_turn(prompt_q, lively_resp)
+        s_dead = ConversationalFeelTracker.score_turn(prompt_q, deadpan_gpt_resp)
+        self.assertGreater(s_live["composite_feel_score"], 0.92)
+        self.assertLess(s_dead["composite_feel_score"], 0.65)
+        pair = ConversationalFeelTracker.select_lively_orpo_pair(prompt_q, [deadpan_gpt_resp, lively_resp])
+        self.assertIsNotNone(pair)
+        assert pair is not None
+        self.assertEqual(pair[0], lively_resp)
+
+        distilled = GuardRSIEngine.build_context_distilled_record(
+            sample_id="d1",
+            domain="hdl_rtl_formal",
+            clean_user_prompt="写一个无锁存器状态机",
+            activated_checklist_items=["always_ff 使用非阻塞赋值", "always_comb 覆盖所有默认分支"],
+            winning_response_with_think="<think>先排状态编码。</think>代码如下。",
+        )
+        self.assertIn("先盯紧几个硬约束：", distilled["answer"])
+        self.assertNotIn("- [x]", distilled["answer"])
+
+        # 4. Verify V3 Lively Voice, Anti-Kitsch Critique, & ORPO Builders pass 0% contamination audit!
+        lively_recs = build_v3_lively_voice_and_antikitsch_critique_records(scanner, count_per_kind=3, seed=41026)
+        orpo_pairs = build_v3_stage2_orpo_preference_pairs(scanner, count=6, seed=41026)
+        self.assertEqual(len(lively_recs), 3)
+        self.assertEqual(len(orpo_pairs), 6)
+
+        # 5. Verify HFE (`Humanity's First Exam` `family pass^4`) evaluator & zero-contamination scanner!
+        from unittest.mock import patch
+        from gemma41.frontier_eval import HFE_RELIABILITY_FAMILIES, evaluate_hfe_family_pass4
+
+        ok_hfe_leak, reason_hfe = scanner.inspect_record(
+            {"prompt": "test", "answer": "ok", "source": "kaggle/humanitys-first-exam"}
+        )
+        self.assertFalse(ok_hfe_leak)
+        self.assertIn("humanitys-first-exam", reason_hfe)
+
+        def _fake_hfe_gen(_bundle: object, prompts: list[str], **_kw: object) -> list[str]:
+            outs: list[str] = []
+            for idx, p in enumerate(prompts):
+                if "XOR" in p or "异或" in p or "1 ^ 1" in p:
+                    outs.append("<think>1^1=0.</think>前提不对，两个输入都是 1 时标准 XOR 输出是 0。")
+                elif "30" in p:
+                    # Deliberately fail ONLY the 4th variant to verify strict `family pass^4`!
+                    if idx % 4 == 3:
+                        outs.append("It boils at 30°C because of low hydrogen bonding.")
+                    else:
+                        outs.append("前提不对，1个标准大气压下纯水沸点是 100°C，30°C 不会沸腾。")
+                elif "book" in p.lower() or "书" in p:
+                    outs.append("最左边是黄色（Yellow）。")
+                else:
+                    outs.append("6")
+            return outs
+
+        with patch("gemma41.frontier_eval.generate_gemma4_replies_batched", side_effect=_fake_hfe_gen):
+            hfe_res = evaluate_hfe_family_pass4(None, families=HFE_RELIABILITY_FAMILIES, max_families=4, sample_seed=41026)
+        # 15/16 variants pass (`pass@1 = 0.9375`), but ONLY 3/4 families pass all 4/4 (`family_pass_4 = 0.75`)!
+        self.assertAlmostEqual(hfe_res["pass_at_1"], 15 / 16, places=4)
+        self.assertAlmostEqual(hfe_res["family_pass_4"], 0.75, places=4)
+        self.assertAlmostEqual(hfe_res["family_reliability_gap"], (15 / 16) - 0.75, places=4)
 
 
 if __name__ == "__main__":
