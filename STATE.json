@@ -25,7 +25,23 @@
       }
     },
     "gate_1_multiturn_causal_mask_and_13gram_dedup": {
-      "status": "in_progress"
+      "status": "passed",
+      "verified_at": "2026-11-29T17:23:51-06:00",
+      "pytest_suite": "tests/test_gate1_corpus_audit.py (3/3 passed on live 16 shards)",
+      "hf_shards_commit": "eb1a53bc6ece492120db8fae533bcb867a12c035",
+      "metrics": {
+        "total_clean_records": 23224,
+        "num_shards": 16,
+        "max_shard_domain_drift_pct": 0.0603,
+        "terminal_swe_records": 4500,
+        "terminal_swe_ge2_tool_interactions_ratio": 1.0,
+        "audited_multiturn_masked_tokens": 1150749,
+        "audited_multiturn_supervised_tokens": 1136508,
+        "user_and_tool_response_mask_exactness": 1.0,
+        "doc_near_dup_13gram_rate": 0.0,
+        "global_13gram_collision_rate": 0.00316,
+        "benchmark_contamination_leaks": 0
+      }
     },
     "gate_2_onpolicy_ftpo_and_dynamic_guard_rsi": {
       "status": "pending"

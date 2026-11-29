@@ -39,6 +39,7 @@ if str(SRC_DIR) not in sys.path:
 from datetime import datetime, timezone
 from gemma41.apollo_optimizer import ApolloMergedOptimizer, build_gemma4_apollo_param_groups
 from gemma41.common import atomic_write_json, emit_event, resolve_hf_token
+from gemma41.corpus_builder import encode_multiturn_messages_assistant_masked, encode_multiturn_record
 
 
 def utc_now_iso() -> str:
@@ -58,18 +59,12 @@ from gemma41.turbo_engine import (
 
 
 def _encode_pair(tokenizer: Any, prompt: str, answer: str, *, enable_thinking: bool, max_len: int) -> dict[str, list[int]]:
-    msgs_p = [{"role": "user", "content": prompt}]
-    msgs_f = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
-    try:
-        p_txt = tokenizer.apply_chat_template(msgs_p, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
-        f_txt = tokenizer.apply_chat_template(msgs_f, tokenize=False, add_generation_prompt=False, enable_thinking=enable_thinking)
-    except TypeError:
-        p_txt = tokenizer.apply_chat_template(msgs_p, tokenize=False, add_generation_prompt=True)
-        f_txt = tokenizer.apply_chat_template(msgs_f, tokenize=False, add_generation_prompt=False)
-    p_ids = tokenizer.encode(p_txt, add_special_tokens=False)
-    f_ids = tokenizer.encode(f_txt, add_special_tokens=False)[:max_len]
-    plen = min(len(p_ids), len(f_ids))
-    return {"input_ids": f_ids, "labels": [-100] * plen + f_ids[plen:]}
+    return encode_multiturn_messages_assistant_masked(
+        tokenizer,
+        [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}],
+        enable_thinking=enable_thinking,
+        max_len=max_len,
+    )
 
 
 def _load_shard_rows(shards_dir: Path, shard_names: list[str]) -> dict[tuple[str, int], dict[str, Any]]:
@@ -341,13 +336,7 @@ def main() -> None:
             rec = shard_rows.get((m["shard_id"], int(m["row_index"])))
             if rec is None:
                 continue
-            enc = _encode_pair(
-                bundle.tokenizer,
-                rec["prompt"],
-                rec["answer"],
-                enable_thinking=bool(rec.get("enable_thinking", True)),
-                max_len=max_seq_len,
-            )
+            enc = encode_multiturn_record(bundle.tokenizer, rec, max_len=max_seq_len)
             if sum(1 for x in enc["labels"] if x != -100) >= 8:
                 tok_pool.append({"sample_id": m["sample_id"], "domain": m["domain"], "input_ids": enc["input_ids"], "labels": enc["labels"]})
 
@@ -361,6 +350,7 @@ def main() -> None:
             continue
 
         opt.zero_grad(set_to_none=True)
+        bundle.zero_routed_expert_grads()
         step_loss = 0.0
         step_toks = 0
         for b in interleaved:

@@ -231,13 +231,13 @@ def main() -> None:
     ap.add_argument("--g4-only", action="store_true", help="Only accept G4 (RTX PRO 6000 96GB); do not try H100")
     ap.add_argument("--poll-interval", type=float, default=30.0, help="Seconds to wait between sniper rounds (default: 30s)")
     ap.add_argument("--max-poll-hours", type=float, default=48.0)
-    ap.add_argument("--target-steps", type=int, default=1800)
+    ap.add_argument("--target-steps", type=int, default=2400)
     ap.add_argument("--max-seq-len", type=int, default=0, help="0 = auto by GPU tier (24576 on 96GB G4, 20480 on 80GB H100)")
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--save-every-minutes", type=float, default=40.0)
-    ap.add_argument("--full-26b-upload-every-steps", type=int, default=160)
+    ap.add_argument("--full-26b-upload-every-steps", type=int, default=200)
     ap.add_argument("--max-wall-hours", type=float, default=22.5)
-    ap.add_argument("--ckpt-subfolder", type=str, default="colab_g4_pro_max")
+    ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_clean_s1")
     ap.add_argument("--dry-probe-only", action="store_true")
     ap.add_argument("--keep-vm", action="store_true")
     args = ap.parse_args()
@@ -349,6 +349,9 @@ def main() -> None:
             for rel in (
                 "src/gemma41/common.py",
                 "src/gemma41/apollo_optimizer.py",
+                "src/gemma41/split_moe_trainer.py",
+                "src/gemma41/rolling_shuffle.py",
+                "src/gemma41/corpus_builder.py",
                 "src/gemma41/full_gemma4_loader.py",
                 "src/gemma41/turbo_engine.py",
                 "scripts/run_colab_300cu_long_sft.py",
@@ -400,7 +403,7 @@ def main() -> None:
                     "        and Path(f'/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors').is_file()",
                     "    )",
                     "    if not have_local:",
-                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)",
+                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)",
                     f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)",
                     "    rc = 0",
                     "except subprocess.CalledProcessError as exc:",

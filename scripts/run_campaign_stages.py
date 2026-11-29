@@ -31,6 +31,7 @@ if str(SRC_DIR) not in sys.path:
 
 from gemma41.apollo_optimizer import ApolloMergedOptimizer, build_gemma4_apollo_param_groups
 from gemma41.common import atomic_write_json, check_disk_budget, emit_event, resolve_hf_token, update_state_ledger
+from gemma41.corpus_builder import encode_multiturn_messages_assistant_masked, encode_multiturn_record
 from gemma41.frontier_eval import evaluate_8track_frontier_and_feel, generate_gemma4_reply
 from gemma41.full_gemma4_loader import LoadedSplitGemma4Bundle, load_split_memory_gemma4_nvfp4
 from gemma41.guard_rsi import (
@@ -83,20 +84,12 @@ def compute_chunked_gemma4_lm_loss(
 
 
 def _encode_supervised_pair(tokenizer: Any, prompt: str, answer: str, *, enable_thinking: bool, max_len: int) -> dict[str, list[int]]:
-    msgs_prompt = [{"role": "user", "content": prompt}]
-    msgs_full = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
-    try:
-        p_txt = tokenizer.apply_chat_template(msgs_prompt, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
-        f_txt = tokenizer.apply_chat_template(msgs_full, tokenize=False, add_generation_prompt=False, enable_thinking=enable_thinking)
-    except TypeError:
-        p_txt = tokenizer.apply_chat_template(msgs_prompt, tokenize=False, add_generation_prompt=True)
-        f_txt = tokenizer.apply_chat_template(msgs_full, tokenize=False, add_generation_prompt=False)
-
-    p_ids = tokenizer.encode(p_txt, add_special_tokens=False)
-    f_ids = tokenizer.encode(f_txt, add_special_tokens=False)[:max_len]
-    prompt_len = min(len(p_ids), len(f_ids))
-    labels = [-100] * prompt_len + f_ids[prompt_len:]
-    return {"input_ids": f_ids, "labels": labels}
+    return encode_multiturn_messages_assistant_masked(
+        tokenizer,
+        [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}],
+        enable_thinking=enable_thinking,
+        max_len=max_len,
+    )
 
 
 def _load_shard_rows(shards_dir: Path, shard_names: list[str]) -> dict[tuple[str, int], dict[str, Any]]:
@@ -206,13 +199,7 @@ def run_stage1_shuffled_sft(
             rec = shard_rows.get((m["shard_id"], int(m["row_index"])))
             if rec is None:
                 continue
-            enc = _encode_supervised_pair(
-                bundle.tokenizer,
-                rec["prompt"],
-                rec["answer"],
-                enable_thinking=bool(rec.get("enable_thinking", True)),
-                max_len=max_seq_len,
-            )
+            enc = encode_multiturn_record(bundle.tokenizer, rec, max_len=max_seq_len)
             if sum(1 for x in enc["labels"] if x != -100) >= 8:
                 tok_pool.append(
                     {
