@@ -287,7 +287,7 @@ def main() -> None:
     )
     unckpt_sliding_layers = 0
     if use_grad_ckpt and prof["tier"] == "g4_rtx_pro_6000_blackwell_96gb":
-        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=20)
+        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=7)
         emit_event("colab_selective_checkpointing_configured", uncheckpointed_sliding_layers=unckpt_sliding_layers, checkpointed_layers=30 - unckpt_sliding_layers)
     sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
 
@@ -376,8 +376,8 @@ def main() -> None:
                 continue
             aligned_full = min(len(cur_ids), max(128, ((used_nonpad + 127) // 128) * 128))
             base_rungs = [aligned_full] + [r for r in (16384, 12288, 8192) if r < aligned_full]
-            # Step down selective uncheckpointed layers (20 -> 10 -> 0) at full 24576 BEFORE ever shrinking seq_len!
-            extra_ckpt_retries = 2 if unckpt_sliding_layers > 10 else (1 if unckpt_sliding_layers > 0 else 0)
+            # Step down selective uncheckpointed layers (7 -> 4 -> 0) at full 24576 BEFORE ever shrinking seq_len!
+            extra_ckpt_retries = 2 if unckpt_sliding_layers > 4 else (1 if unckpt_sliding_layers > 0 else 0)
             rungs = ([aligned_full] * extra_ckpt_retries) + base_rungs
             for r_idx, try_len in enumerate(rungs):
                 hit_oom = False
@@ -410,8 +410,8 @@ def main() -> None:
                         raise
                 # Outside `except:` block so Python drops `sys.exc_info()[2]` traceback frame refs before freeing VRAM!
                 if hit_oom:
-                    if unckpt_sliding_layers > 10:
-                        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=10)
+                    if unckpt_sliding_layers > 4:
+                        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=4)
                     elif unckpt_sliding_layers > 0:
                         unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=0)
                     elif not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
