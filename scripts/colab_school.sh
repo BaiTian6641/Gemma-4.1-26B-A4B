@@ -42,6 +42,7 @@ run_isolated_colab() {
     XDG_CACHE_HOME="${ISOLATED_ROOT}/cache" \
     CLOUDSDK_CONFIG="${ISOLATED_ROOT}/gcloud" \
     PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring" \
+    COLAB_CLI_REQUEST_TIMEOUT="300" \
     BROWSER="/usr/bin/false" \
     "${COLAB_BIN}" --auth=oauth2 --config "${SESSION_CFG}" "$@"
 }
@@ -78,15 +79,63 @@ case "${cmd}" in
     run_isolated_colab sessions
     ;;
   probe-g4)
-    echo "=== 正在申请 Colab G4 (RTX PRO 6000 Blackwell 96GB) 实例做秒级连通性验证 ==="
-    run_isolated_colab new -s g4-probe --gpu G4 --high-mem
+    echo "=== 正在申请 Colab G4 (RTX PRO 6000 Blackwell 96GB) 实例做连通性验证 ==="
+    if ! run_isolated_colab new -s g4-probe --gpu G4 --high-mem; then
+      echo "[提示] 当前账户未开启 --high-mem (Pro/Pro+)，自动切换标准形态 --gpu G4 重试..."
+      run_isolated_colab new -s g4-probe --gpu G4
+    fi
     trap 'run_isolated_colab stop -s g4-probe >/dev/null 2>&1 || true' EXIT
-    run_isolated_colab exec -s g4-probe -c "import subprocess, torch; print(subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.total,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip()); p = torch.cuda.get_device_properties(0); print(f'PyTorch={torch.__version__} SMs={p.multi_processor_count} VRAM={p.total_memory/1024**3:.1f}GiB CC={p.major}.{p.minor}')"
+    run_isolated_colab exec -s g4-probe --timeout 0 <<'PYEOF'
+import os, subprocess, torch
+print(subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.total,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip())
+p = torch.cuda.get_device_properties(0)
+ram_gb = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3
+print(f'PyTorch={torch.__version__} SMs={p.multi_processor_count} VRAM={p.total_memory/1024**3:.1f}GiB HostRAM={ram_gb:.1f}GiB CC={p.major}.{p.minor}')
+PYEOF
     echo "=== 当前 G4 实例小时消耗率 (CU/hr) ==="
     run_isolated_colab usage
     echo "=== 验证完毕，立即释放 g4-probe 防止空烧 CU ==="
     run_isolated_colab stop -s g4-probe
     trap - EXIT
+    ;;
+  adopt)
+    TARGET_NAME="${2:-g4-rtxpro6000-max}"
+    env \
+      HOME="${ISOLATED_ROOT}/home" \
+      XDG_CONFIG_HOME="${ISOLATED_ROOT}/config" \
+      XDG_DATA_HOME="${ISOLATED_ROOT}/data" \
+      PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring" \
+      SESSION_CFG="${SESSION_CFG}" \
+      TARGET_NAME="${TARGET_NAME}" \
+      "${ISOLATED_ROOT}/.venv/bin/python" -c '
+import os, sys
+from colab_cli.auth import AuthProvider, get_credentials
+from colab_cli.client import Accelerator, Client, Prod
+from colab_cli.state import SessionState, StateStore
+
+cli = Client(Prod(), get_credentials(provider=AuthProvider.OAUTH2))
+assigns = cli.list_assignments()
+allowed = {Accelerator.G4, Accelerator.H100}
+picked = next((a for a in assigns if a.accelerator == Accelerator.G4), None) or next((a for a in assigns if a.accelerator in allowed), None)
+if picked is None:
+    found = [a.accelerator.value for a in assigns]
+    print(f"[ERROR] 未检测到活跃的 G4 或 H100 实例（当前活跃列表: {found}）。请先在学校账号 Colab 网页端连接 G4 或 H100！", file=sys.stderr)
+    sys.exit(1)
+
+store = StateStore(os.environ["SESSION_CFG"])
+st = SessionState(
+    name=os.environ["TARGET_NAME"],
+    token=picked.runtime_proxy_info.token,
+    url=picked.runtime_proxy_info.url,
+    endpoint=picked.endpoint,
+    token_expires_at=picked.runtime_proxy_info.expires_at(),
+    variant=picked.variant.name,
+    accelerator=picked.accelerator.value,
+    machine_shape=picked.machine_shape.name,
+)
+store.add(st)
+print(f"[OK] 已成功接管云端 {picked.accelerator.value} 实例 -> 本地会话名: {st.name} (endpoint={st.endpoint}, shape={st.machine_shape})")
+'
     ;;
   *)
     run_isolated_colab "$@"
