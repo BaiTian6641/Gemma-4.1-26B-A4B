@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-28T12:38:00-06:00",
+  "updated_at": "2026-11-29T06:31:30-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -109,12 +109,13 @@
       }
     },
     "phase_3_stage1_world_knowledge_and_frontier_skill_sft": {
-      "status": "in_progress",
-      "gate": "8192-context Turbo SFT (220 steps) over 5,380 Entigraph 2025-2026 knowledge + 1,800 DeepSWE unified diffs + 900 Verilator RTL + Fable-5.1 CoT + 4-Pillar Aesthetics"
+      "status": "completed",
+      "gate": "10240-context Turbo SFT (260 steps) + DDR5 KV-offloaded s1 random-sampled 8-track eval PASS (macro=0.4028, world_knowledge_2026=0.7500)",
+      "report_path": "work/reports/EVAL_v2_full_STAGE1.json"
     },
     "phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {
-      "status": "pending",
-      "gate": "Shuffled on-policy auto-antislop FTPO + Q-Align rendered aesthetic RLRF + Human-Like-DPO + zero-preach calibration PASS"
+      "status": "in_progress",
+      "gate": "32-step Stage 2 FTPO/ORPO training completed (reward_acc=1.0, orpo_loss=0.0683); running Stage 2 8-track random eval"
     },
     "phase_5_stage3_guard_rsi_round1_and_distillation": {
       "status": "pending",
@@ -129,20 +130,60 @@
       "gate": "Clean 8-track frontier & aesthetic scorecard + ModelOpt NVFP4 vLLM smoke check + public HF upload & receipt verified"
     }
   },
+  "colab_g4_maxflop_campaign": {
+    "status": "running",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
+    "max_seq_len": 24576,
+    "grad_accum": 2,
+    "hbm_resident_layers": 30,
+    "target_steps": 1800,
+    "latest_verified_step": 90,
+    "latest_loss": 0.9917,
+    "steady_tok_per_s": 671.7,
+    "peak_vram_gb": 63.17,
+    "private_hf_checkpoint_subfolder": "colab_g4_pro_max",
+    "verified_hf_sync_steps": [23, 44, 66, 87]
+  },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
-    "local_active_slots": []
+    "workstation_occupied_gb": 116.0,
+    "local_active_slots": [
+      "slot_v2_full_s1_step_260",
+      "slot_v2_full_s2_ftpo"
+    ]
   },
   "benchmarks": {
     "baseline_nvfp4": null,
-    "stage1_sft": null,
+    "stage1_sft": {
+      "sample_seed": 41026,
+      "items_per_track": 8,
+      "macro_8track_score": 0.4028,
+      "world_knowledge_2026": 0.75,
+      "tracks": {
+        "1_terminal_bench_4_1": 1.0,
+        "2_hle_verified_and_rolling": 0.5,
+        "3_swe_bench_verified": 0.125,
+        "4_mlirbench": 1.0,
+        "5_swe_bench_pro": 0.0938,
+        "6_deep_swe": 0.125,
+        "7_hdl_cvdp_and_verilogeval_v2": 0.125,
+        "8_aesthetic_artifacts_svg_suite": 0.2533
+      }
+    },
     "stage2_ftpo": null,
     "stage3_rsi1": null,
     "stage4_rsi2_final": null
   },
   "conversational_feel_telemetry": {
     "baseline_nvfp4": null,
-    "stage1_sft": null,
+    "stage1_sft": {
+      "opening_naturalness": 1.0,
+      "plain_low_hype_clarity": 1.0,
+      "proportional_pacing": 0.647,
+      "frictionless_mid_turn_steerability": 1.0,
+      "zero_wood_peer_helpfulness": 1.0,
+      "composite_feel_score": 0.9365
+    },
     "stage2_ftpo": null,
     "stage3_rsi1": null,
     "stage4_rsi2_final": null
