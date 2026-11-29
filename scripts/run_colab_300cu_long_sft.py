@@ -129,6 +129,7 @@ def _save_and_push_colab_checkpoint(
     sampler_state: dict[str, Any],
     metrics: dict[str, Any],
     include_experts_hf: bool,
+    is_final: bool = False,
 ) -> None:
     from huggingface_hub import HfApi
 
@@ -146,24 +147,78 @@ def _save_and_push_colab_checkpoint(
     atomic_write_json(slot_dir / "COMMITTED.json", committed)
 
     api = HfApi(token=hf_token)
-    api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
-    ignore = [] if include_experts_hf else ["routed_experts_master.safetensors"]
-    api.upload_folder(
-        repo_id=ckpt_repo,
-        repo_type="model",
-        folder_path=str(slot_dir),
-        path_in_repo=subfolder.strip("/"),
-        ignore_patterns=ignore,
-        commit_message=f"Colab v3_long step {step} ({'full 26B' if include_experts_hf else 'backbone+cursor'})",
-    )
-    emit_event(
-        "colab_checkpoint_synced",
-        step=step,
-        repo=ckpt_repo,
-        subfolder=subfolder,
-        uploaded_full_26b=include_experts_hf,
-        sync_s=round(time.monotonic() - t0, 1),
-    )
+
+    def _do_upload(reset_repo_first: bool, upload_full: bool) -> None:
+        if reset_repo_first:
+            try:
+                api.delete_repo(repo_id=ckpt_repo, repo_type="model", missing_ok=True)
+                time.sleep(2.0)
+            except Exception:
+                pass
+        api.create_repo(repo_id=ckpt_repo, repo_type="model", private=True, exist_ok=True)
+        ignore = [] if upload_full else ["routed_experts_master.safetensors"]
+        api.upload_folder(
+            repo_id=ckpt_repo,
+            repo_type="model",
+            folder_path=str(slot_dir),
+            path_in_repo=subfolder.strip("/"),
+            ignore_patterns=ignore,
+            commit_message=f"Colab v3_long step {step} ({'full 26B' if upload_full else 'backbone+cursor'})",
+        )
+
+    # Proactive HF Xet private-quota guard (`100 GB` free tier): since `super_squash_history` does not
+    # immediately GC Xet `used_storage`, rotate `ckpt_repo` cleanly whenever `include_experts_hf` is True
+    # or `used_storage >= 52 GB`, uploading full 26B (`32.5 GB` total -> `>35 GB` quota headroom!).
+    need_repo_reset = bool(include_experts_hf)
+    if not need_repo_reset:
+        try:
+            mi = api.model_info(ckpt_repo, files_metadata=True)
+            used_gb = float(getattr(mi, "used_storage", 0) or 0) / 1e9
+            if used_gb >= 52.0:
+                need_repo_reset = True
+                include_experts_hf = True
+        except Exception:
+            pass
+
+    try:
+        _do_upload(reset_repo_first=need_repo_reset, upload_full=include_experts_hf)
+        emit_event(
+            "colab_checkpoint_synced",
+            step=step,
+            repo=ckpt_repo,
+            subfolder=subfolder,
+            uploaded_full_26b=include_experts_hf,
+            repo_reset=need_repo_reset,
+            sync_s=round(time.monotonic() - t0, 1),
+        )
+    except Exception as first_exc:
+        emit_event("colab_checkpoint_upload_retrying_with_reset", step=step, error=str(first_exc)[:200])
+        try:
+            _do_upload(reset_repo_first=True, upload_full=True)
+            emit_event(
+                "colab_checkpoint_synced",
+                step=step,
+                repo=ckpt_repo,
+                subfolder=subfolder,
+                uploaded_full_26b=True,
+                repo_reset=True,
+                sync_s=round(time.monotonic() - t0, 1),
+            )
+        except Exception as retry_exc:
+            if is_final:
+                # Final fallback: try backbone+cursor alone after reset so final step is never lost!
+                _do_upload(reset_repo_first=True, upload_full=False)
+                emit_event(
+                    "colab_checkpoint_synced",
+                    step=step,
+                    repo=ckpt_repo,
+                    subfolder=subfolder,
+                    uploaded_full_26b=False,
+                    repo_reset=True,
+                    sync_s=round(time.monotonic() - t0, 1),
+                )
+            else:
+                emit_event("colab_checkpoint_sync_warning_continuing", step=step, error=str(retry_exc)[:240])
 
 
 def main() -> None:
@@ -400,6 +455,7 @@ def main() -> None:
         sampler_state=mixer.state(),
         metrics={"mean_recent_loss": round(sum(recent_losses) / max(1, len(recent_losses)), 4), "cum_tokens": total_trained_tokens, "final": True},
         include_experts_hf=True,
+        is_final=True,
     )
     emit_event("colab_v3_long_complete", final_step=step, total_trained_tokens_m=round(total_trained_tokens / 1e6, 2))
 
