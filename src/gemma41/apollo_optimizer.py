@@ -33,6 +33,97 @@ class StepDiagnostics:
     step: int
 
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON_APOLLO = True
+except Exception:
+    triton = None
+    tl = None
+    _HAS_TRITON_APOLLO = False
+
+
+if _HAS_TRITON_APOLLO:
+
+    @triton.jit
+    def _coat_dr_encode_kernel(
+        x_ptr,
+        q_ptr,
+        amax_ptr,
+        exp_ptr,
+        numel,
+        num_groups,
+        log2_dr,
+        min_exp,
+        max_exp,
+        SIGNED: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        g_offs = pid * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+        g_mask = g_offs < num_groups
+        c_offs = tl.arange(0, GROUP_SIZE)
+        elem_offs = g_offs[:, None].to(tl.int64) * GROUP_SIZE + c_offs[None, :]
+        e_mask = g_mask[:, None] & (elem_offs < numel)
+
+        vals = tl.load(x_ptr + elem_offs, mask=e_mask, other=0.0).to(tl.float32)
+        abs_g = tl.abs(vals)
+        amax = tl.max(abs_g, axis=1)
+        nz = tl.where(abs_g > 0.0, abs_g, float("inf"))
+        amin = tl.min(nz, axis=1)
+        has_span = (amax > 0.0) & (amin < 1e37) & (amax > amin * 1.01)
+
+        ratio = tl.where(has_span, tl.maximum(amax / tl.maximum(amin, 1e-30), 1.01), 28672.0)
+        exp_v = tl.clamp(log2_dr / tl.math.log2(ratio), min_exp, max_exp)
+        exp_v = tl.where(has_span, exp_v, 1.0)
+        exp_bf = exp_v.to(tl.bfloat16)
+        exp_use = exp_bf.to(tl.float32)[:, None]
+
+        safe_amax = tl.where(amax > 0.0, amax, 1.0)[:, None]
+        unit = tl.clamp(abs_g / safe_amax, 0.0, 1.0)
+        expanded = tl.where(abs_g > 0.0, tl.math.exp2(exp_use * tl.math.log2(unit + 1e-38)) * 448.0, 0.0)
+        if SIGNED:
+            expanded = tl.where(vals < 0.0, -expanded, expanded)
+            q_out = tl.clamp(expanded, -448.0, 448.0).to(tl.float8e4nv)
+        else:
+            q_out = tl.clamp(expanded, 0.0, 448.0).to(tl.float8e4nv)
+
+        tl.store(q_ptr + elem_offs, q_out, mask=g_mask[:, None])
+        tl.store(amax_ptr + g_offs, amax, mask=g_mask)
+        tl.store(exp_ptr + g_offs, exp_bf, mask=g_mask)
+
+    @triton.jit
+    def _coat_dr_decode_kernel(
+        q_ptr,
+        amax_ptr,
+        exp_ptr,
+        out_ptr,
+        numel,
+        num_groups,
+        SIGNED: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        GROUPS_PER_CTA: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        g_offs = pid * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+        g_mask = g_offs < num_groups
+        c_offs = tl.arange(0, GROUP_SIZE)
+        elem_offs = g_offs[:, None].to(tl.int64) * GROUP_SIZE + c_offs[None, :]
+        e_mask = g_mask[:, None] & (elem_offs < numel)
+
+        qf = tl.load(q_ptr + elem_offs, mask=g_mask[:, None], other=0.0).to(tl.float32)
+        amax = tl.load(amax_ptr + g_offs, mask=g_mask, other=0.0).to(tl.float32)[:, None]
+        exp_v = tl.load(exp_ptr + g_offs, mask=g_mask, other=1.0).to(tl.float32)[:, None]
+        inv_exp = 1.0 / tl.maximum(exp_v, 1e-6)
+        mag = tl.clamp(tl.abs(qf) * (1.0 / 448.0), 0.0, 1.0)
+        restored = amax * tl.where(mag > 0.0, tl.math.exp2(inv_exp * tl.math.log2(tl.maximum(mag, 1e-38))), 0.0)
+        if SIGNED:
+            restored = tl.where(qf < 0.0, -restored, restored)
+        tl.store(out_ptr + elem_offs, restored, mask=e_mask)
+
+
 class CoatDynamicRangeFP8Codec:
     """COAT per-group power-law dynamic-range-expanded FP8 codec for APOLLO moments."""
 
@@ -42,11 +133,50 @@ class CoatDynamicRangeFP8Codec:
         self.max_exp = float(max_exp)
 
     def encode(self, tensor: torch.Tensor, *, signed: bool = True) -> dict[str, Any]:
-        x = tensor.detach().float()
-        orig_shape = tuple(x.shape)
-        flat = x.reshape(-1)
-        numel = flat.numel()
+        orig_shape = tuple(tensor.shape)
+        numel = tensor.numel()
         pad = (-numel) % self.group_size
+        num_groups = (numel + pad) // self.group_size
+
+        if (
+            _HAS_TRITON_APOLLO
+            and tensor.is_cuda
+            and num_groups > 0
+            and (self.group_size & (self.group_size - 1) == 0)
+            and torch.cuda.get_device_capability(tensor.device) >= (8, 9)
+        ):
+            xc = tensor.detach().contiguous()
+            q = torch.empty((num_groups, self.group_size), dtype=FP8_DTYPE, device=xc.device)
+            amax_out = torch.empty((num_groups,), dtype=torch.float32, device=xc.device)
+            exp_out = torch.empty((num_groups,), dtype=torch.bfloat16, device=xc.device)
+            g_cta = 32
+            _coat_dr_encode_kernel[(triton.cdiv(num_groups, g_cta),)](
+                xc,
+                q,
+                amax_out,
+                exp_out,
+                numel,
+                num_groups,
+                float(math.log2(FP8_DYNAMIC_RANGE)),
+                float(self.min_exp),
+                float(self.max_exp),
+                SIGNED=bool(signed),
+                GROUP_SIZE=self.group_size,
+                GROUPS_PER_CTA=g_cta,
+                num_warps=4,
+            )
+            return {
+                "__coat_fp8__": True,
+                "q": q,
+                "amax": amax_out,
+                "exp": exp_out,
+                "shape": orig_shape,
+                "numel": numel,
+                "signed": signed,
+            }
+
+        x = tensor.detach().float()
+        flat = x.reshape(-1)
         if pad:
             flat = torch.nn.functional.pad(flat, (0, pad))
         groups = flat.reshape(-1, self.group_size)
@@ -83,6 +213,37 @@ class CoatDynamicRangeFP8Codec:
         q = state_obj["q"]
         if device is not None and q.device != device:
             q = q.to(device)
+        numel = int(state_obj["numel"])
+        num_groups, group_size = q.shape
+        if (
+            _HAS_TRITON_APOLLO
+            and q.is_cuda
+            and num_groups > 0
+            and (group_size & (group_size - 1) == 0)
+            and torch.cuda.get_device_capability(q.device) >= (8, 9)
+        ):
+            amax_g = state_obj["amax"]
+            exp_g = state_obj["exp"]
+            if amax_g.device != q.device:
+                amax_g = amax_g.to(device=q.device, non_blocking=True)
+            if exp_g.device != q.device:
+                exp_g = exp_g.to(device=q.device, non_blocking=True)
+            out_flat = torch.empty((numel,), dtype=torch.float32, device=q.device)
+            g_cta = 32
+            _coat_dr_decode_kernel[(triton.cdiv(num_groups, g_cta),)](
+                q.contiguous(),
+                amax_g.contiguous(),
+                exp_g.contiguous(),
+                out_flat,
+                numel,
+                num_groups,
+                SIGNED=bool(state_obj["signed"]),
+                GROUP_SIZE=group_size,
+                GROUPS_PER_CTA=g_cta,
+                num_warps=4,
+            )
+            return out_flat.reshape(state_obj["shape"])
+
         qf = q.float()
         amax = state_obj["amax"].to(device=qf.device, dtype=torch.float32).unsqueeze(-1)
         exp = state_obj["exp"].to(device=qf.device, dtype=torch.float32).unsqueeze(-1)
@@ -91,7 +252,7 @@ class CoatDynamicRangeFP8Codec:
         restored = amax * torch.where(mag > 0, torch.pow(mag, inv_exp), torch.zeros_like(mag))
         if state_obj["signed"]:
             restored = restored * torch.sign(qf)
-        return restored.reshape(-1)[: int(state_obj["numel"])].reshape(state_obj["shape"])
+        return restored.reshape(-1)[:numel].reshape(state_obj["shape"])
 
     @staticmethod
     def storage_bytes(state_obj: dict[str, Any]) -> int:

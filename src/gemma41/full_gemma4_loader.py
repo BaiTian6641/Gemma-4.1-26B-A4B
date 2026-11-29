@@ -33,6 +33,7 @@ from .turbo_engine import (
     Batched3DExpertApolloOptimizer,
     ContiguousLayerExpertBank,
     DoubleBufferedPCIePrefetcher,
+    register_gemma41_turbo_attention,
 )
 
 
@@ -256,11 +257,14 @@ def load_split_memory_gemma4_nvfp4(
     raw_cfg_dict = json.loads((bdir / "config.json").read_text(encoding="utf-8"))
     clean_cfg_dict = copy.deepcopy(raw_cfg_dict)
     clean_cfg_dict.pop("quantization_config", None)
+    register_gemma41_turbo_attention()
     cfg = AutoConfig.for_model("gemma4", **{k: v for k, v in clean_cfg_dict.items() if k != "model_type"})
     cfg.dtype = torch.bfloat16
+    cfg._attn_implementation = "gemma41_turbo"
     if hasattr(cfg, "text_config") and cfg.text_config is not None:
         cfg.text_config.dtype = torch.bfloat16
         cfg.text_config.use_cache = False
+        cfg.text_config._attn_implementation = "gemma41_turbo"
 
     from transformers.models.gemma4 import modeling_gemma4 as mg
 

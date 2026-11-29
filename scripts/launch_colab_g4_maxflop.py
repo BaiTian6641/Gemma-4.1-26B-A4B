@@ -323,12 +323,20 @@ def main() -> None:
                 "if not repo_dir.exists():\n"
                 "    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git', str(repo_dir)], check=True)\n"
                 "else:\n"
-                "    subprocess.run(['git', '-C', str(repo_dir), 'pull', '--ff-only'], check=True)\n"
+                "    subprocess.run(['git', '-C', str(repo_dir), 'fetch', 'origin', 'main'], check=True)\n"
+                "    subprocess.run(['git', '-C', str(repo_dir), 'reset', '--hard', 'origin/main'], check=True)\n"
                 "print('Bootstrap ready at', repo_dir, flush=True)\n"
             )
             _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=bootstrap_py)
 
-            for rel in ("src/gemma41/common.py", "src/gemma41/turbo_engine.py", "scripts/run_colab_300cu_long_sft.py", "scripts/colab_relay_sync.py"):
+            for rel in (
+                "src/gemma41/common.py",
+                "src/gemma41/apollo_optimizer.py",
+                "src/gemma41/full_gemma4_loader.py",
+                "src/gemma41/turbo_engine.py",
+                "scripts/run_colab_300cu_long_sft.py",
+                "scripts/colab_relay_sync.py",
+            ):
                 _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
 
             verify_imports_py = (
@@ -351,6 +359,7 @@ def main() -> None:
             finally:
                 Path(tmp_tok_path).unlink(missing_ok=True)
 
+            clean_subf = args.ckpt_subfolder.strip("/")
             daemon_launch_py = (
                 "import json, os, subprocess, sys\n"
                 "from pathlib import Path\n"
@@ -372,7 +381,10 @@ def main() -> None:
                 "    '    env[\"HF_HUB_DISABLE_PROGRESS_BARS\"] = \"1\"\\n'\n"
                 "    '    env.setdefault(\"PYTORCH_CUDA_ALLOC_CONF\", \"expandable_segments:True\")\\n'\n"
                 "    '    repo = \"/content/Gemma-4.1-26B-A4B\"\\n'\n"
-                f"    '    subprocess.run([sys.executable, f\"{{repo}}/scripts/colab_relay_sync.py\", \"--colab-pull-all\", \"--work-root\", \"/content/work\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
+                f"    '    subf = {clean_subf!r}\\n'\n"
+                "    '    have_local = (Path(\"/content/work/base/Gemma-4-26B-A4B-NVFP4/model.safetensors.index.json\").is_file() and Path(\"/content/work/rolling_shards/CATALOG.json\").is_file() and Path(f\"/content/work/checkpoints/slot_{subf}/COMMITTED.json\").is_file() and Path(f\"/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors\").is_file())\\n'\n"
+                f"    '    if not have_local:\\n'\n"
+                f"    '        subprocess.run([sys.executable, f\"{{repo}}/scripts/colab_relay_sync.py\", \"--colab-pull-all\", \"--work-root\", \"/content/work\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
                 f"    '    subprocess.run([sys.executable, f\"{{repo}}/scripts/run_colab_300cu_long_sft.py\", \"--work-root\", \"/content/work\", \"--target-steps\", \"{args.target_steps}\", \"--max-seq-len\", \"{args.max_seq_len}\", \"--grad-accum\", \"{args.grad_accum}\", \"--save-every-minutes\", \"{args.save_every_minutes}\", \"--full-26b-upload-every-steps\", \"{args.full_26b_upload_every_steps}\", \"--max-wall-hours\", \"{args.max_wall_hours}\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
                 "    '    rc = 0\\n'\n"
                 "    'except subprocess.CalledProcessError as exc:\\n'\n"

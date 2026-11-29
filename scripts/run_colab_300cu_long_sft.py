@@ -49,7 +49,11 @@ from gemma41.rolling_shuffle import (
     interleave_macrobatch_anti_burst,
     pack_tokenized_samples_mask_isolated,
 )
-from gemma41.turbo_engine import fused_softcapped_gemma4_lm_loss
+from gemma41.turbo_engine import (
+    build_turbo_packed_attention_mapping,
+    enable_selective_gemma4_checkpointing,
+    fused_softcapped_gemma4_lm_loss,
+)
 
 
 def _encode_pair(tokenizer: Any, prompt: str, answer: str, *, enable_thinking: bool, max_len: int) -> dict[str, list[int]]:
@@ -281,6 +285,11 @@ def main() -> None:
         gradient_checkpointing=use_grad_ckpt,
         hbm_resident_layers=int(prof["hbm_layers"]),
     )
+    unckpt_sliding_layers = 0
+    if use_grad_ckpt and prof["tier"] == "g4_rtx_pro_6000_blackwell_96gb":
+        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=20)
+        emit_event("colab_selective_checkpointing_configured", uncheckpointed_sliding_layers=unckpt_sliding_layers, checkpointed_layers=30 - unckpt_sliding_layers)
+    sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
 
     slot_dir = args.work_root / "checkpoints" / f"slot_{args.ckpt_subfolder.strip('/')}"
     resume_step = 0
@@ -362,7 +371,14 @@ def main() -> None:
         step_toks = 0
         for b in interleaved:
             cur_ids, cur_lbl, cur_pos, cur_seg = b["input_ids"], b["labels"], b["position_ids"], b["segment_ids"]
-            rungs = [len(cur_ids)] + [r for r in (16384, 12288, 8192) if r < len(cur_ids)]
+            used_nonpad = max((idx + 1 for idx, sv in enumerate(cur_seg) if sv > 0), default=0)
+            if used_nonpad == 0:
+                continue
+            aligned_full = min(len(cur_ids), max(128, ((used_nonpad + 127) // 128) * 128))
+            base_rungs = [aligned_full] + [r for r in (16384, 12288, 8192) if r < aligned_full]
+            # Step down selective uncheckpointed layers (20 -> 10 -> 0) at full 24576 BEFORE ever shrinking seq_len!
+            extra_ckpt_retries = 2 if unckpt_sliding_layers > 10 else (1 if unckpt_sliding_layers > 0 else 0)
+            rungs = ([aligned_full] * extra_ckpt_retries) + base_rungs
             for r_idx, try_len in enumerate(rungs):
                 hit_oom = False
                 raw_loss = None
@@ -377,7 +393,7 @@ def main() -> None:
                     input_ids = torch.tensor([s_ids], dtype=torch.long, device=dev)
                     labels = torch.tensor([s_lbl], dtype=torch.long, device=dev)
                     pos_ids = torch.tensor([s_pos], dtype=torch.long, device=dev)
-                    attn_mask = (torch.tensor([s_seg], dtype=torch.long, device=dev) > 0).long()
+                    attn_mask = build_turbo_packed_attention_mapping(s_seg, sliding_window=sw_cfg, device=dev)
                     raw_loss = fused_softcapped_gemma4_lm_loss(
                         bundle.model, input_ids=input_ids, attention_mask=attn_mask, labels=labels, position_ids=pos_ids
                     )
@@ -394,14 +410,18 @@ def main() -> None:
                         raise
                 # Outside `except:` block so Python drops `sys.exc_info()[2]` traceback frame refs before freeing VRAM!
                 if hit_oom:
-                    if not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
+                    if unckpt_sliding_layers > 10:
+                        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=10)
+                    elif unckpt_sliding_layers > 0:
+                        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=0)
+                    elif not use_grad_ckpt and hasattr(bundle.model, "gradient_checkpointing_enable"):
                         bundle.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
                         use_grad_ckpt = True
                     if bundle.prefetcher is not None:
                         bundle.prefetcher.synchronize_and_invalidate()
                     gc.collect()
                     torch.cuda.empty_cache()
-                    emit_event("colab_oom_stepdown", failed_seq_len=try_len, next_seq_len=rungs[r_idx + 1], grad_ckpt=use_grad_ckpt)
+                    emit_event("colab_oom_stepdown", failed_seq_len=try_len, next_seq_len=rungs[r_idx + 1], grad_ckpt=use_grad_ckpt, unckpt_sliding_layers=unckpt_sliding_layers)
 
         diag = opt.step(max_grad_norm=0.8)
         bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
