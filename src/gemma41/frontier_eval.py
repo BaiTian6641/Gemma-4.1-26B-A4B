@@ -59,7 +59,8 @@ def generate_gemma4_reply(
         except TypeError:
             rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
-        dev = next(p.device for p in model.parameters() if not p.is_meta)
+        emb = model.get_input_embeddings()
+        dev = emb.weight.device if emb is not None else next(p.device for p in model.parameters() if p.is_cuda)
         enc = tok(rendered, return_tensors="pt").to(dev)
         in_len = enc["input_ids"].shape[1]
         out_ids = model.generate(
