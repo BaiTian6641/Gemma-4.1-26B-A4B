@@ -317,6 +317,7 @@ try:
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     repo = "/content/Gemma-4.1-26B-A4B"
     subprocess.run([sys.executable, f"{{repo}}/scripts/colab_relay_sync.py", "--colab-pull-all", "--work-root", "/content/work", "--ckpt-subfolder", {args.ckpt_subfolder!r}], env=env, check=True)
     subprocess.run([
@@ -350,6 +351,7 @@ child_env = dict(os.environ)
 child_env["HF_TOKEN"] = tok_val
 child_env["PYTHONUNBUFFERED"] = "1"
 child_env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+child_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 log_fh = open(log_path, "ab", buffering=0)
 proc = subprocess.Popen(
@@ -399,19 +401,25 @@ print("@@GEMMA41_DAEMON@@" + json.dumps({{"pid": proc.pid}}) + "@@END@@", flush=
                 "        alive = False\n"
                 "print('@@GEMMA41_POLL@@' + json.dumps({'offset': off, 'alive': alive, 'exit_rc': exit_rc, 'more': len(raw) == 262144, 'chunk': raw.decode('utf-8', errors='replace')}) + '@@END@@', flush=True)\n"
             )
-            cp = subprocess.run(
-                [str(COLAB_SH), "exec", "-s", sess, "--timeout", "60"],
-                input=poll_py,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            out_txt = (cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")
+            try:
+                cp = subprocess.run(
+                    [str(COLAB_SH), "exec", "-s", sess, "--timeout", "40"],
+                    input=poll_py,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=55.0,
+                )
+                rc_poll = cp.returncode
+                out_txt = (cp.stdout or "") + ("\n" + cp.stderr if cp.stderr else "")
+            except subprocess.TimeoutExpired:
+                rc_poll = -9
+                out_txt = "TimeoutExpired"
             s_idx = out_txt.find("@@GEMMA41_POLL@@")
             e_idx = out_txt.find("@@END@@", s_idx + 16) if s_idx >= 0 else -1
-            if cp.returncode != 0 or s_idx < 0 or e_idx < 0:
+            if rc_poll != 0 or s_idx < 0 or e_idx < 0:
                 consecutive_poll_errors += 1
-                _emit("colab_poll_transient_retry", retry=consecutive_poll_errors, rc=cp.returncode)
+                _emit("colab_poll_transient_retry", retry=consecutive_poll_errors, rc=rc_poll)
                 if consecutive_poll_errors >= 24:
                     raise RuntimeError(f"Lost contact with Colab session `{sess}` after 24 consecutive retries:\n{out_txt[-600:]}")
                 time.sleep(15.0)
