@@ -515,6 +515,134 @@ class TestGemma41Phase1Engine(unittest.TestCase):
             else:
                 os.environ["GEMMA41_FORCE_SM80_COMPAT"] = prev_flag
 
+    def test_ddr5_kv_offload_s1_think_budget_forcing_and_stratified_random_eval(self) -> None:
+        from types import SimpleNamespace
+        from gemma41.frontier_eval import (
+            _detect_unclosed_thinking_suffix,
+            _sample_stratified_deterministic,
+            build_ddr5_offloaded_kv_cache,
+            decode_gemma4_generation,
+            generate_gemma4_reply,
+        )
+        from gemma41.guard_rsi import strip_think_block
+
+        # 1. Verify native Gemma-4 `<|channel>thought...<channel|>` and `<think>` detection & normalization
+        self.assertEqual(_detect_unclosed_thinking_suffix("<think>\nstep 1 analysis"), "\n</think>\n")
+        self.assertEqual(_detect_unclosed_thinking_suffix("<|channel>thought\ndeep analysis"), "<channel|>\n")
+        self.assertIsNone(_detect_unclosed_thinking_suffix("<think>done</think>\nfinal answer<turn|>"))
+        self.assertIsNone(_detect_unclosed_thinking_suffix("<|channel>thought\ndone<channel|>answer<turn|>"))
+
+        class DummyTok:
+            pad_token_id = 0
+            eos_token_id = 1
+            padding_side = "right"
+
+            def __init__(self) -> None:
+                self._vocab = {
+                    "<pad>": 0,
+                    "<eos>": 1,
+                    "<turn|>": 2,
+                    "<think>\n": 3,
+                    "deliberating... ": 4,
+                    "\n</think>\n": 5,
+                    "```python\nx = 42\n```": 6,
+                    "<|channel>thought\n": 7,
+                    "<channel|>": 8,
+                    "PROMPT ": 9,
+                }
+                self._inv = {v: k for k, v in self._vocab.items()}
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+                return "PROMPT "
+
+            def __call__(self, rendered, return_tensors="pt", padding=False):
+                return {"input_ids": torch.tensor([[9]], dtype=torch.long), "attention_mask": torch.tensor([[1]], dtype=torch.long)}
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                if text in self._vocab:
+                    return [self._vocab[text]]
+                return [5]
+
+            def decode(self, ids, skip_special_tokens: bool = False) -> str:
+                seq = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+                return "".join(self._inv.get(int(i), "") for i in seq)
+
+        tok = DummyTok()
+        norm_txt = decode_gemma4_generation(tok, [7, 4, 8, 6, 2, 0])
+        thk, body = strip_think_block(norm_txt)
+        self.assertIn("deliberating", thk)
+        self.assertIn("x = 42", body)
+
+        # 2. Verify Two-Phase `s1` `<think>` Budget Forcing when Phase 1 hits `max_new_tokens` inside `<think>`
+        class DummyTruncatingModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = nn.Embedding(16, 8)
+                self.calls = 0
+
+            def get_input_embeddings(self):
+                return self.emb
+
+            def generate(self, input_ids, max_new_tokens=8, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    # Emit `<think>\n` + unclosed `deliberating... ` up to cap (no `</think>`)
+                    gen = torch.tensor([[3, 4, 4]], dtype=torch.long, device=input_ids.device)
+                else:
+                    # Phase 2 sees forced `\n</think>\n` (`5`) and emits final code (`6`) + `<turn|>` (`2`)
+                    assert int(input_ids[0, -1].item()) == 5
+                    gen = torch.tensor([[6, 2]], dtype=torch.long, device=input_ids.device)
+                full = torch.cat([input_ids, gen], dim=1)
+                if kwargs.get("return_dict_in_generate"):
+                    return SimpleNamespace(sequences=full, past_key_values=kwargs.get("past_key_values"))
+                return full
+
+        dummy_bundle = SimpleNamespace(model=DummyTruncatingModel(), tokenizer=tok)
+        out_reply = generate_gemma4_reply(
+            dummy_bundle,  # type: ignore[arg-type]
+            "Write x=42",
+            enable_thinking=True,
+            max_new_tokens=3,
+            guaranteed_answer_tokens=4,
+            offload_kv_to_ddr5=True,
+        )
+        self.assertEqual(dummy_bundle.model.calls, 2)
+        _, final_body = strip_think_block(out_reply)
+        self.assertIn("x = 42", final_body)
+
+        # 3. Verify DDR5 KV-cache offloader (`DynamicCache(offloading=True)`) on CUDA + stratified deterministic random sampling
+        if torch.cuda.is_available():
+            from transformers import AutoConfig
+
+            base_cfg_dir = Path("/home/baitian6641/Gemma-4.1-26B-A4B/work/base/Gemma-4-26B-A4B-NVFP4")
+            if base_cfg_dir.is_dir():
+                real_cfg = AutoConfig.from_pretrained(base_cfg_dir)
+                cfg_holder = SimpleNamespace(config=real_cfg)
+                kv = build_ddr5_offloaded_kv_cache(cfg_holder, device=torch.device("cuda:0"), offload_all_layers=False)
+                self.assertIsNotNone(kv)
+                self.assertTrue(getattr(kv, "offloading", False))
+                # Smoke-test a sliding layer (0) and a global layer (5) KV update + DDR5 offload + prefetch!
+                k0 = torch.randn(1, 4, 8, 256, device="cuda:0", dtype=torch.bfloat16)
+                v0 = torch.randn(1, 4, 8, 256, device="cuda:0", dtype=torch.bfloat16)
+                k5 = torch.randn(1, 2, 8, 512, device="cuda:0", dtype=torch.bfloat16)
+                v5 = torch.randn(1, 2, 8, 512, device="cuda:0", dtype=torch.bfloat16)
+                out_k0, _ = kv.update(k0, v0, 0)
+                out_k5, _ = kv.update(k5, v5, 5)
+                torch.cuda.synchronize()
+                self.assertEqual(out_k0.device.type, "cuda")
+                self.assertEqual(out_k5.device.type, "cuda")
+                # Global layer 5 must now reside in System DDR5 RAM (`cpu`) after `.offload()`!
+                self.assertEqual(kv.layers[5].keys.device.type, "cpu")
+        else:
+            self.assertIsNone(build_ddr5_offloaded_kv_cache(dummy_bundle.model, device=torch.device("cpu")))
+
+        pool = [{"id": i, "repo": f"org/repo_{i % 5}"} for i in range(100)]
+        s1 = _sample_stratified_deterministic(pool, max_items=15, seed=41026)
+        s2 = _sample_stratified_deterministic(pool, max_items=15, seed=41026)
+        self.assertEqual([x["id"] for x in s1], [x["id"] for x in s2])
+        self.assertEqual(len({x["id"] for x in s1}), 15)
+        self.assertEqual(len({x["repo"] for x in s1}), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

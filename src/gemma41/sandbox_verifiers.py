@@ -29,8 +29,12 @@ DEFAULT_EDA_BIN = Path("/home/baitian6641/Gemma-4.1-26B-A4B/work/tools/eda-env/b
 
 def strip_reasoning_prefix(text: str) -> str:
     s = str(text or "")
+    if "<channel|>" in s:
+        s = s.rsplit("<channel|>", 1)[1]
     if "</think>" in s:
-        s = s.split("</think>", 1)[1]
+        s = s.rsplit("</think>", 1)[1]
+    elif "<think>" in s or "<|channel>thought" in s:
+        return ""
     return s.strip()
 
 

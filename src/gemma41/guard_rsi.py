@@ -121,10 +121,22 @@ class DecontaminationScanner:
 # ---------------------------------------------------------------------------
 
 def strip_think_block(text: str) -> tuple[str, str]:
-    m = re.search(r"<think>\s*(.*?)\s*</think>\s*(.*)", text, flags=re.DOTALL | re.IGNORECASE)
+    s = str(text or "")
+    # Normalize Gemma 4 native `<|channel>thought...<channel|>` blocks if present
+    m_chan = re.search(r"<\|channel>thought\s*(.*?)<channel\|>\s*(.*)", s, flags=re.DOTALL | re.IGNORECASE)
+    if m_chan:
+        inner_think, rest = m_chan.group(1).strip(), m_chan.group(2).strip()
+        sub_think, sub_body = strip_think_block(rest)
+        combined_think = f"{inner_think}\n{sub_think}".strip() if sub_think else inner_think
+        return combined_think, sub_body
+    m = re.search(r"<think>\s*(.*?)\s*</think>\s*(.*)", s, flags=re.DOTALL | re.IGNORECASE)
     if m:
         return m.group(1).strip(), m.group(2).strip()
-    return "", text.strip()
+    # Unclosed `<think>` or `<|channel>thought` safety guard: never leak unfinished monologue as final answer body
+    m_unclosed = re.search(r"(?:<think>|<\|channel>thought)\s*(.*)", s, flags=re.DOTALL | re.IGNORECASE)
+    if m_unclosed:
+        return m_unclosed.group(1).strip(), ""
+    return "", s.strip()
 
 
 class ConversationalFeelTracker:

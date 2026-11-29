@@ -154,7 +154,7 @@ def run_stage1_shuffled_sft(
     hf_token: str | None,
     target_optimizer_steps: int,
     grad_accum: int = 2,
-    max_seq_len: int = 8192,
+    max_seq_len: int = 10240,
     lr: float = 1.0e-5,
     campaign_tag: str = "v2_full",
     checkpoint_every: int = 80,
@@ -243,42 +243,21 @@ def run_stage1_shuffled_sft(
             cur_lbl = b["labels"]
             cur_pos = b["position_ids"]
             cur_seg = b["segment_ids"]
-            raw_loss = None
-            loss = None
-            input_ids = labels = pos_ids = attn_mask = None
-            try:
-                input_ids = torch.tensor([cur_ids], dtype=torch.long, device=dev)
-                labels = torch.tensor([cur_lbl], dtype=torch.long, device=dev)
-                pos_ids = torch.tensor([cur_pos], dtype=torch.long, device=dev)
-                attn_mask = (torch.tensor([cur_seg], dtype=torch.long, device=dev) > 0).long()
-
-                raw_loss = compute_chunked_gemma4_lm_loss(
-                    bundle.model,
-                    input_ids=input_ids,
-                    attention_mask=attn_mask,
-                    labels=labels,
-                    position_ids=pos_ids,
-                )
-                loss = raw_loss / len(interleaved)
-                loss.backward()
-                step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
-                del raw_loss, loss, input_ids, labels, pos_ids, attn_mask
-            except torch.cuda.OutOfMemoryError:
-                # Release full computation graph (`raw_loss`/`loss`) & partial grads before `4096`-token fallback!
+            # Multi-rung safe context window ladder (`max_seq_len` -> `8192` -> `6144` -> `4096`)
+            # so 10K-12K sequences train at full context whenever GDDR7 allows and never blow up VRAM!
+            rungs = [len(cur_ids)] + [r for r in (8192, 6144, 4096) if r < len(cur_ids)]
+            for r_i, try_len in enumerate(rungs):
                 raw_loss = None
                 loss = None
                 input_ids = labels = pos_ids = attn_mask = None
-                bundle.model.zero_grad(set_to_none=True)
-                if bundle.prefetcher is not None:
-                    bundle.prefetcher.synchronize_and_invalidate()
-                gc.collect()
-                torch.cuda.empty_cache()
-                fb_len = min(4096, len(cur_ids))
-                input_ids = torch.tensor([cur_ids[:fb_len]], dtype=torch.long, device=dev)
-                labels = torch.tensor([cur_lbl[:fb_len]], dtype=torch.long, device=dev)
-                pos_ids = torch.tensor([cur_pos[:fb_len]], dtype=torch.long, device=dev)
-                attn_mask = (torch.tensor([cur_seg[:fb_len]], dtype=torch.long, device=dev) > 0).long()
-                if (labels != -100).any():
+                try:
+                    input_ids = torch.tensor([cur_ids[:try_len]], dtype=torch.long, device=dev)
+                    labels = torch.tensor([cur_lbl[:try_len]], dtype=torch.long, device=dev)
+                    pos_ids = torch.tensor([cur_pos[:try_len]], dtype=torch.long, device=dev)
+                    attn_mask = (torch.tensor([cur_seg[:try_len]], dtype=torch.long, device=dev) > 0).long()
+                    if not (labels != -100).any():
+                        del input_ids, labels, pos_ids, attn_mask
+                        break
                     raw_loss = compute_chunked_gemma4_lm_loss(
                         bundle.model,
                         input_ids=input_ids,
@@ -286,10 +265,22 @@ def run_stage1_shuffled_sft(
                         labels=labels,
                         position_ids=pos_ids,
                     )
-                    (raw_loss / len(interleaved)).backward()
+                    loss = raw_loss / len(interleaved)
+                    loss.backward()
                     step_loss_accum += float(raw_loss.detach().item()) / len(interleaved)
-                    del raw_loss
-                del input_ids, labels, pos_ids, attn_mask
+                    del raw_loss, loss, input_ids, labels, pos_ids, attn_mask
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    raw_loss = None
+                    loss = None
+                    input_ids = labels = pos_ids = attn_mask = None
+                    if bundle.prefetcher is not None:
+                        bundle.prefetcher.synchronize_and_invalidate()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    emit_event("stage1_sft_context_stepdown", failed_len=try_len, next_rung=(rungs[r_i + 1] if r_i + 1 < len(rungs) else 0))
+                    if r_i + 1 >= len(rungs):
+                        raise
 
         diag = opt.step(max_grad_norm=0.8)
         updated_exp = bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
@@ -413,8 +404,8 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
         if s % len(contrastive_pairs) == 1:
             rng.shuffle(contrastive_pairs)
 
-        pos_enc = _encode_supervised_pair(bundle.tokenizer, item["prompt"], item["chosen"], enable_thinking=False, max_len=1024)
-        neg_enc = _encode_supervised_pair(bundle.tokenizer, item["prompt"], item["rejected"], enable_thinking=False, max_len=1024)
+        pos_enc = _encode_supervised_pair(bundle.tokenizer, item["prompt"], item["chosen"], enable_thinking=False, max_len=2048)
+        neg_enc = _encode_supervised_pair(bundle.tokenizer, item["prompt"], item["rejected"], enable_thinking=False, max_len=2048)
 
         max_l = max(len(pos_enc["input_ids"]), len(neg_enc["input_ids"]))
         pad_id = bundle.tokenizer.pad_token_id or 0
@@ -479,6 +470,7 @@ def run_guard_rsi_outer_round(
     guard_engine: GuardRSIEngine,
     b50_bridge: ArcB50ClientBridge,
     distill_steps: int = 20,
+    distill_max_seq_len: int = 10240,
     lr: float = 5.0e-6,
 ) -> tuple[HarnessState, dict[str, dict[str, str]], dict[str, Any]]:
     """Execute one complete Self-Distilling Google GUARD RSI Outer Round across 6 tracks
@@ -616,7 +608,15 @@ def run_guard_rsi_outer_round(
         return f"Before answering, verify every applicable domain checklist item concisely inside `<think>`:\n{body}" if header else body
 
     def _eval_task(task: dict[str, Any], harness_text: str) -> tuple[bool, str]:
-        reply = generate_gemma4_reply(bundle, task["prompt"], system_harness=harness_text, enable_thinking=True, max_new_tokens=2048)
+        reply = generate_gemma4_reply(
+            bundle,
+            task["prompt"],
+            system_harness=harness_text,
+            enable_thinking=True,
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            offload_kv_to_ddr5=True,
+        )
         kind = task["kind"]
         if kind == "deepswe":
             res = verify_deepswe_patch_or_code(
@@ -727,22 +727,48 @@ def run_guard_rsi_outer_round(
                 if s % len(distilled_records) == 1:
                     rng.shuffle(distilled_records)
                 use_think = True
-            enc = _encode_supervised_pair(bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=use_think, max_len=4096)
-            inp = torch.tensor([enc["input_ids"]], dtype=torch.long, device=dev)
-            lbl = torch.tensor([enc["labels"]], dtype=torch.long, device=dev)
-            if not (lbl != -100).any():
-                continue
-            opt.zero_grad(set_to_none=True)
-            raw_d_loss = compute_chunked_gemma4_lm_loss(
-                bundle.model,
-                input_ids=inp,
-                attention_mask=torch.ones_like(inp),
-                labels=lbl,
+            enc = _encode_supervised_pair(
+                bundle.tokenizer,
+                rec["prompt"],
+                rec["answer"],
+                enable_thinking=use_think,
+                max_len=distill_max_seq_len,
             )
-            raw_d_loss.backward()
-            diag = opt.step(max_grad_norm=0.8)
-            bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
-            distill_losses.append(round(float(raw_d_loss.detach().item()), 5))
+            full_ids = enc["input_ids"]
+            full_lbl = enc["labels"]
+            d_rungs = [len(full_ids)] + [r for r in (8192, 6144, 4096) if r < len(full_ids)]
+            opt.zero_grad(set_to_none=True)
+            for d_i, d_len in enumerate(d_rungs):
+                inp = lbl = raw_d_loss = None
+                try:
+                    inp = torch.tensor([full_ids[:d_len]], dtype=torch.long, device=dev)
+                    lbl = torch.tensor([full_lbl[:d_len]], dtype=torch.long, device=dev)
+                    if not (lbl != -100).any():
+                        del inp, lbl
+                        break
+                    raw_d_loss = compute_chunked_gemma4_lm_loss(
+                        bundle.model,
+                        input_ids=inp,
+                        attention_mask=torch.ones_like(inp),
+                        labels=lbl,
+                    )
+                    raw_d_loss.backward()
+                    diag = opt.step(max_grad_norm=0.8)
+                    bundle.step_all_routed_experts(grad_scale=diag.clip_coef, compute_device=dev)
+                    distill_losses.append(round(float(raw_d_loss.detach().item()), 5))
+                    del raw_d_loss, inp, lbl
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    raw_d_loss = None
+                    inp = lbl = None
+                    bundle.model.zero_grad(set_to_none=True)
+                    if bundle.prefetcher is not None:
+                        bundle.prefetcher.synchronize_and_invalidate()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    emit_event("rsi_distill_context_stepdown", round=round_idx, failed_len=d_len)
+                    if d_i + 1 >= len(d_rungs):
+                        raise
 
     opt.zero_grad(set_to_none=True)
     bundle.model.zero_grad(set_to_none=True)
@@ -774,11 +800,14 @@ def main() -> None:
     ap.add_argument("--campaign-tag", type=str, default="v2_full")
     ap.add_argument("--clean-warmstart", action="store_true")
     ap.add_argument("--export-v01-now", action="store_true")
-    ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--max-seq-len", type=int, default=10240)
     ap.add_argument("--sft-steps", type=int, default=220)
     ap.add_argument("--ftpo-steps", type=int, default=32)
     ap.add_argument("--rsi-rounds", type=int, default=4)
     ap.add_argument("--rsi-distill-steps", type=int, default=20)
+    ap.add_argument("--eval-items-per-track", type=int, default=8)
+    ap.add_argument("--final-eval-items-per-track", type=int, default=16)
+    ap.add_argument("--eval-batch-size", type=int, default=4)
     ap.add_argument("--skip-publish", action="store_true")
     ap.add_argument("--allow-stdin-token", action="store_true")
     args = ap.parse_args()
@@ -896,7 +925,12 @@ def main() -> None:
             else:
                 s1_res = {"steps": start_s1, "resumed_complete": True}
             s1_eval = evaluate_8track_frontier_and_feel(
-                bundle, stage_label=f"{tag}_stage1_sft", items_per_track=4, hf_token=hf_token, b50_bridge=b50
+                bundle,
+                stage_label=f"{tag}_stage1_sft",
+                items_per_track=args.eval_items_per_track,
+                eval_batch_size=args.eval_batch_size,
+                hf_token=hf_token,
+                b50_bridge=b50,
             )
             atomic_write_json(args.work_root / "reports" / f"EVAL_{tag}_STAGE1.json", s1_eval)
             update_state_ledger(
@@ -912,26 +946,39 @@ def main() -> None:
         if resumed_stage in ("stage3_rsi", "stage4_rsi_done"):
             emit_event("skipping_completed_stage2", resumed_from=str(latest_tag_slot))
         else:
-            s2_res = run_stage2_ftpo_aesthetic_and_neon_voice(
-                bundle, work_root=args.work_root, b50_bridge=b50, steps=args.ftpo_steps, lr=2.5e-6
-            )
-            _save_stage_full_checkpoint(
-                bundle,
-                ckpt_mgr,
-                work_root=args.work_root,
-                slot_name=f"slot_{tag}_stage2_done",
-                step=args.ftpo_steps,
-                stage="stage2_ftpo",
-                sampler_state={},
-                extra_meta=s2_res,
-                hf_token=hf_token,
-                upload_backbone_hf=True,
-                save_experts_local=True,
-            )
-            s2_eval = evaluate_8track_frontier_and_feel(
-                bundle, stage_label=f"{tag}_stage2_ftpo", items_per_track=4, hf_token=hf_token, b50_bridge=b50
-            )
-            atomic_write_json(args.work_root / "reports" / f"EVAL_{tag}_STAGE2.json", s2_eval)
+            if resumed_stage != "stage2_ftpo":
+                s2_res = run_stage2_ftpo_aesthetic_and_neon_voice(
+                    bundle, work_root=args.work_root, b50_bridge=b50, steps=args.ftpo_steps, lr=2.5e-6
+                )
+                _save_stage_full_checkpoint(
+                    bundle,
+                    ckpt_mgr,
+                    work_root=args.work_root,
+                    slot_name=f"slot_{tag}_stage2_done",
+                    step=args.ftpo_steps,
+                    stage="stage2_ftpo",
+                    sampler_state={},
+                    extra_meta=s2_res,
+                    hf_token=hf_token,
+                    upload_backbone_hf=True,
+                    save_experts_local=True,
+                )
+            else:
+                emit_event("skipping_completed_stage2_training_using_slot", resumed_from=str(latest_tag_slot))
+                s2_res = {"resumed_from_stage2_slot": str(latest_tag_slot)}
+            s2_eval_path = args.work_root / "reports" / f"EVAL_{tag}_STAGE2.json"
+            if s2_eval_path.is_file():
+                s2_eval = json.loads(s2_eval_path.read_text(encoding="utf-8"))
+            else:
+                s2_eval = evaluate_8track_frontier_and_feel(
+                    bundle,
+                    stage_label=f"{tag}_stage2_ftpo",
+                    items_per_track=args.eval_items_per_track,
+                    eval_batch_size=args.eval_batch_size,
+                    hf_token=hf_token,
+                    b50_bridge=b50,
+                )
+                atomic_write_json(s2_eval_path, s2_eval)
             update_state_ledger(
                 args.state_path,
                 phase_updates={"phase_4_stage2_dewooding_antislop_ftpo_and_human_voice": {"status": "completed", "summary": s2_res}},
@@ -1004,7 +1051,12 @@ def main() -> None:
             )
             if r_idx == args.rsi_rounds // 2:
                 mid_eval = evaluate_8track_frontier_and_feel(
-                    bundle, stage_label=f"{tag}_rsi_mid_r{r_idx}", items_per_track=4, hf_token=hf_token, b50_bridge=b50
+                    bundle,
+                    stage_label=f"{tag}_rsi_mid_r{r_idx}",
+                    items_per_track=args.eval_items_per_track,
+                    eval_batch_size=args.eval_batch_size,
+                    hf_token=hf_token,
+                    b50_bridge=b50,
                 )
                 update_state_ledger(
                     args.state_path,
@@ -1032,32 +1084,57 @@ def main() -> None:
             if rdict
         }
 
-        # Phase 7: Final 8-Track Zero-Contamination Audit (2048-token budget) + Zero-OOM Streaming NVFP4 Export + Public HF Upload
+        # Phase 7: Final 8-Track Seeded-Random Audit (DDR5 KV offload + s1 think budget forcing) + Streaming NVFP4 Export
         final_scorecard_path = args.work_root / "reports" / f"FINAL_8TRACK_SCORECARD_{tag}.json"
         final_eval_standalone = evaluate_8track_frontier_and_feel(
-            bundle, stage_label=f"gemma41_{tag}_final_standalone", items_per_track=8, hf_token=hf_token, b50_bridge=b50
+            bundle,
+            stage_label=f"gemma41_{tag}_final_standalone",
+            items_per_track=args.final_eval_items_per_track,
+            eval_batch_size=args.eval_batch_size,
+            hf_token=hf_token,
+            b50_bridge=b50,
         )
         final_eval_with_guard = evaluate_8track_frontier_and_feel(
             bundle,
             stage_label=f"gemma41_{tag}_final_with_domain_guard",
             domain_harness_map=domain_prompt_map,
-            items_per_track=8,
+            items_per_track=args.final_eval_items_per_track,
+            eval_batch_size=args.eval_batch_size,
             hf_token=hf_token,
             b50_bridge=b50,
         )
-        sc_payload = {"baseline": baseline_eval, "final_standalone": final_eval_standalone, "final_with_guard": final_eval_with_guard}
-        atomic_write_json(final_scorecard_path, sc_payload)
-        atomic_write_json(args.work_root / "reports" / "FINAL_8TRACK_SCORECARD.json", sc_payload)
-
-        if b50 is not None:
-            b50.close()
-            b50 = None
-        gc.collect()
 
         export_dir = args.work_root / "export_nvfp4" / "Gemma-4.1-26B-A4B-NVFP4"
         emit_event("exporting_modelopt_nvfp4_start", export_dir=str(export_dir))
         export_manifest = bundle.export_nvfp4(export_dir, work_root=args.work_root)
         emit_event("exporting_modelopt_nvfp4_done", **export_manifest)
+
+        # Ensure `baseline_eval` in final scorecard matches the exact same `final_eval_items_per_track` random seed!
+        matched_base_path = args.work_root / "reports" / f"EVAL_BASELINE_RANDOM_S41026_N{args.final_eval_items_per_track}.json"
+        if matched_base_path.is_file():
+            baseline_eval = json.loads(matched_base_path.read_text(encoding="utf-8"))
+        elif baseline_eval.get("kv_cache_mode") != "ddr5_offloaded_s1_two_phase" or baseline_eval.get("total_8track_items_evaluated", 0) < final_eval_standalone.get("total_8track_items_evaluated", 0):
+            del bundle
+            gc.collect()
+            torch.cuda.empty_cache()
+            base_bundle = load_split_memory_gemma4_nvfp4(base_dir, device="cuda:0", nvfp4_qat=True)
+            baseline_eval = evaluate_8track_frontier_and_feel(
+                base_bundle,
+                stage_label=f"baseline_random_n{args.final_eval_items_per_track}",
+                items_per_track=args.final_eval_items_per_track,
+                eval_batch_size=args.eval_batch_size,
+                hf_token=hf_token,
+                b50_bridge=b50,
+            )
+            atomic_write_json(matched_base_path, baseline_eval)
+            bundle = base_bundle
+
+        if b50 is not None:
+            b50.close()
+            b50 = None
+        sc_payload = {"baseline": baseline_eval, "final_standalone": final_eval_standalone, "final_with_guard": final_eval_with_guard}
+        atomic_write_json(final_scorecard_path, sc_payload)
+        atomic_write_json(args.work_root / "reports" / "FINAL_8TRACK_SCORECARD.json", sc_payload)
 
         # Free all 26B model tensors before HF shard upload so host RAM sits `< 2 GiB`!
         del bundle

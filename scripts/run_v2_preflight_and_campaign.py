@@ -59,7 +59,9 @@ def main() -> None:
     ap.add_argument("--ftpo-steps", type=int, default=32)
     ap.add_argument("--rsi-rounds", type=int, default=4)
     ap.add_argument("--rsi-distill-steps", type=int, default=20)
-    ap.add_argument("--max-seq-len", type=int, default=8192)
+    ap.add_argument("--max-seq-len", type=int, default=10240)
+    ap.add_argument("--eval-items-per-track", type=int, default=8)
+    ap.add_argument("--final-eval-items-per-track", type=int, default=16)
     args = ap.parse_args()
 
     payload = sys.stdin.buffer.read()
@@ -117,6 +119,10 @@ def main() -> None:
                 str(args.rsi_rounds),
                 "--rsi-distill-steps",
                 str(args.rsi_distill_steps),
+                "--eval-items-per-track",
+                str(args.eval_items_per_track),
+                "--final-eval-items-per-track",
+                str(args.final_eval_items_per_track),
             ],
             payload=payload,
             log_path=REPO_ROOT / "work" / "logs" / "campaign_v2_full_live.log",
