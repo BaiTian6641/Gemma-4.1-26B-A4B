@@ -257,6 +257,7 @@ def main() -> None:
     )
     sess = str(acquired["session"])
 
+    release_vm_on_exit = False
     try:
         probe_py = (
             "import gc, os, subprocess\n"
@@ -276,6 +277,7 @@ def main() -> None:
         _run_school_colab(["usage"], cmd_timeout=60.0)
 
         if args.dry_probe_only:
+            release_vm_on_exit = True
             _emit("colab_dry_probe_complete", **acquired)
             return
 
@@ -366,61 +368,77 @@ def main() -> None:
             finally:
                 Path(tmp_tok_path).unlink(missing_ok=True)
 
+            import ast
+
             clean_subf = args.ckpt_subfolder.strip("/")
-            daemon_launch_py = (
-                "import json, os, subprocess, sys\n"
-                "from pathlib import Path\n"
-                "shm_tok = Path('/dev/shm/.gemma41_hf_tok')\n"
-                "tok_val = shm_tok.read_text(encoding='utf-8').strip()\n"
-                "shm_tok.unlink(missing_ok=True)\n"
-                "runner_path, log_path = Path('/content/g4_daemon_runner.py'), Path('/content/g4_train.log')\n"
-                "pid_path, exit_path = Path('/content/g4_train.pid'), Path('/content/g4_train.exit')\n"
-                "exit_path.unlink(missing_ok=True)\n"
-                "log_path.unlink(missing_ok=True)\n"
-                "runner_code = (\n"
-                "    'import os, subprocess, sys\\n'\n"
-                "    'from pathlib import Path\\n'\n"
-                "    'exit_p = Path(\"/content/g4_train.exit\")\\n'\n"
-                "    'rc = 1\\n'\n"
-                "    'try:\\n'\n"
-                "    '    env = dict(os.environ)\\n'\n"
-                "    '    env[\"PYTHONUNBUFFERED\"] = \"1\"\\n'\n"
-                "    '    env[\"HF_HUB_DISABLE_PROGRESS_BARS\"] = \"1\"\\n'\n"
-                "    '    env.setdefault(\"PYTORCH_CUDA_ALLOC_CONF\", \"expandable_segments:True\")\\n'\n"
-                "    '    repo = \"/content/Gemma-4.1-26B-A4B\"\\n'\n"
-                f"    '    subf = {clean_subf!r}\\n'\n"
-                "    '    have_local = (Path(\"/content/work/base/Gemma-4-26B-A4B-NVFP4/model.safetensors.index.json\").is_file() and Path(\"/content/work/rolling_shards/CATALOG.json\").is_file() and Path(f\"/content/work/checkpoints/slot_{subf}/COMMITTED.json\").is_file() and Path(f\"/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors\").is_file())\\n'\n"
-                f"    '    if not have_local:\\n'\n"
-                f"    '        subprocess.run([sys.executable, f\"{{repo}}/scripts/colab_relay_sync.py\", \"--colab-pull-all\", \"--work-root\", \"/content/work\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
-                f"    '    subprocess.run([sys.executable, f\"{{repo}}/scripts/run_colab_300cu_long_sft.py\", \"--work-root\", \"/content/work\", \"--target-steps\", \"{args.target_steps}\", \"--max-seq-len\", \"{args.max_seq_len}\", \"--grad-accum\", \"{args.grad_accum}\", \"--save-every-minutes\", \"{args.save_every_minutes}\", \"--full-26b-upload-every-steps\", \"{args.full_26b_upload_every_steps}\", \"--max-wall-hours\", \"{args.max_wall_hours}\", \"--ckpt-subfolder\", {args.ckpt_subfolder!r}], env=env, check=True)\\n'\n"
-                "    '    rc = 0\\n'\n"
-                "    'except subprocess.CalledProcessError as exc:\\n'\n"
-                "    '    rc = exc.returncode or 1\\n'\n"
-                "    '    print(f\"DAEMON_SUBPROCESS_FAILED rc={rc}\", flush=True)\\n'\n"
-                "    'except Exception as exc:\\n'\n"
-                "    '    rc = 1\\n'\n"
-                "    '    print(f\"DAEMON_EXCEPTION {type(exc).__name__}: {exc}\", flush=True)\\n'\n"
-                "    'finally:\\n'\n"
-                "    '    tmp_e = Path(\"/content/g4_train.exit.tmp\")\\n'\n"
-                "    '    tmp_e.write_text(str(rc), encoding=\"utf-8\")\\n'\n"
-                "    '    tmp_e.replace(exit_p)\\n'\n"
-                "    'sys.exit(rc)\\n'\n"
-                ")\n"
-                "runner_path.write_text(runner_code, encoding='utf-8')\n"
-                "child_env = dict(os.environ)\n"
-                "child_env['HF_TOKEN'] = tok_val\n"
-                "child_env['PYTHONUNBUFFERED'] = '1'\n"
-                "child_env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'\n"
-                "child_env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')\n"
-                "log_fh = open(log_path, 'ab', buffering=0)\n"
-                "proc = subprocess.Popen([sys.executable, str(runner_path)], env=child_env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)\n"
-                "log_fh.close()\n"
-                "del tok_val, child_env\n"
-                "pid_path.write_text(str(proc.pid), encoding='utf-8')\n"
-                "print('@@GEMMA41_DAEMON@@' + json.dumps({'pid': proc.pid}) + '@@END@@', flush=True)\n"
-            )
+            runner_src = "\n".join(
+                [
+                    "import os, subprocess, sys",
+                    "from pathlib import Path",
+                    "exit_p = Path('/content/g4_train.exit')",
+                    "rc = 1",
+                    "try:",
+                    "    env = dict(os.environ)",
+                    "    env['PYTHONUNBUFFERED'] = '1'",
+                    "    env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'",
+                    "    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')",
+                    "    repo = '/content/Gemma-4.1-26B-A4B'",
+                    f"    subf = {json.dumps(clean_subf)}",
+                    f"    raw_subf = {json.dumps(args.ckpt_subfolder)}",
+                    "    have_local = (",
+                    "        Path('/content/work/base/Gemma-4-26B-A4B-NVFP4/model.safetensors.index.json').is_file()",
+                    "        and Path('/content/work/rolling_shards/CATALOG.json').is_file()",
+                    "        and Path(f'/content/work/checkpoints/slot_{subf}/COMMITTED.json').is_file()",
+                    "        and Path(f'/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors').is_file()",
+                    "    )",
+                    "    if not have_local:",
+                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)",
+                    f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)",
+                    "    rc = 0",
+                    "except subprocess.CalledProcessError as exc:",
+                    "    rc = exc.returncode or 1",
+                    "    print(f'DAEMON_SUBPROCESS_FAILED rc={rc}', flush=True)",
+                    "except Exception as exc:",
+                    "    rc = 1",
+                    "    print(f'DAEMON_EXCEPTION {type(exc).__name__}: {exc}', flush=True)",
+                    "finally:",
+                    "    tmp_e = Path('/content/g4_train.exit.tmp')",
+                    "    tmp_e.write_text(str(rc), encoding='utf-8')",
+                    "    tmp_e.replace(exit_p)",
+                    "sys.exit(rc)",
+                ]
+            ) + "\n"
+            ast.parse(runner_src)
+
+            daemon_launch_py = "\n".join(
+                [
+                    "import json, os, subprocess, sys",
+                    "from pathlib import Path",
+                    "shm_tok = Path('/dev/shm/.gemma41_hf_tok')",
+                    "tok_val = shm_tok.read_text(encoding='utf-8').strip()",
+                    "shm_tok.unlink(missing_ok=True)",
+                    "runner_path, log_path = Path('/content/g4_daemon_runner.py'), Path('/content/g4_train.log')",
+                    "pid_path, exit_path = Path('/content/g4_train.pid'), Path('/content/g4_train.exit')",
+                    "exit_path.unlink(missing_ok=True)",
+                    "log_path.unlink(missing_ok=True)",
+                    f"runner_code = {json.dumps(runner_src)}",
+                    "runner_path.write_text(runner_code, encoding='utf-8')",
+                    "child_env = dict(os.environ)",
+                    "child_env['HF_TOKEN'] = tok_val",
+                    "child_env['PYTHONUNBUFFERED'] = '1'",
+                    "child_env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'",
+                    "child_env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')",
+                    "log_fh = open(log_path, 'ab', buffering=0)",
+                    "proc = subprocess.Popen([sys.executable, str(runner_path)], env=child_env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)",
+                    "log_fh.close()",
+                    "del tok_val, child_env",
+                    "pid_path.write_text(str(proc.pid), encoding='utf-8')",
+                    "print('@@GEMMA41_DAEMON@@' + json.dumps({'pid': proc.pid}) + '@@END@@', flush=True)",
+                ]
+            ) + "\n"
+            ast.parse(daemon_launch_py)
             _emit("colab_maxflop_training_launching", session=sess, accelerator=acquired["accelerator"], max_seq_len=args.max_seq_len, target_steps=args.target_steps)
-            _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=daemon_launch_py)
+            _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=daemon_launch_py, cmd_timeout=90.0)
 
         # 25s heartbeat & auto-token-refreshing log tailer (immune to 1h proxy-token rotation & transient Wi-Fi blips!)
         log_offset = initial_log_offset
@@ -500,6 +518,7 @@ def main() -> None:
                 _emit("colab_daemon_finished", session=sess, exit_rc=exit_rc)
                 if int(exit_rc) != 0:
                     raise subprocess.CalledProcessError(int(exit_rc), ["run_colab_300cu_long_sft.py"])
+                release_vm_on_exit = True
                 break
             if not alive:
                 dead_grace_checks += 1
@@ -511,7 +530,7 @@ def main() -> None:
             dead_grace_checks = 0
             time.sleep(25.0)
     finally:
-        if not args.keep_vm:
+        if release_vm_on_exit and not args.keep_vm:
             _emit("colab_releasing_vm", session=sess, endpoint=acquired.get("endpoint"))
             _run_school_colab(["stop", "-s", sess], check=False, retries=1, cmd_timeout=25.0)
             try:
@@ -525,6 +544,8 @@ def main() -> None:
                     _emit("colab_endpoint_unassigned_fallback", endpoint=ep)
             except Exception:
                 pass
+        elif not args.keep_vm:
+            _emit("colab_preserving_vm_after_nonclean_exit", session=sess, endpoint=acquired.get("endpoint"))
 
 
 if __name__ == "__main__":
