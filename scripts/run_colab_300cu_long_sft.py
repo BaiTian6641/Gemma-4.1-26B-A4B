@@ -26,7 +26,7 @@ import sys
 import time
 from typing import Any
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8,max_split_size_mb:128")
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "backend:native"
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
 
 import torch
@@ -275,8 +275,7 @@ def main() -> None:
         hbm_resident_layers=int(prof["hbm_layers"]),
     )
     unckpt_sliding_layers = 0
-    if use_grad_ckpt and prof["tier"] == "g4_rtx_pro_6000_blackwell_96gb":
-        # 1 uncheckpointed Gemma-4 MoE layer at S=24576 holds ~6.6 GiB; k=2 keeps peak VRAM ~67 GiB / 95 GiB (~28 GiB headroom!)
+    if use_grad_ckpt and prof["tier"] == "g4_rtx_pro_6000_blackwell_96gb" and max_seq_len < 20480:
         unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=2)
         emit_event("colab_selective_checkpointing_configured", uncheckpointed_sliding_layers=unckpt_sliding_layers, checkpointed_layers=30 - unckpt_sliding_layers)
     sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
