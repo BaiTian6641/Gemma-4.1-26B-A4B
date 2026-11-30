@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-29T16:51:00-06:00",
+  "updated_at": "2026-11-29T18:48:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -44,10 +44,41 @@
       }
     },
     "gate_2_onpolicy_ftpo_and_dynamic_guard_rsi": {
-      "status": "pending"
+      "status": "passed",
+      "verified_at": "2026-11-29T18:41:05-06:00",
+      "device": "NVIDIA RTX PRO 4000 Blackwell SFF (cuda:0) + Intel Arc Pro B50 (xpu:0)",
+      "pytest_suite": "tests/test_gate2_ftpo_and_guard_rsi.py (3/3 passed)",
+      "metrics": {
+        "real_stage2_prompt_pool": 3244,
+        "ftpo_onpolicy_token_branch_verified": true,
+        "multimodal_pil_processor_pixel_shape": [1, 2520, 768],
+        "arc_b50_xpu_clean_vs_slop_q": [0.5507, 0.3673],
+        "arc_b50_xpu_neural_coherence": 0.6871,
+        "guard_4rounds_unique_tasks": 256,
+        "guard_cross_round_overlap": 0,
+        "zero_gain_zero_hurt_strictly_rejected": true,
+        "iff_scope_narrowing_verified": true,
+        "pinned_rule_regression_blocked": true,
+        "verified_distill_sha256_hashes": 176
+      }
     },
     "gate_3_real_sandbox_and_hfe_pass4_eval": {
-      "status": "pending"
+      "status": "passed",
+      "verified_at": "2026-11-29T18:45:28-06:00",
+      "device": "fedora-ms-02-ultra (git/pytest/Verilator/Yosys/resvg/Playwright sandboxes)",
+      "pytest_suite": "tests/test_gate3_real_benchmarks.py (3/3 passed)",
+      "metrics": {
+        "swe_diff_header_bluff_score": 0.0,
+        "tbench_keyword_bluff_score": 0.0,
+        "mlir_multilabel_bluff_score": 0.0,
+        "hle_substring_bluff_score": 0.0,
+        "min_evaluated_per_track": 96,
+        "total_8track_items_evaluated": 768,
+        "max_wilson_ci95_halfwidth_at_p05": 0.0981,
+        "hfe_total_families": 56,
+        "hfe_visual_perception_ratio": 0.7321,
+        "hfe_rollouts_per_family": 16
+      }
     }
   },
   "workstation": {
@@ -175,25 +206,23 @@
     }
   },
   "colab_g4_maxflop_campaign": {
-    "status": "running_v2_turbo_flex_sdpa",
+    "status": "running_v4_clean_gate0_gate1_sft",
     "endpoint": "gpu-g4-s-euw4a3-aq3uojhtv2cp",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
-    "engine_version": "v2_sm120_packed_attn_swizzled_triton_moe_algebraic_bwd",
+    "engine_version": "v4_gate0_deferred_apollo_clip_gate1_multiturn_pingpong",
     "max_seq_len": 24576,
     "grad_accum": 2,
     "hbm_resident_layers": 30,
-    "target_steps": 1800,
-    "latest_verified_step": 420,
-    "latest_loss": 0.7708,
-    "v1_steady_tok_per_s": 674.4,
-    "v1_mean_step_s": 73.3,
-    "v2_steady_tok_per_s": 1798.1,
-    "v2_mean_step_s": 23.4,
-    "wallclock_step_speedup_x": 3.13,
-    "peak_vram_gb": 93.79,
-    "private_hf_checkpoint_subfolder": "colab_g4_pro_max",
-    "verified_hf_full_26b_sync_steps": [160, 295, 320],
-    "verified_hf_sync_steps": [23, 44, 66, 87, 108, 141, 160, 193, 227, 261, 295, 320, 420]
+    "target_steps": 2400,
+    "latest_verified_step": 74,
+    "latest_loss": 1.4982,
+    "min_observed_loss": 1.1198,
+    "steady_tok_per_s": 1388.7,
+    "mean_step_s": 31.0,
+    "peak_vram_gb": 73.01,
+    "private_hf_checkpoint_subfolder": "colab_v4_clean_s1",
+    "active_pingpong_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-a",
+    "verified_hf_full_26b_sync_steps": [74]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",

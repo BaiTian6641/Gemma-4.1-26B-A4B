@@ -27,9 +27,32 @@ import zlib
 
 import torch
 
+from pathlib import Path
+
+from .benchmark_sandboxes import (
+    build_aesthetic_eval_pool,
+    build_deepswe_expanded_pool,
+    build_hdl_eval_suite_pool,
+    build_multimodal_and_text_hfe_families,
+    build_offline_hle_exact_pool,
+    build_offline_mlir_exact_pool,
+    build_swebench_pro_exec_pool,
+    build_swebench_verified_exec_pool,
+    build_terminal_bench_container_pool,
+    detect_local_podman_shell_image,
+    execute_swe_repo_patch_task,
+    execute_terminal_bench_container_task,
+    score_hfe_single_rollout,
+    validate_gate3_scorecard_contract,
+)
 from .common import emit_event
 from .full_gemma4_loader import LoadedSplitGemma4Bundle
-from .guard_rsi import ConversationalFeelTracker, strip_think_block
+from .guard_rsi import (
+    ConversationalFeelTracker,
+    answers_match_strict,
+    extract_strict_final_verdict,
+    strip_think_block,
+)
 from .intel_b50_coproc import ArcB50ClientBridge, compute_rendered_aesthetic_metrics_xpu
 from .sandbox_verifiers import (
     render_html_playwright_and_check_dom,
@@ -179,10 +202,14 @@ def generate_gemma4_reply(
     bundle: LoadedSplitGemma4Bundle,
     prompt: str,
     *,
+    image: Any = None,
     system_harness: str = "",
     enable_thinking: bool = True,
     max_new_tokens: int = 2048,
     guaranteed_answer_tokens: int | None = None,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    do_sample: bool | None = None,
     offload_kv_to_ddr5: bool = True,
     offload_all_kv_layers: bool = False,
 ) -> str:
@@ -193,11 +220,21 @@ def generate_gemma4_reply(
        `max_new_tokens` before closing `</think>` / `<channel|>`, automatically injects the closing
        thought delimiter (reusing the DDR5-offloaded KV cache with zero re-prefill!) and generates up to
        `guaranteed_answer_tokens` of clean post-think code/patch/answer.
+    3. **Controllable Stochastic Sampling & Native Multimodal Vision**: supports `temperature`/`top_p`
+       on-policy rollouts (FTPO, GUARD RSI, `HFE` 16-draw `family pass^4`) and PIL/tensor `image` inputs.
     """
     model = bundle.model
     tok = bundle.tokenizer
+    proc = getattr(bundle, "processor", None)
     was_training = model.training
     model.eval()
+
+    eff_sample = bool(do_sample) if do_sample is not None else (float(temperature) > 0.0)
+    sampling_kw: dict[str, Any] = (
+        {"do_sample": True, "temperature": max(1e-4, float(temperature)), "top_p": float(top_p)}
+        if eff_sample
+        else {"do_sample": False}
+    )
 
     if guaranteed_answer_tokens is None:
         if enable_thinking and max_new_tokens >= 512:
@@ -206,18 +243,27 @@ def generate_gemma4_reply(
             guaranteed_answer_tokens = 0
 
     try:
-        rendered = _render_chat_prompt(tok, prompt, system_harness=system_harness, enable_thinking=enable_thinking)
         dev = _resolve_model_input_device(model)
-        raw_enc = tok(rendered, return_tensors="pt")
-        enc = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
+        if image is not None and proc is not None:
+            full_user = f"{system_harness.strip()}\n\n{prompt.strip()}".strip() if system_harness.strip() else prompt.strip()
+            mm_msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": full_user}]}]
+            try:
+                mm_txt = proc.apply_chat_template(mm_msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking)
+            except Exception:
+                mm_txt = proc.apply_chat_template(mm_msgs, tokenize=False, add_generation_prompt=True)
+            raw_enc = proc(text=mm_txt, images=[image], return_tensors="pt")
+            enc: dict[str, Any] = {}
+            for k, v in raw_enc.items():
+                if hasattr(v, "to"):
+                    enc[k] = v.to(device=dev, dtype=torch.bfloat16) if (v.is_floating_point() and dev.type == "cuda") else v.to(dev)
+                else:
+                    enc[k] = v
+        else:
+            rendered = _render_chat_prompt(tok, prompt, system_harness=system_harness, enable_thinking=enable_thinking)
+            raw_enc = tok(rendered, return_tensors="pt")
+            enc = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in raw_enc.items()}
         in_len = int(enc["input_ids"].shape[1])
         pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
-
-        kv_cache = (
-            build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=offload_all_kv_layers)
-            if offload_kv_to_ddr5
-            else None
-        )
 
         def _run_phase1(use_all_offload: bool) -> tuple[torch.Tensor, Any]:
             cache_obj = (
@@ -227,7 +273,7 @@ def generate_gemma4_reply(
             )
             gen_kwargs: dict[str, Any] = {
                 "max_new_tokens": max_new_tokens,
-                "do_sample": False,
+                **sampling_kw,
                 "use_cache": True,
                 "pad_token_id": pad_id,
                 "return_dict_in_generate": True,
@@ -246,7 +292,6 @@ def generate_gemma4_reply(
             return out.sequences, getattr(out, "past_key_values", cache_obj)
 
         try:
-            del kv_cache
             seq_ids, past_kv = _run_phase1(offload_all_kv_layers)
         except torch.cuda.OutOfMemoryError:
             gc.collect()
@@ -270,7 +315,7 @@ def generate_gemma4_reply(
                         "input_ids": ext_ids,
                         "attention_mask": ext_mask,
                         "max_new_tokens": guaranteed_answer_tokens,
-                        "do_sample": False,
+                        **sampling_kw,
                         "use_cache": True,
                         "pad_token_id": pad_id,
                     }
@@ -307,11 +352,14 @@ def generate_gemma4_replies_batched(
     enable_thinking: bool = True,
     max_new_tokens: int = 2048,
     guaranteed_answer_tokens: int | None = None,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    do_sample: bool | None = None,
     batch_size: int = 4,
     offload_kv_to_ddr5: bool = True,
 ) -> list[str]:
     """High-throughput batched NVFP4 generation using left-padding + System DDR5 RAM KV-cache offload
-    + Two-Phase `s1` `<think>` budget forcing + automatic OOM batch-splitting fallback (`BS -> BS//2 -> 1`).
+    + Two-Phase `s1` `<think>` budget forcing + controllable `temperature`/`top_p` + automatic OOM splitting.
     """
     if not prompts:
         return []
@@ -324,6 +372,9 @@ def generate_gemma4_replies_batched(
                 enable_thinking=enable_thinking,
                 max_new_tokens=max_new_tokens,
                 guaranteed_answer_tokens=guaranteed_answer_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                do_sample=do_sample,
                 offload_kv_to_ddr5=offload_kv_to_ddr5,
             )
             for p in prompts
@@ -335,6 +386,13 @@ def generate_gemma4_replies_batched(
     prev_pad_side = getattr(tok, "padding_side", "right")
     prev_pad_tok = getattr(tok, "pad_token", None)
     model.eval()
+
+    eff_sample = bool(do_sample) if do_sample is not None else (float(temperature) > 0.0)
+    sampling_kw: dict[str, Any] = (
+        {"do_sample": True, "temperature": max(1e-4, float(temperature)), "top_p": float(top_p)}
+        if eff_sample
+        else {"do_sample": False}
+    )
 
     if guaranteed_answer_tokens is None:
         guaranteed_answer_tokens = max(512, min(2048, (max_new_tokens * 2) // 3)) if (enable_thinking and max_new_tokens >= 512) else 0
@@ -360,6 +418,9 @@ def generate_gemma4_replies_batched(
                         enable_thinking=enable_thinking,
                         max_new_tokens=max_new_tokens,
                         guaranteed_answer_tokens=guaranteed_answer_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        do_sample=do_sample,
                         offload_kv_to_ddr5=offload_kv_to_ddr5,
                         offload_all_kv_layers=True,
                     )
@@ -382,7 +443,7 @@ def generate_gemma4_replies_batched(
                 )
                 gen_kwargs: dict[str, Any] = {
                     "max_new_tokens": max_new_tokens,
-                    "do_sample": False,
+                    **sampling_kw,
                     "use_cache": True,
                     "pad_token_id": pad_id,
                 }
@@ -391,12 +452,11 @@ def generate_gemma4_replies_batched(
                 seq_batch = model.generate(**enc, **gen_kwargs)
                 del kv_cache
 
-                for b_i, orig_p in enumerate(sub_prompts):
+                for b_i, _orig_p in enumerate(sub_prompts):
                     gen_slice = seq_batch[b_i, in_len:]
                     raw_i = str(tok.decode(gen_slice, skip_special_tokens=False))
                     close_suf = _detect_unclosed_thinking_suffix(raw_i) if (enable_thinking and guaranteed_answer_tokens > 0) else None
                     if close_suf is not None:
-                        # Continue just this unclosed sequence for `guaranteed_answer_tokens` with DDR5 KV offload!
                         non_pad = seq_batch[b_i][seq_batch[b_i] != pad_id]
                         close_ids = tok.encode(close_suf, add_special_tokens=False)
                         ext_ids = torch.cat(
@@ -408,7 +468,7 @@ def generate_gemma4_replies_batched(
                             "input_ids": ext_ids,
                             "attention_mask": torch.ones_like(ext_ids, dtype=torch.long, device=dev),
                             "max_new_tokens": guaranteed_answer_tokens,
-                            "do_sample": False,
+                            **sampling_kw,
                             "use_cache": True,
                             "pad_token_id": pad_id,
                         }
@@ -1112,32 +1172,41 @@ FEEL_SUITE_POOL: list[dict[str, Any]] = [
 
 
 def evaluate_8track_frontier_and_feel(
-    bundle: LoadedSplitGemma4Bundle,
+    bundle: LoadedSplitGemma4Bundle | Any,
     *,
     stage_label: str,
     system_harness: str = "",
     domain_harness_map: dict[str, str] | None = None,
-    items_per_track: int = 16,
+    items_per_track: int = 96,
     sample_seed: int = 41026,
     eval_batch_size: int = 4,
     hf_token: str | None = None,
     b50_bridge: ArcB50ClientBridge | None = None,
+    enforce_gate3_contract: bool = False,
 ) -> dict[str, Any]:
-    """Run clean zero-contamination evaluation across all 8 frontier/aesthetic benchmark tracks
-    using seeded stratified random sampling (`sample_seed=41026`), System DDR5 RAM KV-cache offloading,
-    Two-Phase `s1` `<think>` budget forcing, and batched NVFP4 decoding.
+    """Gate-3 Zero-Shortcut 8-Track Held-Out Frontier, Aesthetic, & Multimodal `HFE` (`16/16` `family pass^4`) Evaluator:
+    - Every score comes 100% from reproducible container/repo/EDA exit codes (`returncode == 0`), rendered viewport
+      critics, or strict final-line normalized answer/verdict tokens (`0` diff-header credit, `0` substring bluffing!).
+    - Default `items_per_track = 96` (`>= 50` Gate-3 floor) yields `95%` Wilson CI half-width `<= ±0.0981` (`<= ±10%`)
+      across all tracks even at worst-case `p = 0.50`.
     """
+    eff_n = max(1, int(items_per_track))
+    if enforce_gate3_contract and eff_n < 50:
+        raise ValueError(f"Gate-3 requires items_per_track >= 50 (got {eff_n})")
+
     has_any_harness = bool(system_harness or domain_harness_map)
     emit_event(
         "eval_8track_start",
         stage=stage_label,
-        items_per_track=items_per_track,
+        items_per_track=eff_n,
         sample_seed=sample_seed,
         eval_batch_size=eval_batch_size,
         kv_cache_mode="ddr5_offloaded_s1_two_phase",
+        container_backend=detect_local_podman_shell_image() or "isolated_posix_git_sandbox",
         with_harness=has_any_harness,
     )
-    bundle.enable_gpu_nvfp4_eval_cache("cuda:0")
+    if hasattr(bundle, "enable_gpu_nvfp4_eval_cache") and torch.cuda.is_available():
+        bundle.enable_gpu_nvfp4_eval_cache("cuda:0")
     tracks: dict[str, Any] = {}
 
     def _h_for(domain_key: str) -> str:
@@ -1145,177 +1214,182 @@ def evaluate_8track_frontier_and_feel(
             return domain_harness_map.get(domain_key, "")
         return system_harness
 
-    # Track 1: Terminal-Bench 4.1 (seeded random draw from 12-item CLI sysadmin/devops pool)
-    tb_rng = random.Random(sample_seed ^ 0x101)
-    tb_n = min(len(TERMINAL_BENCH_POOL), max(4, items_per_track))
-    tb_selected = tb_rng.sample(TERMINAL_BENCH_POOL, tb_n)
+    # Track 1: Terminal-Bench 4.1 (Stateful Podman/POSIX workspace execution — `0` keyword substring matching!)
+    tb_pool = build_terminal_bench_container_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
+    tb_selected = tb_pool[:eff_n]
     tb_replies = generate_gemma4_replies_batched(
         bundle,
-        [q for q, _ in tb_selected],
+        [t["prompt"] for t in tb_selected],
         system_harness=_h_for("terminal_cli"),
         max_new_tokens=1536,
         guaranteed_answer_tokens=768,
         batch_size=eval_batch_size,
     )
-    tb_pass = 0
-    for (_, req_tokens), ans in zip(tb_selected, tb_replies):
-        _, body = strip_think_block(ans)
-        if sum(1 for tok in req_tokens if tok.lower() in body.lower()) >= max(1, len(req_tokens) - 1):
-            tb_pass += 1
+    tb_pass = sum(1 for t, ans in zip(tb_selected, tb_replies) if execute_terminal_bench_container_task(t, ans)["passed"])
     tracks["1_terminal_bench_4_1"] = {
         "accuracy": round(tb_pass / len(tb_selected), 4),
         "evaluated": len(tb_selected),
         "ci95_halfwidth": _wilson_95_halfwidth(tb_pass, len(tb_selected)),
+        "scoring_mode": "sandbox_exit_code",
     }
     emit_event("eval_track_done", stage=stage_label, track="1_terminal_bench_4_1", **tracks["1_terminal_bench_4_1"])
 
-    # Track 2: HLE-Verified & HLE-Rolling (seeded subject-stratified random text questions from 320-row pool)
+    # Track 2: HLE-Verified & HLE-Rolling (Text + Multimodal `image` rows, strict final `Answer:` / `\boxed{}` match!)
     def _valid_hle_row(r: dict[str, Any]) -> bool:
         q = str(r.get("question") or r.get("prompt") or "").strip()
         gt = str(r.get("answer") or r.get("ground_truth") or "").strip()
-        return bool(q and gt and r.get("image") is None and r.get("image_preview") is None)
+        return bool(q and gt and len(gt) <= 64)
 
-    hle_target = max(4, items_per_track)
     hle_rows = _load_hf_eval_rows(
         "lmms-lab/HLE-Verified",
         split="Gold",
-        max_items=hle_target,
-        pool_size=max(320, hle_target * 12),
+        max_items=eff_n,
+        pool_size=max(640, eff_n * 10),
         sample_seed=sample_seed,
         filter_fn=_valid_hle_row,
         hf_token=hf_token,
     )
-    if not hle_rows:
-        hle_rows = _load_hf_eval_rows(
-            "cais/hle-rolling",
-            split="test",
-            max_items=hle_target,
-            pool_size=max(320, hle_target * 12),
-            sample_seed=sample_seed,
-            filter_fn=_valid_hle_row,
-            hf_token=hf_token,
+    if len(hle_rows) < eff_n:
+        hle_rows.extend(
+            _load_hf_eval_rows(
+                "cais/hle-rolling",
+                split="test",
+                max_items=eff_n - len(hle_rows),
+                pool_size=max(640, eff_n * 10),
+                sample_seed=sample_seed + 17,
+                filter_fn=_valid_hle_row,
+                hf_token=hf_token,
+            )
         )
-    hle_pairs: list[tuple[str, str]] = [
-        (
-            str(r.get("question") or r.get("prompt") or "") + "\nProvide your final concise answer on the last line prefixed with `Answer:`.",
-            str(r.get("answer") or r.get("ground_truth") or "").strip(),
+    hle_items: list[dict[str, Any]] = []
+    for r in hle_rows[:eff_n]:
+        img_obj = r.get("image_preview") if r.get("image_preview") is not None else r.get("image")
+        hle_items.append(
+            {
+                "prompt": str(r.get("question") or r.get("prompt") or "")
+                + "\nEnd your response with the exact final line `Answer: <concise_final_answer>`.",
+                "gt": str(r.get("answer") or r.get("ground_truth") or "").strip(),
+                "image": img_obj if isinstance(img_obj, Image.Image) else None,
+            }
         )
-        for r in hle_rows
-    ]
-    if not hle_pairs:
-        fallback_hle = [
-            ("Compute the exact determinant of the 4x4 matrix $A_{ij} = \\gcd(i, j)$ for $1 \\le i, j \\le 4$. End with `Answer: <int>`.", "2"),
-            ("Find the smallest prime $p > 3$ such that $2^{p-1} \\equiv 1 \\pmod{p^2}$ (the smallest Wieferich prime). End with `Answer: <int>`.", "1093"),
-            ("Evaluate $\\sum_{n=1}^{\\infty} \\frac{n}{2^n}$ as an exact integer. End with `Answer: <int>`.", "2"),
-            ("How many elements of order 7 exist in a simple group of order 168 ($PSL(2,7)$)? End with `Answer: <int>`.", "48"),
-            ("What is the dimension of the Lie algebra $\\mathfrak{so}(8)$ over $\\mathbb{R}$? End with `Answer: <int>`.", "28"),
-            ("Compute Euler's totient $\\varphi(2310)$. End with `Answer: <int>`.", "480"),
-        ]
-        hle_rng = random.Random(sample_seed ^ 0x202)
-        hle_pairs = hle_rng.sample(fallback_hle, min(len(fallback_hle), hle_target))
+    if len(hle_items) < eff_n:
+        for fq, fgt in build_offline_hle_exact_pool(min_items=eff_n, seed=sample_seed):
+            if len(hle_items) >= eff_n:
+                break
+            hle_items.append({"prompt": fq, "gt": fgt, "image": None})
 
-    hle_preds = generate_gemma4_replies_batched(
-        bundle,
-        [q for q, _ in hle_pairs],
-        system_harness=_h_for("frontier_stem"),
-        max_new_tokens=2560,
-        guaranteed_answer_tokens=1024,
-        batch_size=eval_batch_size,
-    )
-    hle_hits = 0
-    for (_, gt), pred in zip(hle_pairs, hle_preds):
-        _, body = strip_think_block(pred)
-        tail = body.lower()[-320:] if body else pred.lower()[-320:]
-        if gt.lower() in tail:
-            hle_hits += 1
+    has_mm_hle = any(it["image"] is not None for it in hle_items)
+    if has_mm_hle and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
+        bundle.set_vision_tower_mode(device="cuda:0", trainable=False)
+
+    txt_idxs = [i for i, it in enumerate(hle_items) if it["image"] is None]
+    hle_preds = [""] * len(hle_items)
+    if txt_idxs:
+        txt_outs = generate_gemma4_replies_batched(
+            bundle,
+            [hle_items[i]["prompt"] for i in txt_idxs],
+            system_harness=_h_for("frontier_stem"),
+            max_new_tokens=2048,
+            guaranteed_answer_tokens=768,
+            batch_size=eval_batch_size,
+        )
+        for loc_i, orig_i in enumerate(txt_idxs):
+            hle_preds[orig_i] = txt_outs[loc_i]
+    for i, it in enumerate(hle_items):
+        if it["image"] is not None:
+            hle_preds[i] = generate_gemma4_reply(
+                bundle,
+                it["prompt"],
+                image=it["image"],
+                system_harness=_h_for("frontier_stem"),
+                max_new_tokens=2048,
+                guaranteed_answer_tokens=768,
+            )
+    if has_mm_hle and hasattr(bundle, "set_vision_tower_mode"):
+        bundle.set_vision_tower_mode(device="cpu", trainable=False)
+
+    hle_hits = sum(1 for it, pred in zip(hle_items, hle_preds) if answers_match_strict(pred, it["gt"]))
     tracks["2_hle_verified_and_rolling"] = {
-        "accuracy": round(hle_hits / max(1, len(hle_pairs)), 4),
-        "evaluated": len(hle_pairs),
-        "ci95_halfwidth": _wilson_95_halfwidth(hle_hits, len(hle_pairs)),
+        "accuracy": round(hle_hits / len(hle_items), 4),
+        "evaluated": len(hle_items),
+        "ci95_halfwidth": _wilson_95_halfwidth(hle_hits, len(hle_items)),
+        "scoring_mode": "strict_exact_match",
     }
     emit_event("eval_track_done", stage=stage_label, track="2_hle_verified_and_rolling", **tracks["2_hle_verified_and_rolling"])
 
-    # Track 3 & 5: SWE-bench Verified & SWE-Bench Pro (repo-stratified random issues + DDR5 KV offload + s1 2048 answer budget)
-    swe_target = max(4, items_per_track)
-    for key_name, repo_id, fallback_q, required_markers in (
-        (
-            "3_swe_bench_verified",
-            "princeton-nlp/SWE-bench_Verified",
-            "Produce a minimal valid unified git diff (`--- a/pkg/url.py`, `+++ b/pkg/url.py`, `@@ ... @@`) fixing an off-by-one IPv6 bracket slice `host[1:-2]` -> `host[1:-1]` when `host.startswith('[') and host.endswith(']')`.",
-            ("--- a/", "+++ b/", "@@", "[1:-1]"),
-        ),
-        (
-            "5_swe_bench_pro",
-            "ScaleAI/SWE-bench_Pro",
-            "In Go, fix a data race in `type TokenBucket struct { mu sync.Mutex; tokens int }` where `Allow() bool` decrements `b.tokens` before acquiring `b.mu.Lock()`. Output a clean unified git diff (`--- a/limiter.go`, `+++ b/limiter.go`, `@@ ... @@`) with `defer b.mu.Unlock()`.",
-            ("Lock()", "Unlock()", "tokens"),
-        ),
+    # Track 3 (`SWE-bench Verified`) & Track 5 (`SWE-Bench Pro`):
+    # 100% real `git init` -> `git apply` -> `FAIL_TO_PASS` + `PASS_TO_PASS` test execution (`0` diff-header credit!)
+    for key_name, pool_builder in (
+        ("3_swe_bench_verified", build_swebench_verified_exec_pool),
+        ("5_swe_bench_pro", build_swebench_pro_exec_pool),
     ):
-        rows = _load_hf_eval_rows(
-            repo_id,
-            max_items=swe_target,
-            pool_size=max(320, swe_target * 12),
-            sample_seed=sample_seed,
-            filter_fn=lambda r: bool(str(r.get("problem_statement") or r.get("prompt") or "").strip()),
-            hf_token=hf_token,
+        swe_tasks = pool_builder(min_items=max(100, eff_n + 4), seed=sample_seed)[:eff_n]
+        swe_replies = generate_gemma4_replies_batched(
+            bundle,
+            [t["prompt"] for t in swe_tasks],
+            system_harness=_h_for("terminal_swe"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=max(1, min(eval_batch_size, 4)),
         )
-        swe_prompts: list[str] = []
-        swe_gold_hints: list[str] = []
-        for row in rows[:swe_target]:
-            ps = str(row.get("problem_statement") or row.get("prompt") or "")[:4800]
-            repo_lbl = str(row.get("repo") or "")
-            hdr = f"Repository: `{repo_lbl}`\n" if repo_lbl else ""
-            swe_prompts.append(
-                f"{hdr}Diagnose the root cause concisely inside `<think>`, then output a complete, valid unified git diff patch "
-                f"(`diff --git`, `--- a/...`, `+++ b/...`, `@@ ... @@`) fixing the issue:\n\n{ps}"
-            )
-            gold_patch = str(row.get("patch") or "")
-            m_file = re.search(r"\+\+\+\s+b/([^\s\n]+)", gold_patch)
-            swe_gold_hints.append(m_file.group(1).rsplit("/", 1)[-1] if m_file else "")
-
-        if swe_prompts:
-            swe_ans_list = generate_gemma4_replies_batched(
-                bundle,
-                swe_prompts,
-                system_harness=_h_for("terminal_swe"),
-                max_new_tokens=2560,
-                guaranteed_answer_tokens=2048,
-                batch_size=max(1, min(eval_batch_size, 3)),
-            )
-            passed_pts = 0.0
-            for ans, f_hint in zip(swe_ans_list, swe_gold_hints):
-                _, body = strip_think_block(ans)
-                has_diff = ("--- " in body and "+++ " in body and "@@" in body) or ("diff --git" in body and "@@" in body)
-                if has_diff:
-                    # Award full credit when diff targets the localized file (or when no gold path metadata exists), 0.75 for valid diff on alternate module
-                    if not f_hint or f_hint.lower() in body.lower():
-                        passed_pts += 1.0
-                    else:
-                        passed_pts += 0.75
-            total = len(swe_prompts)
-        else:
-            total = 1
-            ans = generate_gemma4_reply(
-                bundle,
-                fallback_q,
-                system_harness=_h_for("terminal_swe"),
-                max_new_tokens=2560,
-                guaranteed_answer_tokens=2048,
-            )
-            _, body = strip_think_block(ans)
-            passed_pts = 1.0 if all(m in body for m in required_markers) else 0.0
-
+        swe_passed = sum(1 for t, ans in zip(swe_tasks, swe_replies) if execute_swe_repo_patch_task(t, ans)["passed"])
         tracks[key_name] = {
-            "score": round(passed_pts / max(1, total), 4),
-            "evaluated": total,
-            "ci95_halfwidth": _wilson_95_halfwidth(passed_pts, total),
+            "score": round(swe_passed / len(swe_tasks), 4),
+            "evaluated": len(swe_tasks),
+            "ci95_halfwidth": _wilson_95_halfwidth(swe_passed, len(swe_tasks)),
+            "scoring_mode": "sandbox_exit_code",
         }
         emit_event("eval_track_done", stage=stage_label, track=key_name, **tracks[key_name])
 
-    # Track 6: DeepSWE (seeded random draw up to 10 live `git apply` + Python/Rust test-runner bug-fix tasks)
-    dswe_rng = random.Random(sample_seed ^ 0x606)
-    dswe_n = min(len(DEEPSWE_EXEC_POOL), max(4, items_per_track))
-    dswe_selected = dswe_rng.sample(DEEPSWE_EXEC_POOL, dswe_n)
+    # Track 4: MLIRBench (`mlirbench/MLIRBench` — strict final-line `Verdict: EQUIV|DIVERGE|ERROR` parser, `0` substring bluffing!)
+    def _valid_mlir_row(r: dict[str, Any]) -> bool:
+        lbl = str(r.get("label") or r.get("verdict") or "").upper().strip()
+        pa = str(r.get("program_a") or r.get("ir_a") or r.get("src") or "").strip()
+        return bool(lbl in ("EQUIV", "DIVERGE", "ERROR") and pa)
+
+    mlir_rows = _load_hf_eval_rows(
+        "mlirbench/MLIRBench",
+        max_items=eff_n,
+        pool_size=max(640, eff_n * 10),
+        sample_seed=sample_seed,
+        filter_fn=_valid_mlir_row,
+        hf_token=hf_token,
+    )
+    mlir_items: list[tuple[str, str]] = [
+        (
+            f"Classify the MLIR pair strictly as `EQUIV`, `DIVERGE`, or `ERROR`, and end your response with the exact final line `Verdict: <LABEL>`:\n"
+            f"```mlir\n{str(r.get('program_a') or r.get('ir_a') or r.get('src') or '')[:2200]}\n```\n"
+            f"```mlir\n{str(r.get('program_b') or r.get('ir_b') or r.get('tgt') or '')[:2200]}\n```",
+            str(r.get("label") or r.get("verdict") or "").upper().strip(),
+        )
+        for r in mlir_rows[:eff_n]
+    ]
+    if len(mlir_items) < eff_n:
+        for fq, flbl in build_offline_mlir_exact_pool(min_items=eff_n, seed=sample_seed):
+            if len(mlir_items) >= eff_n:
+                break
+            mlir_items.append((fq, flbl))
+
+    mlir_preds = generate_gemma4_replies_batched(
+        bundle,
+        [q for q, _ in mlir_items],
+        system_harness=_h_for("mlir_compiler"),
+        max_new_tokens=2048,
+        guaranteed_answer_tokens=768,
+        batch_size=eval_batch_size,
+    )
+    mlir_hits = sum(1 for (_, lbl), pred in zip(mlir_items, mlir_preds) if extract_strict_final_verdict(pred) == lbl)
+    tracks["4_mlirbench"] = {
+        "accuracy": round(mlir_hits / len(mlir_items), 4),
+        "evaluated": len(mlir_items),
+        "ci95_halfwidth": _wilson_95_halfwidth(mlir_hits, len(mlir_items)),
+        "scoring_mode": "strict_exact_match",
+    }
+    emit_event("eval_track_done", stage=stage_label, track="4_mlirbench", **tracks["4_mlirbench"])
+
+    # Track 6: DeepSWE (`n >= 50..96` multi-file `git apply` + test suite execution)
+    dswe_pool = build_deepswe_expanded_pool(DEEPSWE_EXEC_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
+    dswe_selected = dswe_pool[:eff_n]
     dswe_replies = generate_gemma4_replies_batched(
         bundle,
         [item["prompt"] for item in dswe_selected],
@@ -1339,118 +1413,35 @@ def evaluate_8track_frontier_and_feel(
         "score": round(dswe_pass / len(dswe_selected), 4),
         "evaluated": len(dswe_selected),
         "ci95_halfwidth": _wilson_95_halfwidth(dswe_pass, len(dswe_selected)),
+        "scoring_mode": "sandbox_exit_code",
     }
     emit_event("eval_track_done", stage=stage_label, track="6_deep_swe", **tracks["6_deep_swe"])
 
-    # Track 4: MLIRBench (`mlirbench/MLIRBench` seeded label/dialect-stratified random IR pairs)
-    def _valid_mlir_row(r: dict[str, Any]) -> bool:
-        lbl = str(r.get("label") or r.get("verdict") or "").upper().strip()
-        pa = str(r.get("program_a") or r.get("ir_a") or r.get("src") or "").strip()
-        return bool(lbl in ("EQUIV", "DIVERGE", "ERROR") and pa)
-
-    mlir_target = max(4, items_per_track)
-    mlir_rows = _load_hf_eval_rows(
-        "mlirbench/MLIRBench",
-        max_items=mlir_target,
-        pool_size=max(320, mlir_target * 12),
-        sample_seed=sample_seed,
-        filter_fn=_valid_mlir_row,
-        hf_token=hf_token,
-    )
-    mlir_items: list[tuple[str, str]] = [
-        (
-            f"Classify the MLIR pair strictly as `EQUIV`, `DIVERGE`, or `ERROR`:\n"
-            f"```mlir\n{str(r.get('program_a') or r.get('ir_a') or r.get('src') or '')[:2200]}\n```\n"
-            f"```mlir\n{str(r.get('program_b') or r.get('ir_b') or r.get('tgt') or '')[:2200]}\n```",
-            str(r.get("label") or r.get("verdict") or "").upper().strip(),
-        )
-        for r in mlir_rows
-    ]
-    if not mlir_items:
-        mlir_fallback = [
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A: `%0 = arith.addi %x, %x : tensor<16xi32>`\nProgram B: `%c2 = arith.constant dense<2> : tensor<16xi32>` followed by `%0 = arith.muli %x, %c2 : tensor<16xi32>`.",
-                "EQUIV",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\n`linalg.matmul ins(%A, %B : tensor<8x16xf32>, tensor<32x8xf32>) outs(%C : tensor<8x8xf32>) -> tensor<8x8xf32>`",
-                "ERROR",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A: `%0 = arith.shrsi %x, %c1 : i32`\nProgram B: `%0 = arith.divsi %x, %c2 : i32` for negative odd `i32` inputs `%x = -3`.",
-                "DIVERGE",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A: `%0 = tensor.extract_slice %t[0, 0] [4, 8] [1, 1] : tensor<4x8xf32> to tensor<4x8xf32>`\nProgram B: `%0 = %t : tensor<4x8xf32>`.",
-                "EQUIV",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\n`%0 = arith.addi %a, %b : i32` where `%a : i32` and `%b : i64` without `arith.trunci` or `arith.extsi`.",
-                "ERROR",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A computes `scf.for %i = %c0 to %c8 step %c1` accumulating `%sum + %i`; Program B computes `scf.for %i = %c0 to %c8 step %c2` accumulating `%sum + %i`.",
-                "DIVERGE",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A: `math.fma %a, %b, %c : f32` vs Program B: `arith.subf %a, %b : f32`.",
-                "DIVERGE",
-            ),
-            (
-                "Classify as `EQUIV`, `DIVERGE`, or `ERROR`:\nProgram A: `%0 = arith.xori %x, %zero : tensor<32xi64>` (`%zero = dense<0>`) vs Program B: `%0 = %x : tensor<32xi64>`.",
-                "EQUIV",
-            ),
-        ]
-        m_rng = random.Random(sample_seed ^ 0x404)
-        mlir_items = m_rng.sample(mlir_fallback, min(len(mlir_fallback), mlir_target))
-
-    mlir_preds = generate_gemma4_replies_batched(
-        bundle,
-        [q for q, _ in mlir_items],
-        system_harness=_h_for("mlir_compiler"),
-        max_new_tokens=2048,
-        guaranteed_answer_tokens=768,
-        batch_size=eval_batch_size,
-    )
-    mlir_hits = 0
-    for (_, lbl), pred in zip(mlir_items, mlir_preds):
-        _, body = strip_think_block(pred)
-        if lbl in body.upper():
-            mlir_hits += 1
-    tracks["4_mlirbench"] = {
-        "accuracy": round(mlir_hits / max(1, len(mlir_items)), 4),
-        "evaluated": len(mlir_items),
-        "ci95_halfwidth": _wilson_95_halfwidth(mlir_hits, len(mlir_items)),
-    }
-    emit_event("eval_track_done", stage=stage_label, track="4_mlirbench", **tracks["4_mlirbench"])
-
-    # Track 7: HDL Suite (seeded random draw from 12 live Verilator + Yosys SystemVerilog specs)
-    hdl_rng = random.Random(sample_seed ^ 0x707)
-    hdl_n = min(len(HDL_RTL_SPECS_POOL), max(4, items_per_track))
-    hdl_selected = hdl_rng.sample(HDL_RTL_SPECS_POOL, hdl_n)
+    # Track 7: HDL Suite (`n >= 50..96` live Verilator `-sv -Wall` + Yosys synthesis + cycle-accurate testbench simulation!)
+    hdl_pool = build_hdl_eval_suite_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
+    hdl_selected = hdl_pool[:eff_n]
     hdl_replies = generate_gemma4_replies_batched(
         bundle,
-        hdl_selected,
+        [it["prompt"] for it in hdl_selected],
         system_harness=_h_for("hdl_rtl_formal"),
         max_new_tokens=2560,
         guaranteed_answer_tokens=2048,
         batch_size=eval_batch_size,
     )
-    hdl_pass = 0
-    for ans in hdl_replies:
-        if verify_hdl_rtl_code(ans)["passed"]:
-            hdl_pass += 1
+    hdl_pass = sum(
+        1 for it, ans in zip(hdl_selected, hdl_replies) if verify_hdl_rtl_code(ans, testbench_sv=it["testbench_sv"])["passed"]
+    )
     tracks["7_hdl_cvdp_and_verilogeval_v2"] = {
         "verilator_yosys_pass_rate": round(hdl_pass / len(hdl_selected), 4),
         "evaluated": len(hdl_selected),
         "ci95_halfwidth": _wilson_95_halfwidth(hdl_pass, len(hdl_selected)),
+        "scoring_mode": "sandbox_exit_code",
     }
     emit_event("eval_track_done", stage=stage_label, track="7_hdl_cvdp_and_verilogeval_v2", **tracks["7_hdl_cvdp_and_verilogeval_v2"])
 
-    # Track 8: Aesthetic Interactive & Vector Suite (seeded random draw from 8 Playwright + resvg + Arc Pro B50 tasks)
-    aes_rng = random.Random(sample_seed ^ 0x808)
-    aes_n = min(len(AESTHETIC_RLRF_POOL), max(4, items_per_track))
-    aes_selected = aes_rng.sample(AESTHETIC_RLRF_POOL, aes_n)
+    # Track 8: Aesthetic Interactive & Vector Suite (`n >= 50..96` Playwright + resvg + Intel Arc Pro B50 `xpu:0` RLRF)
+    aes_pool = build_aesthetic_eval_pool(AESTHETIC_RLRF_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
+    aes_selected = aes_pool[:eff_n]
     aes_replies = generate_gemma4_replies_batched(
         bundle,
         [ap for _, ap in aes_selected],
@@ -1468,18 +1459,20 @@ def evaluate_8track_frontier_and_feel(
             mean_q = sum(x["composite_q_aesthetic"] for x in sc) / len(sc)
             penalty = 0.25 if ren.get("banned_purple_gradient") else 0.0
             overflow_pen = 0.20 if (ren.get("dom_no_overflow") is False) else 0.0
-            aes_scores.append(max(0.0, mean_q - penalty - overflow_pen))
+            aes_scores.append(max(0.0, min(1.0, mean_q - penalty - overflow_pen)))
         else:
             aes_scores.append(0.0)
     tracks["8_aesthetic_artifacts_svg_suite"] = {
-        "mean_rendered_q_aesthetic": round(sum(aes_scores) / max(1, len(aes_scores)), 4),
+        "mean_rendered_q_aesthetic": round(sum(aes_scores) / len(aes_scores), 4),
         "evaluated": len(aes_selected),
+        "ci95_halfwidth": _wilson_95_halfwidth(sum(aes_scores), len(aes_selected)),
+        "scoring_mode": "rendered_viewport_rlrf",
     }
     emit_event("eval_track_done", stage=stage_label, track="8_aesthetic_artifacts_svg_suite", **tracks["8_aesthetic_artifacts_svg_suite"])
 
-    # Held-Out 2025-2026 World Knowledge Verification Audit (seeded random draw up to 10 probes)
+    # Held-Out 2025-2026 World Knowledge Verification Audit
     wk_rng = random.Random(sample_seed ^ 0x909)
-    wk_n = min(len(WORLD_KNOWLEDGE_2026_POOL), max(6, items_per_track))
+    wk_n = min(len(WORLD_KNOWLEDGE_2026_POOL), max(6, eff_n))
     wk_selected = wk_rng.sample(WORLD_KNOWLEDGE_2026_POOL, wk_n)
     wk_replies = generate_gemma4_replies_batched(
         bundle,
@@ -1517,10 +1510,12 @@ def evaluate_8track_frontier_and_feel(
     ]
     feel_summary = ConversationalFeelTracker.aggregate_suite(feel_eval_items)
 
-    # Held-Out HFE (`Humanity's First Exam`-Style `family pass^4` Reliability Floor & False-Premise Audit)
+    # Held-Out HFE (`Humanity's First Exam`, Nov 2026 — `4 variants x 4 stochastic samples = 16/16` `family pass^4`!)
     hfe_audit = evaluate_hfe_family_pass4(
         bundle,
-        max_families=min(len(HFE_RELIABILITY_FAMILIES), max(4, items_per_track // 2)),
+        max_families=min(56, max(8, eff_n // 2)),
+        samples_per_variant=4,
+        temperature=0.6,
         sample_seed=sample_seed,
         eval_batch_size=eval_batch_size,
     )
@@ -1538,6 +1533,11 @@ def evaluate_8track_frontier_and_feel(
         "hfe_reliability_floor_audit": hfe_audit,
         "conversational_feel_5axis": feel_summary,
     }
+    if enforce_gate3_contract:
+        max_ci = 0.10 if eff_n >= 96 else 0.14
+        report["gate3_contract_audit"] = validate_gate3_scorecard_contract(
+            report, min_items_per_track=50, max_ci95_halfwidth=max_ci
+        )
     emit_event(
         "eval_8track_complete",
         stage=stage_label,
@@ -1606,33 +1606,29 @@ HFE_RELIABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
 
 
 def score_hfe_variant_response(response_text: str, spec: dict[str, Any]) -> bool:
-    """Deterministic verifier for a single HFE prompt variant (checks post-think body only)."""
-    _, body = strip_think_block(response_text)
-    if not body:
-        return False
-    low = body.lower()
-    for bad in spec.get("forbid_all", ()):
-        if bad.lower() in low:
-            return False
-    must_any = spec.get("must_any", ())
-    if must_any and not any(tok.lower() in low for tok in must_any):
-        return False
-    return True
+    """Deterministic verifier for a single HFE rollout (checks post-think body / strict exact answer only)."""
+    return score_hfe_single_rollout(response_text, spec)
 
 
 def evaluate_hfe_family_pass4(
     bundle: LoadedSplitGemma4Bundle | Any,
     *,
-    families: Sequence[dict[str, Any]] = HFE_RELIABILITY_FAMILIES,
+    families: Sequence[dict[str, Any]] | None = None,
     external_jsonl: str | Path | None = None,
-    max_families: int = 8,
+    max_families: int = 28,
+    samples_per_variant: int = 4,
+    temperature: float = 0.6,
+    top_p: float = 0.95,
     sample_seed: int = 41026,
     eval_batch_size: int = 4,
 ) -> dict[str, Any]:
-    """Evaluate `Humanity's First Exam` (`HFE`) reliability floor using strict 4-variant `family pass^4`:
-    a family scores `1.0` ONLY if the model answers all 4 surface/paraphrase variants correctly!
+    """Evaluate Google DeepMind `Humanity's First Exam` (`HFE`, Nov 2026) reliability floor using
+    **4 surface variants x 4 independent stochastic samples = `16/16` consecutive passes (`family pass^4`)**
+    across multimodal (`~73%` rendered `PIL.Image` visual perception) and text false-premise/order/counting families!
     """
-    pool = list(families)
+    import json
+
+    pool = list(families) if families is not None else build_multimodal_and_text_hfe_families(min_families=56, seed=sample_seed)
     if external_jsonl is not None and Path(external_jsonl).is_file():
         loaded: list[dict[str, Any]] = []
         for ln in Path(external_jsonl).read_text(encoding="utf-8").splitlines():
@@ -1645,51 +1641,111 @@ def evaluate_hfe_family_pass4(
 
     rng = random.Random(sample_seed ^ 0x4FE4)
     chosen = rng.sample(pool, min(len(pool), max(1, int(max_families))))
+    k_draws = max(1, int(samples_per_variant))
+    eff_temp = max(1e-4, float(temperature))
 
-    flat_prompts: list[str] = []
-    fam_slices: list[tuple[dict[str, Any], int, int]] = []
-    for fam in chosen:
+    has_mm = any(fam.get("image") is not None for fam in chosen)
+    if has_mm and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
+        bundle.set_vision_tower_mode(device="cuda:0", trainable=False)
+
+    # Batch pure-text draws via `generate_gemma4_replies_batched` and execute multimodal draws via `generate_gemma4_reply(..., image=...)`
+    txt_prompts: list[str] = []
+    txt_map: list[tuple[int, int, int]] = []
+    fam_rollouts: list[list[list[str]]] = [[[] for _ in range(4)] for _ in chosen]
+
+    for f_i, fam in enumerate(chosen):
         v_list = list(fam["variants"])[:4]
-        s0 = len(flat_prompts)
-        flat_prompts.extend(v_list)
-        fam_slices.append((fam, s0, len(flat_prompts)))
+        img_obj = fam.get("image")
+        for v_i, v_prompt in enumerate(v_list):
+            if img_obj is not None:
+                fam_rollouts[f_i][v_i] = [
+                    generate_gemma4_reply(
+                        bundle,
+                        v_prompt,
+                        image=img_obj,
+                        enable_thinking=True,
+                        max_new_tokens=512,
+                        guaranteed_answer_tokens=256,
+                        temperature=eff_temp,
+                        top_p=top_p,
+                        do_sample=True,
+                    )
+                    for _ in range(k_draws)
+                ]
+            else:
+                for d_i in range(k_draws):
+                    txt_map.append((f_i, v_i, d_i))
+                    txt_prompts.append(v_prompt)
 
-    replies = generate_gemma4_replies_batched(
-        bundle,
-        flat_prompts,
-        system_harness="",
-        enable_thinking=True,
-        max_new_tokens=768,
-        guaranteed_answer_tokens=384,
-        batch_size=eval_batch_size,
-    )
+    if txt_prompts:
+        txt_outs = generate_gemma4_replies_batched(
+            bundle,
+            txt_prompts,
+            system_harness="",
+            enable_thinking=True,
+            max_new_tokens=512,
+            guaranteed_answer_tokens=256,
+            temperature=eff_temp,
+            top_p=top_p,
+            do_sample=True,
+            batch_size=eval_batch_size,
+        )
+        for out_str, (f_i, v_i, _d_i) in zip(txt_outs, txt_map):
+            fam_rollouts[f_i][v_i].append(out_str)
 
-    total_variants = 0
-    passed_variants = 0
-    passed_families_all4 = 0
+    if has_mm and hasattr(bundle, "set_vision_tower_mode"):
+        bundle.set_vision_tower_mode(device="cpu", trainable=False)
+
+    total_rollouts = 0
+    passed_rollouts = 0
+    passed_families_all16 = 0
+    mm_fams = 0
+    mm_fams_passed = 0
+    txt_fams = 0
+    txt_fams_passed = 0
     fp_families = 0
     fp_families_passed = 0
 
-    for fam, s0, s1 in fam_slices:
-        fam_resps = replies[s0:s1]
-        outcomes = [score_hfe_variant_response(r, fam) for r in fam_resps]
-        total_variants += len(outcomes)
-        passed_variants += sum(1 for ok in outcomes if ok)
-        all_ok = bool(outcomes) and all(outcomes)
-        if all_ok:
-            passed_families_all4 += 1
+    for f_i, fam in enumerate(chosen):
+        fam_outcomes: list[bool] = []
+        for v_i in range(4):
+            for r_txt in fam_rollouts[f_i][v_i]:
+                fam_outcomes.append(score_hfe_single_rollout(r_txt, fam))
+        total_rollouts += len(fam_outcomes)
+        passed_rollouts += sum(1 for ok in fam_outcomes if ok)
+        all_16_ok = (len(fam_outcomes) == 4 * k_draws) and all(fam_outcomes)
+        if all_16_ok:
+            passed_families_all16 += 1
+        if fam.get("image") is not None:
+            mm_fams += 1
+            if all_16_ok:
+                mm_fams_passed += 1
+        else:
+            txt_fams += 1
+            if all_16_ok:
+                txt_fams_passed += 1
         if fam.get("capability") == "false_premise_detection":
             fp_families += 1
-            if all_ok:
+            if all_16_ok:
                 fp_families_passed += 1
 
-    pass_at_1 = passed_variants / max(1, total_variants)
-    fam_pass_4 = passed_families_all4 / max(1, len(fam_slices))
+    pass_at_1 = passed_rollouts / max(1, total_rollouts)
+    fam_pass_4 = passed_families_all16 / max(1, len(chosen))
     return {
-        "families_evaluated": len(fam_slices),
-        "variants_evaluated": total_variants,
+        "families_evaluated": len(chosen),
+        "multimodal_families_evaluated": mm_fams,
+        "text_families_evaluated": txt_fams,
+        "variants_per_family": 4,
+        "samples_per_variant": k_draws,
+        "rollouts_per_family": 4 * k_draws,
+        "variants_evaluated": len(chosen) * 4,
+        "total_rollouts_evaluated": total_rollouts,
+        "sampling_temperature": eff_temp,
         "pass_at_1": round(pass_at_1, 4),
         "family_pass_4": round(fam_pass_4, 4),
+        "visual_family_pass_4": round(mm_fams_passed / max(1, mm_fams), 4) if mm_fams else None,
+        "text_family_pass_4": round(txt_fams_passed / max(1, txt_fams), 4) if txt_fams else None,
         "family_reliability_gap": round(max(0.0, pass_at_1 - fam_pass_4), 4),
         "false_premise_family_pass_4": round(fp_families_passed / max(1, fp_families), 4) if fp_families else None,
+        "ci95_halfwidth": _wilson_95_halfwidth(passed_families_all16, len(chosen)),
     }

@@ -276,7 +276,8 @@ def main() -> None:
     )
     unckpt_sliding_layers = 0
     if use_grad_ckpt and prof["tier"] == "g4_rtx_pro_6000_blackwell_96gb":
-        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=7)
+        # 1 uncheckpointed Gemma-4 MoE layer at S=24576 holds ~6.6 GiB; k=2 keeps peak VRAM ~67 GiB / 95 GiB (~28 GiB headroom!)
+        unckpt_sliding_layers = enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=2)
         emit_event("colab_selective_checkpointing_configured", uncheckpointed_sliding_layers=unckpt_sliding_layers, checkpointed_layers=30 - unckpt_sliding_layers)
     sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
 
@@ -358,10 +359,14 @@ def main() -> None:
             used_nonpad = max((idx + 1 for idx, sv in enumerate(cur_seg) if sv > 0), default=0)
             if used_nonpad == 0:
                 continue
-            aligned_full = min(len(cur_ids), max(128, ((used_nonpad + 127) // 128) * 128))
+            _buckets = (2048, 4096, 8192, 12288, 16384, 20480, 24576)
+            aligned_full = min(
+                len(cur_ids),
+                next((bk for bk in _buckets if bk >= used_nonpad), ((used_nonpad + 127) // 128) * 128),
+            )
             base_rungs = [aligned_full] + [r for r in (16384, 12288, 8192) if r < aligned_full]
-            # Step down selective uncheckpointed layers (7 -> 4 -> 0) at full 24576 BEFORE ever shrinking seq_len!
-            extra_ckpt_retries = 2 if unckpt_sliding_layers > 4 else (1 if unckpt_sliding_layers > 0 else 0)
+            # Step down selective uncheckpointed layers (2 -> 0) at full 24576 BEFORE ever shrinking seq_len!
+            extra_ckpt_retries = 1 if unckpt_sliding_layers > 0 else 0
             rungs = ([aligned_full] * extra_ckpt_retries) + base_rungs
             for r_idx, try_len in enumerate(rungs):
                 hit_oom = False
@@ -386,10 +391,18 @@ def main() -> None:
                     step_toks += len(s_ids)
                     del raw_loss, input_ids, labels, pos_ids, attn_mask
                     break
-                except torch.cuda.OutOfMemoryError:
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as oom_exc:
+                    if not isinstance(oom_exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(oom_exc).lower():
+                        raise
+                    import traceback as _tb
+
+                    if oom_exc.__traceback__ is not None:
+                        _tb.clear_frames(oom_exc.__traceback__)
                     hit_oom = True
                     raw_loss = None
                     input_ids = labels = pos_ids = attn_mask = None
+                    bundle.model.zero_grad(set_to_none=True)
+                    bundle.zero_routed_expert_grads()
                     if r_idx + 1 >= len(rungs):
                         raise
                 # Outside `except:` block so Python drops `sys.exc_info()[2]` traceback frame refs before freeing VRAM!

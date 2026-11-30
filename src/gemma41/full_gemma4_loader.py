@@ -37,6 +37,81 @@ from .turbo_engine import (
 )
 
 
+class Gemma4PilImageTextProcessor:
+    """Zero-`torchvision`-dependency PIL multimodal processor for Gemma-4 (`image + text`).
+    Uses Hugging Face's native `Gemma4ImageProcessorPil` (`backend='pil'`) + exact `boi + image_token*N + eoi`
+    and `mm_token_type_ids` expansion matching `Gemma4Processor` bit-for-bit without requiring `Gemma4VideoProcessor`.
+    """
+
+    def __init__(self, image_processor: Any, tokenizer: Any) -> None:
+        self.image_processor = image_processor
+        self.tokenizer = tokenizer
+        self.image_token = str(getattr(tokenizer, "image_token", "<|image|>"))
+        self.boi_token = str(getattr(tokenizer, "boi_token", "<|vision_start|>"))
+        self.eoi_token = str(getattr(tokenizer, "eoi_token", "<|vision_end|>"))
+        self.image_token_id = int(getattr(tokenizer, "image_token_id", tokenizer.convert_tokens_to_ids(self.image_token)))
+
+    def apply_chat_template(self, conversation: Any, **kwargs: Any) -> Any:
+        return self.tokenizer.apply_chat_template(conversation, **kwargs)
+
+    def __call__(
+        self,
+        text: str | list[str] | None = None,
+        images: Any = None,
+        *,
+        return_tensors: str = "pt",
+        padding: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        texts = [text] if isinstance(text, str) else list(text or [])
+        if images is None:
+            enc = dict(self.tokenizer(texts, return_tensors=return_tensors, padding=padding, **kwargs))
+            if return_tensors == "pt" and "input_ids" in enc:
+                enc["mm_token_type_ids"] = torch.zeros_like(enc["input_ids"])
+            return enc
+
+        img_list = list(images) if isinstance(images, (list, tuple)) else [images]
+        img_out = dict(self.image_processor(images=img_list, return_tensors=return_tensors))
+        soft_counts = [int(x) for x in img_out.pop("num_soft_tokens_per_image", [280] * len(img_list))]
+
+        expanded_texts: list[str] = []
+        img_cursor = 0
+        for sample_txt in texts:
+            parts = sample_txt.split(self.image_token)
+            if len(parts) == 1:
+                expanded_texts.append(sample_txt)
+                continue
+            rebuilt = [parts[0]]
+            for p_tail in parts[1:]:
+                n_soft = soft_counts[min(img_cursor, len(soft_counts) - 1)]
+                img_cursor += 1
+                rebuilt.append(f"{self.boi_token}{self.image_token * n_soft}{self.eoi_token}")
+                rebuilt.append(p_tail)
+            expanded_texts.append("".join(rebuilt))
+
+        tok_out = dict(self.tokenizer(expanded_texts, return_tensors=return_tensors, padding=padding, **kwargs))
+        if return_tensors == "pt" and "input_ids" in tok_out:
+            tok_out["mm_token_type_ids"] = (tok_out["input_ids"] == self.image_token_id).to(torch.long)
+        return {**tok_out, **img_out}
+
+
+def load_gemma4_multimodal_processor(base_dir: str | Path, tokenizer: Any = None) -> Any:
+    """Load native `Gemma4Processor`, falling back cleanly to `Gemma4PilImageTextProcessor` when `torchvision`
+    video-processing backend is absent so Stage-2 & Gate-3 image+text vision flows NEVER silently degrade to `None`.
+    """
+    bdir = str(base_dir)
+    try:
+        from transformers import AutoProcessor
+
+        return AutoProcessor.from_pretrained(bdir)
+    except Exception:
+        from transformers import AutoImageProcessor
+
+        tok = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(bdir)
+        img_proc = AutoImageProcessor.from_pretrained(bdir, backend="pil")
+        return Gemma4PilImageTextProcessor(image_processor=img_proc, tokenizer=tok)
+
+
 class LoadedSplitGemma4Bundle:
     def __init__(
         self,
@@ -66,6 +141,22 @@ class LoadedSplitGemma4Bundle:
         self.expert_opt.lr = float(lr)
         if self.batched_opt is not None:
             self.batched_opt.lr = float(lr)
+
+    def set_vision_tower_mode(self, *, device: str | torch.device = "cuda:0", trainable: bool = False) -> int:
+        """Move Gemma-4's native multimodal vision encoder + projector (`vision_tower` / `embed_vision`)
+        onto `device` (`cuda:0` for Stage-2 multimodal alignment and Gate-3 multimodal HFE evaluation,
+        or `cpu` during 24K long-context text SFT) and toggle gradient computation cleanly.
+        """
+        dev = torch.device(device)
+        moved_params = 0
+        for child_name, child_mod in self.model.model.named_children():
+            if child_name != "language_model":
+                child_mod.to(device=dev)
+                child_mod.requires_grad_(bool(trainable))
+                moved_params += sum(p.numel() for p in child_mod.parameters())
+        if dev.type == "cpu" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return moved_params
 
     def enable_gpu_nvfp4_eval_cache(self, device: torch.device | str = "cuda:0", *, max_layers: int = 30) -> float:
         if self._eval_cache_active:
@@ -454,9 +545,7 @@ def load_split_memory_gemma4_nvfp4(
 
     tokenizer = AutoTokenizer.from_pretrained(str(bdir))
     try:
-        from transformers import AutoProcessor
-
-        processor = AutoProcessor.from_pretrained(str(bdir))
+        processor = load_gemma4_multimodal_processor(bdir, tokenizer=tokenizer)
     except Exception:
         processor = None
 

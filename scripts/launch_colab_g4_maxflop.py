@@ -259,36 +259,13 @@ def main() -> None:
 
     release_vm_on_exit = False
     try:
-        probe_py = (
-            "import gc, os, subprocess\n"
-            "for _k in list(globals().keys()):\n"
-            "    if not _k.startswith('_') and _k not in ('In', 'Out', 'get_ipython', 'exit', 'quit', 'open', 'gc', 'os', 'subprocess'):\n"
-            "        globals().pop(_k, None)\n"
-            "gc.collect()\n"
-            "import torch\n"
-            "if torch.cuda.is_available():\n"
-            "    torch.cuda.empty_cache()\n"
-            "print(subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.used,memory.free,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip())\n"
-            "p = torch.cuda.get_device_properties(0)\n"
-            "ram_gb = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3\n"
-            "print(f'GPU={p.name} | SMs={p.multi_processor_count} | VRAM={p.total_memory/1024**3:.2f} GiB | HostRAM={ram_gb:.1f} GiB | CC={p.major}.{p.minor} | PyTorch={torch.__version__}', flush=True)\n"
-        )
-        _run_school_colab(["exec", "-s", sess, "--timeout", "60"], stdin_text=probe_py, cmd_timeout=90.0)
-        _run_school_colab(["usage"], cmd_timeout=60.0)
-
-        if args.dry_probe_only:
-            release_vm_on_exit = True
-            _emit("colab_dry_probe_complete", **acquired)
-            return
-
-        # Idempotent live-daemon check: if `g4_train.pid` is ALREADY actively training on this G4 VM,
-        # attach directly to `/content/g4_train.log` without disturbing or duplicating the GPU process!
+        # Idempotent live-daemon check FIRST (zero `import torch` in IPython so the interactive kernel NEVER creates a CUDA context!)
         check_alive_py = (
             "import json, os\n"
             "from pathlib import Path\n"
-            "pid_p, log_p = Path('/content/g4_train.pid'), Path('/content/g4_train.log')\n"
+            "pid_p, log_p, exit_p = Path('/content/g4_train.pid'), Path('/content/g4_train.log'), Path('/content/g4_train.exit')\n"
             "alive_pid = None\n"
-            "if pid_p.is_file():\n"
+            "if pid_p.is_file() and not exit_p.is_file():\n"
             "    try:\n"
             "        cand = int(pid_p.read_text().strip())\n"
             "        os.kill(cand, 0)\n"
@@ -324,6 +301,68 @@ def main() -> None:
             reattached_pid = info_alive.get("pid")
             if reattached_pid is not None:
                 initial_log_offset = max(0, int(info_alive.get("log_size", 0)) - 4096)
+
+        if reattached_pid is None and not args.dry_probe_only:
+            # Reap any orphan GPU compute processes (e.g. stale diagnostic kernels) before launching our clean daemon!
+            reclaim_py = (
+                "import os, shutil, signal, subprocess, time\n"
+                "from pathlib import Path\n"
+                "my_pid = os.getpid()\n"
+                "raw_pids = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits'], text=True)\n"
+                "self_holds_gpu = False\n"
+                "killed = []\n"
+                "for ln in raw_pids.splitlines():\n"
+                "    ln = ln.strip()\n"
+                "    if not ln:\n"
+                "        continue\n"
+                "    gp = int(ln)\n"
+                "    if gp == my_pid:\n"
+                "        self_holds_gpu = True\n"
+                "    else:\n"
+                "        try:\n"
+                "            os.kill(gp, signal.SIGKILL)\n"
+                "            killed.append(gp)\n"
+                "        except Exception:\n"
+                "            pass\n"
+                "if killed:\n"
+                "    time.sleep(1.5)\n"
+                "ck_root = Path('/content/work/checkpoints')\n"
+                f"keep_slot = 'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}\n"
+                "if ck_root.is_dir():\n"
+                "    for d in ck_root.iterdir():\n"
+                "        if d.is_dir() and d.name != keep_slot:\n"
+                "            shutil.rmtree(d, ignore_errors=True)\n"
+                "print(f'RECLAIMED_ORPHAN_GPU_PIDS={killed} SELF_HOLDS_GPU={self_holds_gpu}', flush=True)\n"
+            )
+            cp_rec = subprocess.run(
+                [str(COLAB_SH), "exec", "-s", sess, "--timeout", "40"],
+                input=reclaim_py,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=55.0,
+            )
+            rec_txt = (cp_rec.stdout or "") + ("\n" + cp_rec.stderr if cp_rec.stderr else "")
+            if "SELF_HOLDS_GPU=True" in rec_txt:
+                _emit("colab_restarting_ipython_kernel_to_free_vram", session=sess)
+                _run_school_colab(["restart-kernel", "-s", sess], check=False, retries=1, cmd_timeout=35.0)
+                time.sleep(2.0)
+
+        # Pure `nvidia-smi` + `sysconf` probe (zero `import torch` inside IPython!)
+        probe_py = (
+            "import os, shutil, subprocess\n"
+            "smi = subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.total,memory.used,memory.free,power.limit,compute_cap', '--format=csv,noheader'], text=True).strip()\n"
+            "ram_gb = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1024**3\n"
+            "disk_free_gb = shutil.disk_usage('/content').free / 1024**3\n"
+            "print(f'NVIDIA_SMI={smi} | HostRAM={ram_gb:.1f} GiB | DiskFree={disk_free_gb:.1f} GiB', flush=True)\n"
+        )
+        _run_school_colab(["exec", "-s", sess, "--timeout", "45"], stdin_text=probe_py, cmd_timeout=75.0)
+        _run_school_colab(["usage"], cmd_timeout=60.0)
+
+        if args.dry_probe_only:
+            release_vm_on_exit = True
+            _emit("colab_dry_probe_complete", **acquired)
+            return
 
         if reattached_pid is not None:
             _emit("colab_reattached_live_daemon", session=sess, pid=reattached_pid, log_offset=initial_log_offset)
@@ -392,7 +431,7 @@ def main() -> None:
                     "    env = dict(os.environ)",
                     "    env['PYTHONUNBUFFERED'] = '1'",
                     "    env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'",
-                    "    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')",
+                    "    env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'garbage_collection_threshold:0.8,max_split_size_mb:128')",
                     "    repo = '/content/Gemma-4.1-26B-A4B'",
                     f"    subf = {json.dumps(clean_subf)}",
                     f"    raw_subf = {json.dumps(args.ckpt_subfolder)}",
@@ -438,7 +477,7 @@ def main() -> None:
                     "child_env['HF_TOKEN'] = tok_val",
                     "child_env['PYTHONUNBUFFERED'] = '1'",
                     "child_env['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'",
-                    "child_env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')",
+                    "child_env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'garbage_collection_threshold:0.8,max_split_size_mb:128')",
                     "log_fh = open(log_path, 'ab', buffering=0)",
                     "proc = subprocess.Popen([sys.executable, str(runner_path)], env=child_env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True)",
                     "log_fh.close()",
@@ -500,13 +539,23 @@ def main() -> None:
             e_idx = out_txt.find("@@END@@", s_idx + 16) if s_idx >= 0 else -1
             if rc_poll != 0 or s_idx < 0 or e_idx < 0:
                 consecutive_poll_errors += 1
+                # Refresh expiring 1-hour OAuth2 + Colab `runtime_proxy_info.token` in `sessions.json` automatically!
+                try:
+                    _acquire_g4_or_h100_with_30s_sniper(
+                        session_name=sess,
+                        priority_order=order,
+                        poll_interval_sec=5.0,
+                        max_poll_hours=0.05,
+                    )
+                except Exception:
+                    pass
                 _emit("colab_poll_transient_retry", retry=consecutive_poll_errors, rc=rc_poll)
                 if consecutive_poll_errors >= 24:
                     if "Reauthentication is needed" in out_txt or "To authorize colab-cli" in out_txt:
                         args.keep_vm = True
                         _emit("colab_local_auth_expired_daemon_still_running", session=sess)
                     raise RuntimeError(f"Lost contact with Colab session `{sess}` after 24 consecutive retries:\n{out_txt[-600:]}")
-                time.sleep(15.0)
+                time.sleep(10.0)
                 continue
 
             consecutive_poll_errors = 0

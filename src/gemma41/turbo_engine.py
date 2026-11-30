@@ -1605,10 +1605,8 @@ def fused_softcapped_gemma4_lm_loss(
 ) -> torch.Tensor:
     if chunk_size == 512 and input_ids.is_cuda:
         _, vram_gib, _, _ = _get_cuda_arch_profile(input_ids.device)
-        if vram_gib >= 85.0:
-            chunk_size = 4096  # Full Tensor Core saturation for `[4096, 2816] x [2816, 262144]` on 96GB G4!
-        elif vram_gib >= 65.0:
-            chunk_size = 2048  # Full Tensor Core occupancy on 80GB H100 / A100!
+        if vram_gib >= 65.0:
+            chunk_size = 1024  # Full Tensor Core saturation (`[1024, 2816] x [2816, 262144]`) with `-13.5 GiB` scratch VRAM!
     base_out = model.model(
         input_ids=input_ids,
         attention_mask=attention_mask,

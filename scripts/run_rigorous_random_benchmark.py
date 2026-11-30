@@ -102,9 +102,10 @@ def main() -> None:
     ap.add_argument("--work-root", type=Path, default=REPO_ROOT / "work")
     ap.add_argument("--campaign-tag", type=str, default="v2_full")
     ap.add_argument("--checkpoint-slot", type=Path, default=None)
-    ap.add_argument("--items-per-track", type=int, default=20)
+    ap.add_argument("--items-per-track", type=int, default=96)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--seed", type=int, default=41026)
+    ap.add_argument("--base-only", action="store_true", help="Pre-compute official base NVFP4 Gate-3 n>=50/96 scorecard only")
     ap.add_argument("--skip-guard", action="store_true")
     ap.add_argument("--allow-stdin-token", action="store_true")
     args = ap.parse_args()
@@ -131,8 +132,13 @@ def main() -> None:
                 eval_batch_size=args.batch_size,
                 hf_token=hf_token,
                 b50_bridge=b50,
+                enforce_gate3_contract=(args.items_per_track >= 50),
             )
             atomic_write_json(base_cache_path, base_eval)
+
+        if args.base_only:
+            emit_event("rigorous_base_only_complete", path=str(base_cache_path), macro=base_eval["macro_8track_score"])
+            return
 
         slot = args.checkpoint_slot
         if slot is None:
@@ -159,6 +165,7 @@ def main() -> None:
             eval_batch_size=args.batch_size,
             hf_token=hf_token,
             b50_bridge=b50,
+            enforce_gate3_contract=(args.items_per_track >= 50),
         )
 
         guard_eval = None

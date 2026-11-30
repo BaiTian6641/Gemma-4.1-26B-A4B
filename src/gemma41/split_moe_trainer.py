@@ -557,9 +557,22 @@ class SplitMemoryMoEExpertModule(nn.Module):
         if cnt == 0:
             self._pending_3d_sq_norm[proj_kind] = dw_gpu.detach().float().square().sum()
             if opt_stream is not None and buf.is_pinned():
+                # 2-slot D2H event ring on `prefetcher`: overlaps PCIe D2H with GPU backward while capping in-flight `dw_gpu` to <=2 layers!
+                d2h_ring = getattr(self.prefetcher, "_d2h_grad_events", None)
+                if d2h_ring is None:
+                    d2h_ring = [None, None, 0]
+                    setattr(self.prefetcher, "_d2h_grad_events", d2h_ring)
+                slot_i = int(d2h_ring[2]) % 2
+                prev_ev = d2h_ring[slot_i]
+                if prev_ev is not None:
+                    torch.cuda.current_stream(dev).wait_event(prev_ev)
                 opt_stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(opt_stream):
                     buf.copy_(dw_gpu.detach(), non_blocking=True)
+                    ev = torch.cuda.Event()
+                    ev.record(opt_stream)
+                d2h_ring[slot_i] = ev
+                d2h_ring[2] = int(d2h_ring[2]) + 1
                 dw_gpu.record_stream(opt_stream)
             else:
                 buf.copy_(dw_gpu.detach())
