@@ -492,11 +492,11 @@ class ApolloMergedOptimizer(torch.optim.Optimizer):
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    gf = p.grad.detach().float()
-                    if not torch.isfinite(gf).all():
+                    gn = float(torch.linalg.vector_norm(p.grad.detach(), dtype=torch.float32).item())
+                    if not math.isfinite(gn):
                         has_nonfinite = True
                         break
-                    sq_sum += float(gf.square().sum().item())
+                    sq_sum += gn * gn
                 if has_nonfinite:
                     break
 

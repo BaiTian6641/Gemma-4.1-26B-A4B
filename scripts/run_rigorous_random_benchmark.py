@@ -103,7 +103,7 @@ def main() -> None:
     ap.add_argument("--campaign-tag", type=str, default="v2_full")
     ap.add_argument("--checkpoint-slot", type=Path, default=None)
     ap.add_argument("--items-per-track", type=int, default=96)
-    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--batch-size", type=int, default=12)
     ap.add_argument("--seed", type=int, default=41026)
     ap.add_argument("--base-only", action="store_true", help="Pre-compute official base NVFP4 Gate-3 n>=50/96 scorecard only")
     ap.add_argument("--skip-guard", action="store_true")
@@ -115,7 +115,11 @@ def main() -> None:
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     base_dir = args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4"
-    bundle = load_split_memory_gemma4_nvfp4(base_dir, device="cuda:0", nvfp4_qat=True)
+    # Pure evaluation runner: `hbm_resident_layers=0` leaves all 16 GB of RTX 5070 Ti + 16 GB of RTX PRO 4000 free
+    # for 30/30-layer Asymmetric `EP=2` NVFP4 banks (`76 + 52` experts) + full GDDR7 KV cache!
+    bundle = load_split_memory_gemma4_nvfp4(
+        base_dir, device="cuda:0", nvfp4_qat=False, hbm_resident_layers=0, gradient_checkpointing=False
+    )
     b50: ArcB50ClientBridge | None = ArcB50ClientBridge()
 
     try:

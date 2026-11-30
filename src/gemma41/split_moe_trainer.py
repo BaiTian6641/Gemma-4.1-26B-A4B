@@ -446,6 +446,10 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self._mmap_grad_dir: Path | None = None
         # 3D contiguous GDDR7 NVFP4 bank `{proj: (u8 [E, R, C//2], ws [E, R, C//16], ws2 [E, 1, 1])}` for zero-sync decode!
         self.gpu_nvfp4_3d_bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        # Asymmetric `EP=2` secondary-GPU NVFP4 bank (`[0 .. ep2_sec_count - 1]` on `RTX 5070 Ti`, `[ep2_sec_count .. E - 1]` on `RTX PRO 4000`)!
+        self.ep2_sec_bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.ep2_sec_device: torch.device | None = None
+        self.ep2_sec_count: int = 0
         # Option 1 Bit-Exact Turbo Engine attachments (3D pinned banks + 2-stream prefetch + batched 3D APOLLO)
         self.contiguous_bank: Any = None
         self.prefetcher: Any = None
@@ -460,29 +464,68 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self.masters = contiguous_bank.to_master_dict_views()
 
     @torch.no_grad()
-    def build_gpu_nvfp4_eval_cache(self, device: torch.device) -> int:
-        self.gpu_nvfp4_3d_bank.clear()
+    def _pack_expert_range_nvfp4(
+        self, e_start: int, e_end: int, device: torch.device
+    ) -> tuple[dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]], int]:
+        bank_out: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         total_bytes = 0
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            u8_list, ws_list, ws2_list = [], [], []
-            for e in range(self.num_experts):
-                wf = self.masters[(e, proj)].dequantize(device=device, dtype=torch.float32)
-                u8, ws_fp8, ws2 = pack_modelopt_nvfp4_weight(wf)
-                u8_list.append(u8)
-                ws_list.append(ws_fp8)
-                ws2_list.append(ws2.view(1, 1))
-            u8_3d = torch.stack(u8_list, dim=0).contiguous()
-            ws_3d = torch.stack(ws_list, dim=0).contiguous()
-            ws2_3d = torch.stack(ws2_list, dim=0).contiguous()
-            self.gpu_nvfp4_3d_bank[proj] = (u8_3d, ws_3d, ws2_3d)
-            total_bytes += u8_3d.numel() + ws_3d.numel() + ws2_3d.numel() * 4
+        with torch.cuda.device(device) if device.type == "cuda" else torch.enable_grad():
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                u8_list, ws_list, ws2_list = [], [], []
+                for e in range(e_start, e_end):
+                    wf = self.masters[(e, proj)].dequantize(device=device, dtype=torch.float32)
+                    u8, ws_fp8, ws2 = pack_modelopt_nvfp4_weight(wf)
+                    u8_list.append(u8)
+                    ws_list.append(ws_fp8)
+                    ws2_list.append(ws2.view(1, 1))
+                u8_3d = torch.stack(u8_list, dim=0).contiguous()
+                ws_3d = torch.stack(ws_list, dim=0).contiguous()
+                ws2_3d = torch.stack(ws2_list, dim=0).contiguous()
+                bank_out[proj] = (u8_3d, ws_3d, ws2_3d)
+                total_bytes += u8_3d.numel() + ws_3d.numel() + ws2_3d.numel() * 4
+        return bank_out, total_bytes
+
+    @torch.no_grad()
+    def build_gpu_nvfp4_eval_cache(self, device: torch.device) -> int:
+        self.release_gpu_nvfp4_eval_cache()
+        self.gpu_nvfp4_3d_bank, total_bytes = self._pack_expert_range_nvfp4(0, self.num_experts, device)
         return total_bytes
+
+    @torch.no_grad()
+    def build_gpu_nvfp4_eval_cache_ep2(
+        self, pri_device: torch.device, sec_device: torch.device, *, sec_experts: int
+    ) -> tuple[int, int]:
+        """Build Asymmetric `EP=2` NVFP4 3D banks across BOTH Blackwell GPUs (`[0..sec_experts)` on `sec_device`,
+        `[sec_experts..num_experts)` on `pri_device`) so every layer executes concurrently across both GPUs!
+        """
+        self.release_gpu_nvfp4_eval_cache()
+        sec_cnt = max(0, min(self.num_experts, int(sec_experts)))
+        if sec_cnt <= 0 or sec_cnt >= self.num_experts or pri_device == sec_device:
+            tgt = sec_device if sec_cnt >= self.num_experts else pri_device
+            b = self.build_gpu_nvfp4_eval_cache(tgt)
+            return (0, b) if tgt == sec_device else (b, 0)
+        self.ep2_sec_bank, sec_bytes = self._pack_expert_range_nvfp4(0, sec_cnt, sec_device)
+        self.gpu_nvfp4_3d_bank, pri_bytes = self._pack_expert_range_nvfp4(sec_cnt, self.num_experts, pri_device)
+        self.ep2_sec_device = sec_device
+        self.ep2_sec_count = sec_cnt
+        return pri_bytes, sec_bytes
 
     def release_gpu_nvfp4_eval_cache(self) -> None:
         self.gpu_nvfp4_3d_bank.clear()
+        self.ep2_sec_bank.clear()
+        self.ep2_sec_device = None
+        self.ep2_sec_count = 0
 
-    def _gather_3d_eval_weights(self, idx_1d: torch.Tensor, proj: str, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        bank = self.gpu_nvfp4_3d_bank.get(proj)
+    def _gather_3d_eval_weights(
+        self,
+        idx_1d: torch.Tensor,
+        proj: str,
+        device: torch.device,
+        dtype: torch.dtype,
+        *,
+        bank_override: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor:
+        bank = (bank_override if bank_override is not None else self.gpu_nvfp4_3d_bank).get(proj)
         if bank is not None:
             u8_3d, ws_3d, ws2_3d = bank
             return unpack_modelopt_nvfp4_3d_gathered(
@@ -561,7 +604,7 @@ class SplitMemoryMoEExpertModule(nn.Module):
         )
 
         if cnt == 0:
-            self._pending_3d_sq_norm[proj_kind] = dw_gpu.detach().float().square().sum()
+            self._pending_3d_sq_norm[proj_kind] = torch.linalg.vector_norm(dw_gpu.detach(), dtype=torch.float32).square()
             if opt_stream is not None and buf.is_pinned():
                 # Per-GPU 2-slot D2H event ring: overlaps PCIe D2H with GPU backward while capping in-flight `dw_gpu` to <=2 layers!
                 if hasattr(self.prefetcher, "d2h_ring_for"):
@@ -588,19 +631,25 @@ class SplitMemoryMoEExpertModule(nn.Module):
         else:
             if opt_stream is not None:
                 torch.cuda.current_stream(dev).wait_stream(opt_stream)
-            dw_acc_f32 = buf.to(device=dev, dtype=torch.float32, non_blocking=buf.is_pinned()) + dw_gpu.detach().float()
-            self._pending_3d_sq_norm[proj_kind] = dw_acc_f32.square().sum()
+            sq_acc = torch.zeros((), dtype=torch.float32, device=dev)
+            dw_save = torch.empty_like(dw_gpu)
+            step_e = max(1, min(16, dw_gpu.shape[0]))
+            for e0 in range(0, dw_gpu.shape[0], step_e):
+                e1 = min(dw_gpu.shape[0], e0 + step_e)
+                sub_f32 = buf[e0:e1].to(device=dev, dtype=torch.float32, non_blocking=buf.is_pinned()) + dw_gpu.detach()[e0:e1].float()
+                sq_acc = sq_acc + sub_f32.square().sum()
+                dw_save[e0:e1] = sub_f32.to(buf.dtype)
+                del sub_f32
+            self._pending_3d_sq_norm[proj_kind] = sq_acc
             if opt_stream is not None and buf.is_pinned():
-                dw_save = dw_acc_f32.to(buf.dtype)
-                del dw_acc_f32
                 opt_stream.wait_stream(torch.cuda.current_stream(dev))
                 with torch.cuda.stream(opt_stream):
                     buf.copy_(dw_save, non_blocking=True)
                 dw_save.record_stream(opt_stream)
                 del dw_save
             else:
-                buf.copy_(dw_acc_f32.to(buf.dtype))
-                del dw_acc_f32
+                buf.copy_(dw_save)
+                del dw_save
         self._pending_3d_count[proj_kind] = cnt + 1
 
     def zero_pending_grads(self) -> None:
@@ -643,6 +692,9 @@ class SplitMemoryMoEExpertModule(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         orig_dev = hidden_flat.device
+        # In eval mode with Asymmetric `EP=2`, keep entry on `orig_dev` so BOTH GPUs launch concurrently!
+        if not (self.training and torch.is_grad_enabled()) and self.ep2_sec_bank and self.ep2_sec_device is not None:
+            return self._forward_ep2_eval(hidden_flat, top_k_indices, top_k_weights)
         target_dev = self.expert_compute_device
         if target_dev is not None and target_dev.type == "cuda" and orig_dev != target_dev:
             from .turbo_engine import cross_gpu_async_dma
@@ -658,6 +710,162 @@ class SplitMemoryMoEExpertModule(nn.Module):
                 return self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
         return self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
 
+    @torch.no_grad()
+    def _eval_shard_forward(
+        self,
+        x: torch.Tensor,
+        top_k_indices: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        *,
+        bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        e_start: int,
+        e_count: int,
+    ) -> torch.Tensor:
+        """100% Zero-CPU-Sync NVFP4/MXFP8 MoE shard evaluator (`0` `.tolist()`, `0` dynamic `torch.where`!).
+        - `1 <= B <= 24`: static-shape sequential-projection `cuBLAS bmm` (clamped out-of-shard slots hit 48MB/32MB L2 cache!).
+        - `B > 24`: SM120 `MXFP8` (`UE8M0` block-32) or BF16 Triton Grouped-GEMM with out-of-shard dummy-bucket skip!
+        """
+        b_sz, d_hid = x.shape
+        if b_sz == 0 or e_count <= 0:
+            return torch.zeros_like(x)
+        dev, dt = x.device, x.dtype
+        k_top = top_k_indices.shape[1]
+
+        if b_sz <= 32:
+            if dev.type == "cuda" and "gate_proj" in bank:
+                from .turbo_engine import HAS_TRITON, fused_nvfp4_eval_moe_decode
+
+                if HAS_TRITON:
+                    return fused_nvfp4_eval_moe_decode(
+                        x, top_k_indices, top_k_weights, bank=bank, e_start=e_start, e_count=e_count
+                    )
+            flat_local = top_k_indices.reshape(-1) - e_start
+            valid = (flat_local >= 0) & (flat_local < e_count)
+            safe_idx = flat_local.clamp(0, e_count - 1).long()
+            x_rep = x.unsqueeze(1).expand(b_sz, k_top, d_hid).reshape(b_sz * k_top, 1, d_hid)
+
+            wg = self._gather_3d_eval_weights(safe_idx, "gate_proj", dev, dt, bank_override=bank)
+            g_pre = torch.bmm(x_rep, wg.transpose(1, 2))
+            del wg
+
+            wu = self._gather_3d_eval_weights(safe_idx, "up_proj", dev, dt, bank_override=bank)
+            u_pre = torch.bmm(x_rep, wu.transpose(1, 2))
+            del wu, x_rep
+
+            act = F.gelu(g_pre, approximate="tanh") * u_pre
+            del g_pre, u_pre
+
+            wd = self._gather_3d_eval_weights(safe_idx, "down_proj", dev, dt, bank_override=bank)
+            y_s = torch.bmm(act, wd.transpose(1, 2)).view(b_sz, k_top, d_hid)
+            del wd, act
+
+            rw_raw = top_k_weights.to(dt)
+            rw = torch.where(valid.view(b_sz, k_top), rw_raw, torch.zeros_like(rw_raw)).unsqueeze(-1)
+            return (y_s * rw).sum(dim=1).to(dt)
+
+        from .turbo_engine import (
+            HAS_TRITON,
+            _cuda_supports_sm120_mxfp8,
+            build_grouped_tile_metadata,
+            fused_quantize_mxfp8_2d,
+            grouped_linear_mxfp8_nt,
+            grouped_linear_nt,
+        )
+
+        flat_local_i32 = (top_k_indices.reshape(-1) - e_start).to(torch.int32)
+        valid_flat = (flat_local_i32 >= 0) & (flat_local_i32 < e_count)
+        bucket = torch.where(valid_flat, flat_local_i32, torch.full_like(flat_local_i32, e_count))
+        perm = torch.argsort(bucket, stable=False)
+        token_idx = perm // k_top
+        x_perm = x.index_select(0, token_idx).contiguous()
+        offs = torch.bincount(bucket, minlength=e_count + 1)[:e_count].cumsum(0).to(torch.int32)
+        all_e = torch.arange(e_count, device=dev, dtype=torch.long)
+
+        if dev.type == "cuda" and _cuda_supports_sm120_mxfp8(dev) and e_count >= 16:
+            wg = self._gather_3d_eval_weights(all_e, "gate_proj", dev, dt, bank_override=bank)
+            wu = self._gather_3d_eval_weights(all_e, "up_proj", dev, dt, bank_override=bank)
+            w_gu = torch.cat([wg, wu], dim=1)
+            del wg, wu
+            _, r_gu, c_gu = w_gu.shape
+            w_gu_mx, ws_gu_mx = fused_quantize_mxfp8_2d(w_gu.reshape(e_count * r_gu, c_gu))
+            del w_gu
+            w_gu_mx = w_gu_mx.view(e_count, r_gu, c_gu)
+            ws_gu_mx = ws_gu_mx.view(e_count, r_gu, c_gu // 32)
+            t_meta_64 = build_grouped_tile_metadata(offs, x_perm.shape[0], block_m=64)
+            g_pre, u_pre = grouped_linear_mxfp8_nt(
+                x_perm, w_gu_mx, ws_gu_mx, offs, out_dtype=dt, tile_meta_64=t_meta_64
+            ).chunk(2, dim=-1)
+            del w_gu_mx, ws_gu_mx, x_perm
+            act = F.gelu(g_pre, approximate="tanh") * u_pre
+            del g_pre, u_pre
+
+            w_dn = self._gather_3d_eval_weights(all_e, "down_proj", dev, dt, bank_override=bank)
+            _, r_dn, c_dn = w_dn.shape
+            w_dn_mx, ws_dn_mx = fused_quantize_mxfp8_2d(w_dn.reshape(e_count * r_dn, c_dn))
+            del w_dn
+            w_dn_mx = w_dn_mx.view(e_count, r_dn, c_dn)
+            ws_dn_mx = ws_dn_mx.view(e_count, r_dn, c_dn // 32)
+            y_perm = grouped_linear_mxfp8_nt(
+                act, w_dn_mx, ws_dn_mx, offs, out_dtype=dt, tile_meta_64=t_meta_64
+            )
+            del w_dn_mx, ws_dn_mx, act
+        else:
+            t_meta = build_grouped_tile_metadata(offs, x_perm.shape[0], block_m=64) if (HAS_TRITON and x_perm.is_cuda) else None
+            wg = self._gather_3d_eval_weights(all_e, "gate_proj", dev, dt, bank_override=bank)
+            wu = self._gather_3d_eval_weights(all_e, "up_proj", dev, dt, bank_override=bank)
+            w_gu = torch.cat([wg, wu], dim=1)
+            del wg, wu
+            g_pre, u_pre = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=t_meta).chunk(2, dim=-1)
+            del w_gu, x_perm
+            act = F.gelu(g_pre, approximate="tanh") * u_pre
+            del g_pre, u_pre
+            w_dn = self._gather_3d_eval_weights(all_e, "down_proj", dev, dt, bank_override=bank)
+            y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=t_meta)
+            del w_dn, act
+
+        valid_perm = valid_flat.index_select(0, perm).unsqueeze(-1)
+        y_clean = torch.where(valid_perm, y_perm, torch.zeros_like(y_perm))
+        rw = top_k_weights.reshape(-1).index_select(0, perm).to(dt).unsqueeze(-1)
+        out = torch.zeros_like(x)
+        out.index_add_(0, token_idx, (y_clean * rw).to(dt))
+        return out
+
+    @torch.no_grad()
+    def _forward_ep2_eval(
+        self,
+        hidden_flat: torch.Tensor,
+        top_k_indices: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Simultaneous Dual-Blackwell `EP=2` MoE forward:
+        1. Enqueues async pinned/BAR1 DMA of inputs onto `sec_dev` (`RTX 5070 Ti`, `896 GB/s`) & launches experts `[0..E_sec)`.
+        2. Immediately launches experts `[E_sec..E)` on `pri_dev` (`RTX PRO 4000`, `612 GB/s`) concurrently!
+        3. Async-DMAs `out_sec` back and fuses `out_pri + out_sec` (`0` CPU syncs, `~1,508 GB/s` peak combined GDDR7!).
+        """
+        from .turbo_engine import cross_gpu_async_dma
+
+        pri_dev = hidden_flat.device
+        sec_dev = self.ep2_sec_device
+        assert sec_dev is not None
+        e_sec = self.ep2_sec_count
+        e_pri = self.num_experts - e_sec
+
+        x_sec = cross_gpu_async_dma(hidden_flat, sec_dev)
+        idx_sec = cross_gpu_async_dma(top_k_indices, sec_dev)
+        w_sec = cross_gpu_async_dma(top_k_weights, sec_dev)
+
+        with torch.cuda.device(sec_dev):
+            out_sec = self._eval_shard_forward(
+                x_sec, idx_sec, w_sec, bank=self.ep2_sec_bank, e_start=0, e_count=e_sec
+            )
+
+        with torch.cuda.device(pri_dev) if pri_dev.type == "cuda" else torch.enable_grad():
+            out_pri = self._eval_shard_forward(
+                hidden_flat, top_k_indices, top_k_weights, bank=self.gpu_nvfp4_3d_bank, e_start=e_sec, e_count=e_pri
+            )
+
+        return out_pri + cross_gpu_async_dma(out_sec, pri_dev)
+
     def _forward_routed_impl(
         self,
         hidden_flat: torch.Tensor,
@@ -666,6 +874,10 @@ class SplitMemoryMoEExpertModule(nn.Module):
     ) -> torch.Tensor:
         if not (self.training and torch.is_grad_enabled()):
             dev, dt = hidden_flat.device, hidden_flat.dtype
+            if self.gpu_nvfp4_3d_bank:
+                return self._eval_shard_forward(
+                    hidden_flat, top_k_indices, top_k_weights, bank=self.gpu_nvfp4_3d_bank, e_start=0, e_count=self.num_experts
+                )
             if hidden_flat.shape[0] == 1:
                 with torch.no_grad():
                     idx_1d = top_k_indices[0].long()
@@ -677,7 +889,7 @@ class SplitMemoryMoEExpertModule(nn.Module):
                     y_s = torch.bmm(act, wd_s.transpose(1, 2)).squeeze(1)
                     rw = top_k_weights[0].to(dt).unsqueeze(-1)
                     return (y_s * rw).sum(dim=0, keepdim=True).to(dt)
-            if not self.gpu_nvfp4_3d_bank and self.contiguous_bank is not None and self.prefetcher is not None:
+            if self.contiguous_bank is not None and self.prefetcher is not None:
                 from .turbo_engine import build_grouped_tile_metadata, fused_master_to_nvfp4_ste_3d, grouped_linear_nt, HAS_TRITON
 
                 with torch.no_grad():
@@ -703,53 +915,6 @@ class SplitMemoryMoEExpertModule(nn.Module):
                     out = torch.zeros_like(hidden_flat)
                     out.index_add_(0, token_idx, (y_perm * rw).to(dt))
                     return out
-
-            if (
-                hidden_flat.shape[0] >= 64
-                and self.gpu_nvfp4_3d_bank
-                and dev.type == "cuda"
-                and self.num_experts >= 32
-            ):
-                from .turbo_engine import _cuda_supports_sm120_mxfp8, fused_quantize_mxfp8_2d, grouped_linear_mxfp8_nt
-
-                if _cuda_supports_sm120_mxfp8(dev):
-                    with torch.no_grad():
-                        all_e = torch.arange(self.num_experts, device=dev, dtype=torch.long)
-                        wg = self._gather_3d_eval_weights(all_e, "gate_proj", dev, dt)
-                        wu = self._gather_3d_eval_weights(all_e, "up_proj", dev, dt)
-                        w_gu = torch.cat([wg, wu], dim=1)
-                        del wg, wu
-                        e_cnt, r_gu, c_gu = w_gu.shape
-                        w_gu_mx, ws_gu_mx = fused_quantize_mxfp8_2d(w_gu.reshape(e_cnt * r_gu, c_gu))
-                        del w_gu
-                        w_gu_mx = w_gu_mx.view(e_cnt, r_gu, c_gu)
-                        ws_gu_mx = ws_gu_mx.view(e_cnt, r_gu, c_gu // 32)
-
-                        top_k = top_k_indices.shape[1]
-                        flat_exp = top_k_indices.reshape(-1).clamp(0, self.num_experts - 1).to(torch.int32)
-                        perm = torch.argsort(flat_exp, stable=False)
-                        token_idx = perm // top_k
-                        x_perm = hidden_flat.index_select(0, token_idx).contiguous()
-                        offs = torch.bincount(flat_exp, minlength=self.num_experts).cumsum(0).to(torch.int32)
-
-                        g_pre, u_pre = grouped_linear_mxfp8_nt(x_perm, w_gu_mx, ws_gu_mx, offs, out_dtype=dt).chunk(2, dim=-1)
-                        del w_gu_mx, ws_gu_mx, x_perm
-                        act = F.gelu(g_pre, approximate="tanh") * u_pre
-                        del g_pre, u_pre
-
-                        w_dn = self._gather_3d_eval_weights(all_e, "down_proj", dev, dt)
-                        _, r_dn, c_dn = w_dn.shape
-                        w_dn_mx, ws_dn_mx = fused_quantize_mxfp8_2d(w_dn.reshape(e_cnt * r_dn, c_dn))
-                        del w_dn
-                        w_dn_mx = w_dn_mx.view(e_cnt, r_dn, c_dn)
-                        ws_dn_mx = ws_dn_mx.view(e_cnt, r_dn, c_dn // 32)
-                        y_perm = grouped_linear_mxfp8_nt(act, w_dn_mx, ws_dn_mx, offs, out_dtype=dt)
-                        del w_dn_mx, ws_dn_mx, act
-
-                        rw = top_k_weights.reshape(-1).index_select(0, perm).to(dt).unsqueeze(-1)
-                        out = torch.zeros_like(hidden_flat)
-                        out.index_add_(0, token_idx, (y_perm * rw).to(dt))
-                        return out
 
             out = torch.zeros_like(hidden_flat)
             with torch.no_grad():

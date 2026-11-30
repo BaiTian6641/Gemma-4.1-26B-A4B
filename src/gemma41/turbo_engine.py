@@ -98,23 +98,46 @@ def _cuda_supports_sm120_mxfp8(dev: torch.device) -> bool:
     return cc_maj >= 10
 
 
+class _UnidirectionalPinnedRing:
+    """Dedicated single-direction (`src_idx -> dst_idx`) pinned DMA ring with stream-ordered allocator safety."""
+
+    def __init__(self, src_idx: int, dst_idx: int, bulk_slots: int, bulk_bytes: int, small_slots: int, small_bytes: int) -> None:
+        self.bulk_bytes = bulk_bytes
+        self.small_bytes = small_bytes
+        self.bulk_pinned = torch.empty((bulk_slots, bulk_bytes), dtype=torch.uint8, pin_memory=True)
+        self.small_pinned = torch.empty((small_slots, small_bytes), dtype=torch.uint8, pin_memory=True)
+        self.d2h = torch.cuda.Stream(device=f"cuda:{src_idx}")
+        with torch.cuda.device(src_idx):
+            b_src = [torch.cuda.Event() for _ in range(bulk_slots)]
+            b_mid = [torch.cuda.Event() for _ in range(bulk_slots)]
+            s_src = [torch.cuda.Event() for _ in range(small_slots)]
+            s_mid = [torch.cuda.Event() for _ in range(small_slots)]
+        with torch.cuda.device(dst_idx):
+            b_done = [torch.cuda.Event() for _ in range(bulk_slots)]
+            s_done = [torch.cuda.Event() for _ in range(small_slots)]
+        self.bulk_events = list(zip(b_src, b_mid, b_done))
+        self.small_events = list(zip(s_src, s_mid, s_done))
+        self.bulk_used = [False] * bulk_slots
+        self.small_used = [False] * small_slots
+        self.bulk_cur = 0
+        self.small_cur = 0
+
+
 class CrossGpuPinnedDmaBridge:
-    """Zero-CPU-Sync Cross-GPU Transport:
+    """Zero-CPU-Sync Hazard-Free Full-Duplex Cross-GPU Transport:
     - Uses direct PCIe BAR1 P2P (`can_device_access_peer`) automatically whenever enabled in BIOS/driver.
-    - Otherwise uses a persistent 2-slot `pin_memory` DDR5 ring chained via hardware `cudaStreamWaitEvent`
-      (`d2h_stream -> Event -> h2d_stream`), eliminating pageable staging allocations and CPU sync stalls.
+    - Otherwise uses per-direction (`0->1` and `1->0`) full-duplex `pin_memory` DDR5 rings (`d2h -> ev_mid -> dst_cur`),
+      preserving strict `CUDACachingAllocator` stream ordering on `dst_dev` (`0` races, `0` CPU syncs!).
     """
 
-    def __init__(self, max_elements: int = 16384 * 2816) -> None:
-        self.max_bytes = max_elements * 2
-        self._pinned: torch.Tensor | None = None
-        self._d2h: dict[int, torch.cuda.Stream] = {}
-        self._h2d: dict[int, torch.cuda.Stream] = {}
-        self._ev_src: dict[int, torch.cuda.Event] = {}
-        self._ev_mid: dict[int, torch.cuda.Event] = {}
-        self._ev_dst: dict[int, torch.cuda.Event] = {}
+    _NUM_BULK_SLOTS = 3
+    _NUM_SMALL_SLOTS = 8
+    _SMALL_SLOT_BYTES = 2 * 1024 * 1024
+
+    def __init__(self, max_elements: int = 32768 * 2816) -> None:
+        self.bulk_slot_bytes = max(64 * 1024 * 1024, (max_elements * 2) // 2)
+        self._rings: dict[tuple[int, int], _UnidirectionalPinnedRing] = {}
         self._p2p_checked: dict[tuple[int, int], bool] = {}
-        self._slot = 0
 
     def _can_p2p(self, s_idx: int, d_idx: int) -> bool:
         key = (s_idx, d_idx)
@@ -123,6 +146,16 @@ class CrossGpuPinnedDmaBridge:
         ok = bool(torch.cuda.can_device_access_peer(d_idx, s_idx) and torch.cuda.can_device_access_peer(s_idx, d_idx))
         self._p2p_checked[key] = ok
         return ok
+
+    def _get_ring(self, s_idx: int, d_idx: int) -> _UnidirectionalPinnedRing:
+        key = (s_idx, d_idx)
+        ring = self._rings.get(key)
+        if ring is None:
+            ring = _UnidirectionalPinnedRing(
+                s_idx, d_idx, self._NUM_BULK_SLOTS, self.bulk_slot_bytes, self._NUM_SMALL_SLOTS, self._SMALL_SLOT_BYTES
+            )
+            self._rings[key] = ring
+        return ring
 
     def transfer_no_grad(self, tensor: torch.Tensor, dst_dev: torch.device) -> torch.Tensor:
         src_dev = tensor.device
@@ -137,42 +170,45 @@ class CrossGpuPinnedDmaBridge:
 
         t_c = tensor if tensor.is_contiguous() else tensor.contiguous()
         nbytes = t_c.numel() * t_c.element_size()
-        if nbytes > self.max_bytes:
+        if nbytes == 0:
+            return torch.empty_like(t_c, device=dst_dev)
+        if nbytes > self.bulk_slot_bytes:
             return t_c.to(dst_dev, non_blocking=True)
 
-        if self._pinned is None:
-            self._pinned = torch.empty((2, self.max_bytes), dtype=torch.uint8, pin_memory=True)
-        for g_i in (s_idx, d_idx):
-            if g_i not in self._d2h:
-                self._d2h[g_i] = torch.cuda.Stream(device=f"cuda:{g_i}")
-                self._h2d[g_i] = torch.cuda.Stream(device=f"cuda:{g_i}")
-                self._ev_src[g_i] = torch.cuda.Event()
-                self._ev_mid[g_i] = torch.cuda.Event()
-                self._ev_dst[g_i] = torch.cuda.Event()
+        ring = self._get_ring(s_idx, d_idx)
+        if nbytes <= ring.small_bytes:
+            slot = ring.small_cur % len(ring.small_used)
+            ring.small_cur += 1
+            pin_buf = ring.small_pinned[slot, :nbytes]
+            ev_src, ev_mid, ev_done = ring.small_events[slot]
+            was_used = ring.small_used[slot]
+            ring.small_used[slot] = True
+        else:
+            slot = ring.bulk_cur % len(ring.bulk_used)
+            ring.bulk_cur += 1
+            pin_buf = ring.bulk_pinned[slot, :nbytes]
+            ev_src, ev_mid, ev_done = ring.bulk_events[slot]
+            was_used = ring.bulk_used[slot]
+            ring.bulk_used[slot] = True
 
-        slot = self._slot & 1
-        self._slot += 1
-        pin_view = self._pinned[slot, :nbytes].view(t_c.dtype).view(t_c.shape)
-        out = torch.empty_like(t_c, device=dst_dev)
-
+        pin_view = pin_buf.view(t_c.dtype).view(t_c.shape)
         src_cur = torch.cuda.current_stream(src_dev)
         dst_cur = torch.cuda.current_stream(dst_dev)
-        d2h = self._d2h[s_idx]
-        h2d = self._h2d[d_idx]
 
-        self._ev_src[s_idx].record(src_cur)
-        d2h.wait_event(self._ev_src[s_idx])
-        with torch.cuda.stream(d2h):
+        ev_src.record(src_cur)
+        ring.d2h.wait_event(ev_src)
+        if was_used:
+            ring.d2h.wait_event(ev_done)
+        with torch.cuda.stream(ring.d2h):
             pin_view.copy_(t_c, non_blocking=True)
-            self._ev_mid[s_idx].record(d2h)
+            ev_mid.record(ring.d2h)
+        t_c.record_stream(ring.d2h)
 
-        h2d.wait_event(self._ev_mid[s_idx])
-        with torch.cuda.stream(h2d):
+        with torch.cuda.device(d_idx):
+            dst_cur.wait_event(ev_mid)
+            out = torch.empty_like(t_c, device=dst_dev)
             out.copy_(pin_view, non_blocking=True)
-            self._ev_dst[d_idx].record(h2d)
-
-        dst_cur.wait_event(self._ev_dst[d_idx])
-        t_c.record_stream(d2h)
+            ev_done.record(dst_cur)
         return out
 
 
@@ -583,6 +619,149 @@ if HAS_TRITON:
         tl.store(act_row + c_offs, act_val, mask=c_mask)
 
     @triton.jit
+    def _decode_e2m1_nib_f32(nib):
+        mag = nib & 7
+        exp_b = mag >> 1
+        mant_b = (mag & 1).to(tl.float32)
+        scale_2 = (1 << tl.maximum(exp_b - 1, 0)).to(tl.float32)
+        abs_v = tl.where(exp_b == 0, 0.5 * mant_b, (1.0 + 0.5 * mant_b) * scale_2)
+        return tl.where((nib & 8) != 0, -abs_v, abs_v)
+
+    @triton.jit
+    def _fused_nvfp4_indexed_geglu_3d_kernel(
+        x_ptr,          # [B, D_hid]
+        gu8_ptr,        # [E, I, D_hid // 2]
+        gws_ptr,        # [E, I, D_hid // 16]
+        gws2_ptr,       # [E, 1, 1]
+        uu8_ptr,        # [E, I, D_hid // 2]
+        uws_ptr,        # [E, I, D_hid // 16]
+        uws2_ptr,       # [E, 1, 1]
+        idx_ptr,        # [M] local expert index (`top_k_indices.reshape(-1) - e_start`, unclamped)
+        act_ptr,        # [M, I]
+        num_e,
+        inter_dim,
+        half_k,
+        n_groups,
+        k_top,
+        stride_xb,
+        stride_u8_e,
+        stride_u8_n,
+        stride_ws_e,
+        stride_ws_n,
+        stride_actm,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < inter_dim
+
+        e_loc = tl.load(idx_ptr + pid_m)
+        if (e_loc < 0) | (e_loc >= num_e):
+            tl.store(act_ptr + pid_m.to(tl.int64) * stride_actm + n_offs, 0.0, mask=n_mask)
+            return
+
+        b_id = pid_m // k_top
+        x_row = x_ptr + b_id.to(tl.int64) * stride_xb
+        e64 = e_loc.to(tl.int64)
+        gu8_base = gu8_ptr + e64 * stride_u8_e + n_offs[:, None] * stride_u8_n
+        uu8_base = uu8_ptr + e64 * stride_u8_e + n_offs[:, None] * stride_u8_n
+        gws_base = gws_ptr + e64 * stride_ws_e + n_offs[:, None] * stride_ws_n
+        uws_base = uws_ptr + e64 * stride_ws_e + n_offs[:, None] * stride_ws_n
+
+        g_ws2 = tl.load(gws2_ptr + e64).to(tl.float32)
+        u_ws2 = tl.load(uws2_ptr + e64).to(tl.float32)
+
+        acc_g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        for hk0 in range(0, half_k, 64):
+            hk_offs = hk0 + tl.arange(0, 64)
+            hk_mask = hk_offs < half_k
+            g_offs = (hk0 // 8) + tl.arange(0, 8)
+            g_mask = g_offs < n_groups
+
+            xe = tl.load(x_row + hk_offs * 2, mask=hk_mask, other=0.0).to(tl.float32)
+            xo = tl.load(x_row + hk_offs * 2 + 1, mask=hk_mask, other=0.0).to(tl.float32)
+
+            p_g = tl.load(gu8_base + hk_offs[None, :], mask=n_mask[:, None] & hk_mask[None, :], other=0).to(tl.int32)
+            ge = _decode_e2m1_nib_f32(p_g & 15)
+            go = _decode_e2m1_nib_f32((p_g >> 4) & 15)
+            prod_g = tl.reshape(ge * xe[None, :] + go * xo[None, :], (BLOCK_N, 8, 8))
+            s_g = tl.load(gws_base + g_offs[None, :], mask=n_mask[:, None] & g_mask[None, :], other=0.0).to(tl.float32) * g_ws2
+            acc_g += tl.sum(tl.sum(prod_g, axis=2) * s_g, axis=1)
+
+            p_u = tl.load(uu8_base + hk_offs[None, :], mask=n_mask[:, None] & hk_mask[None, :], other=0).to(tl.int32)
+            ue = _decode_e2m1_nib_f32(p_u & 15)
+            uo = _decode_e2m1_nib_f32((p_u >> 4) & 15)
+            prod_u = tl.reshape(ue * xe[None, :] + uo * xo[None, :], (BLOCK_N, 8, 8))
+            s_u = tl.load(uws_base + g_offs[None, :], mask=n_mask[:, None] & g_mask[None, :], other=0.0).to(tl.float32) * u_ws2
+            acc_u += tl.sum(tl.sum(prod_u, axis=2) * s_u, axis=1)
+
+        z = 0.7978845608028654 * (acc_g + 0.044715 * acc_g * acc_g * acc_g)
+        zc = tl.clamp(z, -15.0, 15.0)
+        th = 2.0 / (1.0 + tl.exp(-2.0 * zc)) - 1.0
+        act_val = (0.5 * acc_g * (1.0 + th) * acc_u).to(act_ptr.dtype.element_ty)
+        tl.store(act_ptr + pid_m.to(tl.int64) * stride_actm + n_offs, act_val, mask=n_mask)
+
+    @triton.jit
+    def _fused_nvfp4_indexed_down_3d_kernel(
+        act_ptr,        # [M, I]
+        du8_ptr,        # [E, D_hid, I // 2]
+        dws_ptr,        # [E, D_hid, I // 16]
+        dws2_ptr,       # [E, 1, 1]
+        idx_ptr,        # [M]
+        rw_ptr,         # [M]
+        y_ptr,          # [M, D_hid]
+        num_e,
+        d_hid,
+        half_k,
+        n_groups,
+        stride_actm,
+        stride_u8_e,
+        stride_u8_n,
+        stride_ws_e,
+        stride_ws_n,
+        stride_ym,
+        BLOCK_N: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = n_offs < d_hid
+
+        e_loc = tl.load(idx_ptr + pid_m)
+        if (e_loc < 0) | (e_loc >= num_e):
+            tl.store(y_ptr + pid_m.to(tl.int64) * stride_ym + n_offs, 0.0, mask=n_mask)
+            return
+
+        act_row = act_ptr + pid_m.to(tl.int64) * stride_actm
+        e64 = e_loc.to(tl.int64)
+        du8_base = du8_ptr + e64 * stride_u8_e + n_offs[:, None] * stride_u8_n
+        dws_base = dws_ptr + e64 * stride_ws_e + n_offs[:, None] * stride_ws_n
+        d_ws2 = tl.load(dws2_ptr + e64).to(tl.float32)
+        rw = tl.load(rw_ptr + pid_m).to(tl.float32)
+
+        acc_d = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for hk0 in range(0, half_k, 64):
+            hk_offs = hk0 + tl.arange(0, 64)
+            hk_mask = hk_offs < half_k
+            g_offs = (hk0 // 8) + tl.arange(0, 8)
+            g_mask = g_offs < n_groups
+
+            ae = tl.load(act_row + hk_offs * 2, mask=hk_mask, other=0.0).to(tl.float32)
+            ao = tl.load(act_row + hk_offs * 2 + 1, mask=hk_mask, other=0.0).to(tl.float32)
+
+            p_d = tl.load(du8_base + hk_offs[None, :], mask=n_mask[:, None] & hk_mask[None, :], other=0).to(tl.int32)
+            de = _decode_e2m1_nib_f32(p_d & 15)
+            do = _decode_e2m1_nib_f32((p_d >> 4) & 15)
+            prod_d = tl.reshape(de * ae[None, :] + do * ao[None, :], (BLOCK_N, 8, 8))
+            s_d = tl.load(dws_base + g_offs[None, :], mask=n_mask[:, None] & g_mask[None, :], other=0.0).to(tl.float32) * d_ws2
+            acc_d += tl.sum(tl.sum(prod_d, axis=2) * s_d, axis=1)
+
+        tl.store(y_ptr + pid_m.to(tl.int64) * stride_ym + n_offs, (acc_d * rw).to(y_ptr.dtype.element_ty), mask=n_mask)
+
+    @triton.jit
     def _fused_geglu_bwd_scaled_kernel(
         gu_ptr,      # [M, 2 * I]
         gow_ptr,     # [M, I]
@@ -659,6 +838,72 @@ def fused_geglu_bwd_scaled(gu_perm: torch.Tensor, go_w: torch.Tensor, rw_f: torc
     d_gate = (d_act_f * u_pre.float() * dgelu_g).to(dt)
     d_up = (d_act_f * gelu_g).to(dt)
     return torch.cat((d_gate, d_up), dim=-1).contiguous()
+
+
+def fused_nvfp4_eval_moe_decode(
+    x: torch.Tensor,
+    top_k_indices: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    *,
+    bank: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    e_start: int,
+    e_count: int,
+) -> torch.Tensor:
+    """2-Kernel In-Register NVFP4 MoE Decode (`0` `index_select`, `0` unpacked BF16 weight writes, `19x` less DRAM!)."""
+    b_sz, d_hid = x.shape
+    k_top = top_k_indices.shape[1]
+    m_tot = b_sz * k_top
+    dev, dt = x.device, x.dtype
+    x_c = x if x.is_contiguous() else x.contiguous()
+    local_idx = (top_k_indices.reshape(-1) - e_start).to(torch.int32).contiguous()
+    rw_flat = top_k_weights.reshape(-1).contiguous()
+
+    gu8, gws, gws2 = bank["gate_proj"]
+    uu8, uws, uws2 = bank["up_proj"]
+    du8, dws, dws2 = bank["down_proj"]
+    inter_dim = int(gu8.shape[1])
+
+    act = torch.empty((m_tot, inter_dim), dtype=dt, device=dev)
+    y_slots = torch.empty((m_tot, d_hid), dtype=dt, device=dev)
+    block_n = 64
+
+    with torch.cuda.device(dev):
+        _fused_nvfp4_indexed_geglu_3d_kernel[(m_tot, triton.cdiv(inter_dim, block_n))](
+            x_c,
+            gu8, gws, gws2,
+            uu8, uws, uws2,
+            local_idx,
+            act,
+            e_count,
+            inter_dim,
+            d_hid // 2,
+            d_hid // 16,
+            k_top,
+            x_c.stride(0),
+            gu8.stride(0), gu8.stride(1),
+            gws.stride(0), gws.stride(1),
+            act.stride(0),
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        _fused_nvfp4_indexed_down_3d_kernel[(m_tot, triton.cdiv(d_hid, block_n))](
+            act,
+            du8, dws, dws2,
+            local_idx,
+            rw_flat,
+            y_slots,
+            e_count,
+            d_hid,
+            inter_dim // 2,
+            inter_dim // 16,
+            act.stride(0),
+            du8.stride(0), du8.stride(1),
+            dws.stride(0), dws.stride(1),
+            y_slots.stride(0),
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+    return y_slots.view(b_sz, k_top, d_hid).sum(dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -918,8 +1163,8 @@ def grouped_linear_mxfp8_nt(
     _, vram_gib, _, _ = _get_cuda_arch_profile(dev)
     block_k = 128 if (k_in % 128 == 0) else 64
     if 20.0 <= vram_gib < 45.0 and n_tok >= 2048:
-        # 70W RTX PRO 4000 Blackwell SFF profile: maximize X-tile register reuse per GDDR7 byte!
-        block_m, block_n, n_warps, n_stages = 128, 128, 8, 3
+        # 70W RTX PRO 4000 Blackwell SFF silicon-tuned winner: `BM=128, BN=256, BK=64, W=8, S=3`!
+        block_m, block_n, block_k, n_warps, n_stages = 128, 256, 64, 8, 3
         t_exp, t_start, t_end = build_grouped_tile_metadata(offs_i32, n_tok, block_m=128)
     else:
         # 300W RTX 5070 Ti / general SM120 profile: 4-warp high SM occupancy!
@@ -1359,6 +1604,25 @@ class DoubleBufferedPCIePrefetcher:
                 }
             )
 
+    def _slot_idx_for_layer(self, layer_idx: int) -> int:
+        if not hasattr(self, "_cpu_slot_map"):
+            self._cpu_slot_map: dict[int, int] = {}
+            c_ord = 0
+            for idx, b in enumerate(self.banks):
+                if not b.gu_q_fp8.is_cuda:
+                    self._cpu_slot_map[idx] = c_ord & 1
+                    c_ord += 1
+        return self._cpu_slot_map.get(layer_idx, layer_idx & 1)
+
+    def _find_next_cpu_layer(self, start_idx: int, step_dir: int) -> int | None:
+        idx = start_idx
+        n_b = len(self.banks)
+        while 0 <= idx < n_b:
+            if not self.banks[idx].gu_q_fp8.is_cuda:
+                return idx
+            idx += step_dir
+        return None
+
     def prefetch_async(self, layer_idx: int) -> None:
         if not self.enabled or layer_idx < 0 or layer_idx >= len(self.banks):
             return
@@ -1366,7 +1630,7 @@ class DoubleBufferedPCIePrefetcher:
         if bank.gu_q_fp8.is_cuda:
             return
         self.ensure_vram_buffers()
-        slot = self._slots[layer_idx % 2]
+        slot = self._slots[self._slot_idx_for_layer(layer_idx)]
         if slot["layer_idx"] == layer_idx:
             return
         cur_stream = torch.cuda.current_stream(self.device)
@@ -1395,21 +1659,25 @@ class DoubleBufferedPCIePrefetcher:
         if is_backward:
             self._in_backward = True
 
+        cur_slot_idx: int | None = None
         if bank.gu_q_fp8.is_cuda:
             out = (bank.gu_q_fp8, bank.gu_scale_f32, bank.dn_q_fp8, bank.dn_scale_f32)
         else:
             self.ensure_vram_buffers()
-            slot = self._slots[layer_idx % 2]
+            cur_slot_idx = self._slot_idx_for_layer(layer_idx)
+            slot = self._slots[cur_slot_idx]
             if slot["layer_idx"] != layer_idx:
                 self.prefetch_async(layer_idx)
             torch.cuda.current_stream(self.device).wait_event(slot["event"])
             out = (slot["gu_q"], slot["gu_s"], slot["dn_q"], slot["dn_s"])
 
-        # During activation-checkpoint recompute (`not is_backward` while `self._in_backward` is True),
-        # do NOT prefetch `L + 1` so `slot` stays resident across both recompute-fwd and bwd (`-32%` PCIe traffic)!
+        # Look ahead across interleaved GDDR7 layers to overlap `cuda:1` compute with `cuda:0` PCIe 5.0 H2D DMA!
         should_prefetch_next = is_backward or (not self._in_backward)
-        if should_prefetch_next and 0 <= next_layer_idx < len(self.banks) and (next_layer_idx % 2) != (layer_idx % 2):
-            self.prefetch_async(next_layer_idx)
+        if should_prefetch_next and not self.all_hbm_resident:
+            step_dir = -1 if next_layer_idx < layer_idx else 1
+            cand_cpu = self._find_next_cpu_layer(next_layer_idx, step_dir)
+            if cand_cpu is not None and self._slot_idx_for_layer(cand_cpu) != cur_slot_idx:
+                self.prefetch_async(cand_cpu)
         return out
 
     def on_backward_layer_done(self, layer_idx: int) -> None:
@@ -1454,12 +1722,16 @@ class Batched3DExpertApolloOptimizer:
 
     def _basis_3d(self, num_e: int, rank: int, proj_dim: int, epoch: int, dev: torch.device) -> torch.Tensor:
         ckey = (num_e, rank, proj_dim, dev)
-        cached = self._basis_cache.get((ckey[0], ckey[1], ckey[2] + epoch * 100003, dev))
+        cache_key = (ckey[0], ckey[1], ckey[2] + epoch * 100003, dev)
+        cached = self._basis_cache.get(cache_key)
         if cached is not None:
             return cached
-        # Evict old epochs
-        if len(self._basis_cache) > 8:
-            self._basis_cache.clear()
+        # Evict oldest entries one-by-one (thread-safe across concurrent `cuda:0` + `cuda:1` optimizer workers!)
+        while len(self._basis_cache) > 16:
+            try:
+                self._basis_cache.pop(next(iter(self._basis_cache)))
+            except StopIteration:
+                break
         pool = torch.stack(
             [
                 _make_projection_matrix(rank, proj_dim, seed=self.seed, refresh_epoch=epoch, param_slot=s, device=dev)
@@ -1469,7 +1741,7 @@ class Batched3DExpertApolloOptimizer:
         )
         idx = torch.arange(num_e, device=dev) % pool.shape[0]
         b3d = pool.index_select(0, idx).contiguous()
-        self._basis_cache[(ckey[0], ckey[1], ckey[2] + epoch * 100003, dev)] = b3d
+        self._basis_cache[cache_key] = b3d
         return b3d
 
     @staticmethod
@@ -1581,8 +1853,9 @@ class Batched3DExpertApolloOptimizer:
         rdim = 1 if proj_side == "left" else 2
         n_blk = cols // NVFP4_BLOCK_SIZE
 
-        # In All-HBM mode (`96GB` RTX PRO 6000 / `80GB` H100), fuse all 128 experts into ONE single batched `torch.bmm`!
-        chunk_e = num_e if bank_in_hbm else 32
+        # In All-HBM mode on >=48GB GPUs (`96GB` RTX PRO 6000 / `80GB` H100), fuse all 128 experts into ONE `torch.bmm`;
+        # on 16GB/24GB workstation GPUs, use `chunk_e = 32` + in-place `masked_fill_` (`-5.20 GiB` peak VRAM!).
+        chunk_e = num_e if (bank_in_hbm and is_cuda and _get_cuda_arch_profile(dev)[1] >= 48.0) else 32
         for e0 in range(0, num_e, chunk_e):
             e1 = min(num_e, e0 + chunk_e)
             ce = e1 - e0
@@ -1591,7 +1864,7 @@ class Batched3DExpertApolloOptimizer:
             active = (g_norms > 0.0) & torch.isfinite(g_norms)
             active_i8[e0:e1] = active.to(torch.int8)
             act_m = active.view(ce, 1, 1)
-            g = torch.where(act_m, g, torch.zeros_like(g))
+            g.masked_fill_(~act_m, 0.0)
 
             b_sub = basis_all[e0:e1]
             r_grad = torch.bmm(b_sub, g) if proj_side == "left" else torch.bmm(g, b_sub.transpose(1, 2))

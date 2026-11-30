@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import gc
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -197,13 +198,22 @@ class LoadedSplitGemma4Bundle:
         total_b = 0
         cached_pri = 0
         cached_sec = 0
+        ep2_sec_experts = 0
+
+        if sec_dev is not None and sec_dev.type == "cuda" and pri_dev.type == "cuda":
+            num_e = self.expert_modules[0].num_experts if self.expert_modules else 128
+            sec_free_b = torch.cuda.mem_get_info(sec_dev)[0]
+            usable_sec_b = max(0, sec_free_b - int(2.2 * (1024**3)))
+            # ~0.095 GiB across 30 layers per expert in ModelOpt NVFP4; target 96/128 (75%) on RTX 5070 Ti to balance GPU0 Attention+MLP!
+            max_sec_e = (int(usable_sec_b // int(0.096 * (1024**3))) // 4) * 4
+            ep2_sec_experts = max(0, min((num_e * 96) // 128, max_sec_e))
+
         for m in self.expert_modules[:max_layers]:
-            # Option A Dual-Blackwell (`RTX 5070 Ti 896 GB/s` + `RTX PRO 4000 24 GB`):
-            # Pack up to 18 layers first onto the faster `896 GB/s` secondary Blackwell GPU (retaining >=2.4 GiB free),
-            # then pack all remaining layers onto the 24 GB primary Blackwell GPU -> 30/30 layers 100% GDDR7 resident!
-            if sec_dev is not None and sec_dev.type == "cuda" and cached_sec < 18 and torch.cuda.mem_get_info(sec_dev)[0] >= int(2.4 * (1024**3)):
-                total_b += m.build_gpu_nvfp4_eval_cache(sec_dev)
-                m.expert_compute_device = sec_dev
+            if ep2_sec_experts >= 16 and sec_dev is not None:
+                pb, sb = m.build_gpu_nvfp4_eval_cache_ep2(pri_dev, sec_dev, sec_experts=ep2_sec_experts)
+                total_b += pb + sb
+                m.expert_compute_device = pri_dev
+                cached_pri += 1
                 cached_sec += 1
                 continue
             if pri_dev.type == "cuda" and torch.cuda.mem_get_info(pri_dev)[0] < int(1.4 * (1024**3)):
@@ -215,9 +225,10 @@ class LoadedSplitGemma4Bundle:
         gb = round(total_b / (1024**3), 2)
         emit_event(
             "gpu_nvfp4_eval_cache_built",
-            cached_layers=cached_pri + cached_sec,
-            primary_gpu_layers=cached_pri,
-            secondary_gpu_layers=cached_sec,
+            mode="asymmetric_ep2" if ep2_sec_experts >= 16 else "single_gpu",
+            cached_layers=cached_pri,
+            ep2_primary_experts=(self.expert_modules[0].num_experts - ep2_sec_experts) if ep2_sec_experts >= 16 else (self.expert_modules[0].num_experts if self.expert_modules else 0),
+            ep2_secondary_experts=ep2_sec_experts,
             cached_gb=gb,
             vram_primary_gb=round(torch.cuda.memory_allocated(pri_dev) / (1024**3), 2) if pri_dev.type == "cuda" else 0.0,
             vram_secondary_gb=round(torch.cuda.memory_allocated(sec_dev) / (1024**3), 2) if (sec_dev is not None and sec_dev.type == "cuda") else 0.0,
@@ -257,6 +268,19 @@ class LoadedSplitGemma4Bundle:
         return cpu_sum
 
     def step_all_routed_experts(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
+        if self.secondary_device is not None and self.secondary_device != compute_device:
+            from concurrent.futures import ThreadPoolExecutor
+
+            sec_mods = [m for m in self.expert_modules if m.expert_compute_device == self.secondary_device]
+            pri_mods = [m for m in self.expert_modules if m.expert_compute_device != self.secondary_device]
+            if sec_mods and pri_mods:
+                def _run_group(mods: list[SplitMemoryMoEExpertModule]) -> int:
+                    return sum(m.apply_accumulated_expert_step(grad_scale=grad_scale, compute_device=compute_device) for m in mods)
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_sec = pool.submit(_run_group, sec_mods)
+                    f_pri = pool.submit(_run_group, pri_mods)
+                    return int(f_sec.result() + f_pri.result())
         total = 0
         for mod in self.expert_modules:
             total += mod.apply_accumulated_expert_step(grad_scale=grad_scale, compute_device=compute_device)
@@ -464,10 +488,11 @@ def load_split_memory_gemma4_nvfp4(
                 total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
                 if sec_dev is not None and sec_dev.type == "cuda":
                     # Option A Dual-Blackwell (`24 GB RTX PRO 4000` + `16 GB RTX 5070 Ti` = `40 GB` SM120 GDDR7):
-                    # Host ~11-12 permanent FP8 expert banks on the fast `896 GB/s` 5070 Ti + ~6-8 banks on the 24 GB card!
+                    # Host ~9 permanent FP8 expert banks (`8.0 GiB`) on the fast `896 GB/s` 5070 Ti (leaving ~7.5 GiB backward workspace)
+                    # + ~6 banks (`5.3 GiB`) on the 24 GB card!
                     sec_total_gib = torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
-                    sec_hbm_layers = min(12, max(0, int((sec_total_gib - 4.2) // 0.90)))
-                    pri_hbm_layers = min(num_layers - sec_hbm_layers, max(0, int((total_vram_gib - 15.5) // 0.90)))
+                    sec_hbm_layers = min(9, max(0, int((sec_total_gib - 6.8) // 0.90)))
+                    pri_hbm_layers = min(num_layers - sec_hbm_layers, max(0, int((total_vram_gib - 18.5) // 0.90)))
                     num_hbm = sec_hbm_layers + pri_hbm_layers
                 elif total_vram_gib >= 65.0:
                     num_hbm = num_layers  # G4 96GB / H100 80GB / A100 80GB: 100% HBM residency (0 PCIe traffic!)
@@ -487,11 +512,25 @@ def load_split_memory_gemma4_nvfp4(
             hbm_resident_layers=num_hbm,
             secondary_gpu_resident_layers=sec_hbm_layers,
         )
+        # Interleave GDDR7-resident layers (`even` indices) with DDR5-streamed layers (`odd` indices) when Dual-Blackwell
+        # is active so `cuda:1` (`RTX 5070 Ti`) compute continuously overlaps `cuda:0` PCIe 5.0 H2D prefetch!
+        sec_set: set[int] = set()
+        pri_set: set[int] = set()
+        if sec_dev is not None and sec_hbm_layers > 0 and num_hbm < num_layers:
+            even_layers = [i for i in range(0, num_layers, 2)]
+            odd_layers = [i for i in range(1, num_layers, 2)]
+            ordered_slots = even_layers + odd_layers
+            sec_set = set(ordered_slots[:sec_hbm_layers])
+            pri_set = set(ordered_slots[sec_hbm_layers:num_hbm])
+        else:
+            sec_set = set(range(sec_hbm_layers)) if sec_dev is not None else set()
+            pri_set = set(range(sec_hbm_layers, num_hbm))
+
         for l_idx in range(num_layers):
-            if sec_dev is not None and l_idx < sec_hbm_layers:
+            if sec_dev is not None and l_idx in sec_set:
                 res_dev: torch.device | str = sec_dev
                 layer_train_devices[l_idx] = sec_dev
-            elif l_idx < num_hbm:
+            elif l_idx in pri_set:
                 res_dev = dev
                 layer_train_devices[l_idx] = dev
             else:

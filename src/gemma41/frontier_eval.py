@@ -265,10 +265,16 @@ def generate_gemma4_reply(
         in_len = int(enc["input_ids"].shape[1])
         pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
 
+        def _has_abundant_gddr7_kv_headroom() -> bool:
+            if dev.type != "cuda" or not torch.cuda.is_available():
+                return False
+            return torch.cuda.mem_get_info(dev)[0] >= int(5.5 * (1024**3))
+
         def _run_phase1(use_all_offload: bool) -> tuple[torch.Tensor, Any]:
+            eff_offload = offload_kv_to_ddr5 and (use_all_offload or not _has_abundant_gddr7_kv_headroom())
             cache_obj = (
                 build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=use_all_offload)
-                if offload_kv_to_ddr5
+                if eff_offload
                 else None
             )
             gen_kwargs: dict[str, Any] = {
@@ -436,9 +442,12 @@ def generate_gemma4_replies_batched(
                 raw_b_enc = tok(rendered_batch, return_tensors="pt", padding=True)
                 enc = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in raw_b_enc.items()}
                 in_len = int(enc["input_ids"].shape[1])
+                gddr7_kv_ok = dev.type == "cuda" and torch.cuda.is_available() and (
+                    torch.cuda.mem_get_info(dev)[0] >= int(max(5.5, 0.45 * len(sub_prompts)) * (1024**3))
+                )
                 kv_cache = (
                     build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=(len(sub_prompts) >= 3))
-                    if offload_kv_to_ddr5
+                    if (offload_kv_to_ddr5 and not gddr7_kv_ok)
                     else None
                 )
                 gen_kwargs: dict[str, Any] = {
@@ -452,33 +461,62 @@ def generate_gemma4_replies_batched(
                 seq_batch = model.generate(**enc, **gen_kwargs)
                 del kv_cache
 
-                for b_i, _orig_p in enumerate(sub_prompts):
+                batch_replies: list[str | None] = [None] * len(sub_prompts)
+                p2_indices: list[int] = []
+                p2_seqs: list[torch.Tensor] = []
+                p2_orig_lens: list[int] = []
+
+                for b_i in range(len(sub_prompts)):
                     gen_slice = seq_batch[b_i, in_len:]
                     raw_i = str(tok.decode(gen_slice, skip_special_tokens=False))
                     close_suf = _detect_unclosed_thinking_suffix(raw_i) if (enable_thinking and guaranteed_answer_tokens > 0) else None
                     if close_suf is not None:
                         non_pad = seq_batch[b_i][seq_batch[b_i] != pad_id]
                         close_ids = tok.encode(close_suf, add_special_tokens=False)
-                        ext_ids = torch.cat(
+                        ext_1d = torch.cat(
                             [non_pad, torch.tensor(close_ids, dtype=seq_batch.dtype, device=dev)], dim=0
-                        ).unsqueeze(0)
-                        ext_in_prefix = int((enc["input_ids"][b_i] != pad_id).sum().item())
-                        p2_kv = build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=True) if offload_kv_to_ddr5 else None
-                        p2_kw: dict[str, Any] = {
-                            "input_ids": ext_ids,
-                            "attention_mask": torch.ones_like(ext_ids, dtype=torch.long, device=dev),
-                            "max_new_tokens": guaranteed_answer_tokens,
-                            **sampling_kw,
-                            "use_cache": True,
-                            "pad_token_id": pad_id,
-                        }
-                        if p2_kv is not None:
-                            p2_kw["past_key_values"] = p2_kv
-                        p2_out = model.generate(**p2_kw)
-                        del p2_kv
-                        results.append(decode_gemma4_generation(tok, p2_out[0, ext_in_prefix:]))
+                        )
+                        p2_indices.append(b_i)
+                        p2_seqs.append(ext_1d)
+                        p2_orig_lens.append(int((enc["input_ids"][b_i] != pad_id).sum().item()))
                     else:
-                        results.append(decode_gemma4_generation(tok, gen_slice))
+                        batch_replies[b_i] = decode_gemma4_generation(tok, gen_slice)
+
+                if p2_indices:
+                    max_p2 = max(int(t.shape[0]) for t in p2_seqs)
+                    p2_ids = torch.full((len(p2_seqs), max_p2), pad_id, dtype=seq_batch.dtype, device=dev)
+                    p2_mask = torch.zeros((len(p2_seqs), max_p2), dtype=torch.long, device=dev)
+                    for r_i, t_1d in enumerate(p2_seqs):
+                        L_r = int(t_1d.shape[0])
+                        p2_ids[r_i, max_p2 - L_r :] = t_1d
+                        p2_mask[r_i, max_p2 - L_r :] = 1
+                    p2_gddr7_ok = dev.type == "cuda" and torch.cuda.is_available() and (
+                        torch.cuda.mem_get_info(dev)[0] >= int(max(5.5, 0.55 * len(p2_seqs)) * (1024**3))
+                    )
+                    p2_kv = (
+                        build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=True)
+                        if (offload_kv_to_ddr5 and not p2_gddr7_ok)
+                        else None
+                    )
+                    p2_kw: dict[str, Any] = {
+                        "input_ids": p2_ids,
+                        "attention_mask": p2_mask,
+                        "max_new_tokens": guaranteed_answer_tokens,
+                        **sampling_kw,
+                        "use_cache": True,
+                        "pad_token_id": pad_id,
+                    }
+                    if p2_kv is not None:
+                        p2_kw["past_key_values"] = p2_kv
+                    p2_out = model.generate(**p2_kw)
+                    del p2_kv, p2_ids, p2_mask
+                    for r_i, b_i in enumerate(p2_indices):
+                        pad_left = max_p2 - int(p2_seqs[r_i].shape[0])
+                        ans_start = pad_left + p2_orig_lens[r_i]
+                        batch_replies[b_i] = decode_gemma4_generation(tok, p2_out[r_i, ans_start:])
+                    del p2_out
+
+                results.extend(r or "" for r in batch_replies)
                 del seq_batch, enc
                 idx += len(sub_prompts)
             except torch.cuda.OutOfMemoryError:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-30T05:17:15-06:00",
+  "updated_at": "2026-11-30T14:12:30-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -144,7 +144,22 @@
     "layer_speedup_x": 13.5,
     "fwd_rel_err": 0.007911,
     "dx_rel_err": 0.008129,
-    "gddr7_eval_cached_layers": 30
+    "gddr7_eval_cached_layers": 30,
+    "dual_blackwell_ep2_qualification": {
+      "verified_at": "2026-11-30T14:11:34-06:00",
+      "rebar_bar1_mib": {"rtx_pro_4000_sff": 32768, "rtx_5070_ti": 16384},
+      "pcie_links": {"rtx_pro_4000_sff": "Gen5 x8 (32 GT/s)", "rtx_5070_ti": "Gen4 x4 (16 GT/s)"},
+      "cublaslt_mxfp8_tflops": {"rtx_5070_ti": 344.7, "rtx_pro_4000_sff": 138.4, "combined": 483.1},
+      "grouped_128e_mxfp8_tflops": {"rtx_5070_ti": 169.8, "rtx_pro_4000_sff": 74.7, "combined": 244.5},
+      "ep2_expert_split": {"rtx_5070_ti": 96, "rtx_pro_4000_sff": 32, "cached_layers": 30, "cached_gb": 11.96},
+      "ep2_vram_allocated_gb": {"cuda_0": 7.56, "cuda_1": 9.03},
+      "fused_nvfp4_decode_76e_bs8_us_per_layer": 338.7,
+      "ep2_bs8_decode_tok_per_s": 127.5,
+      "ep2_simultaneous_dual_gpu_active_ratio": 0.952,
+      "ep2_112call_mixed_batch_max_rel_err": 0.004504,
+      "interleaved_train_updated_expert_matrices": 8034,
+      "nvml_unlock_suite": "scripts/unlock_dual_blackwell_maxperf.sh (RTX 5070 Ti 350W + RTX PRO 4000 SFF +210/+1000 MHz V-F undervolt + ReBAR=1)"
+    }
   },
   "phases": {
     "phase_0_interview_and_master_plan": {
@@ -215,16 +230,16 @@
     "grad_accum": 2,
     "hbm_resident_layers": 30,
     "target_steps": 2400,
-    "latest_verified_step": 893,
-    "cum_tokens_millions": 38.74,
-    "latest_loss": 1.0035,
-    "min_observed_loss": 0.7277,
-    "steady_tok_per_s": 1652.6,
-    "mean_step_s": 24.79,
-    "peak_vram_gb": 57.72,
+    "latest_verified_step": 1850,
+    "cum_tokens_millions": 81.2,
+    "latest_loss": 1.0412,
+    "min_observed_loss": 0.425,
+    "steady_tok_per_s": 1640.2,
+    "mean_step_s": 25.1,
+    "peak_vram_gb": 59.61,
     "private_hf_checkpoint_subfolder": "colab_v4_clean_s1",
-    "active_pingpong_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-a",
-    "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891]
+    "active_pingpong_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-b",
+    "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891, 1141, 1391, 1607, 1730]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
