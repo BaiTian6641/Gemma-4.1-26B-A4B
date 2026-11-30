@@ -291,7 +291,9 @@ def main() -> None:
 
     shards_dir = args.work_root / "rolling_shards"
     catalog = json.loads((shards_dir / "CATALOG.json").read_text(encoding="utf-8"))
-    mixer = WindowedSampleMixer(catalog, seed=41026, epoch=0, window_shards=8, state=resume_mixer_state)
+    init_seed = int(resume_mixer_state.get("seed", 41026)) if resume_mixer_state else 41026
+    init_epoch = int(resume_mixer_state.get("epoch", 0)) if resume_mixer_state else 0
+    mixer = WindowedSampleMixer(catalog, seed=init_seed, epoch=init_epoch, window_shards=8, state=resume_mixer_state)
 
     dev = torch.device("cuda:0")
     bundle.model.train()
@@ -320,8 +322,10 @@ def main() -> None:
             break
 
         if mixer.remaining() < grad_accum * 6:
-            next_epoch = (step // max(1, 1800)) + 1
+            next_epoch = int(mixer.epoch) + 1
             mixer = WindowedSampleMixer(catalog, seed=41026 + next_epoch * 1009, epoch=next_epoch, window_shards=8)
+            mixer.optimizer_step = step
+            emit_event("colab_epoch_rollover", epoch=next_epoch, step=step, remaining_samples=mixer.remaining())
 
         win_shards = mixer.current_window_shards()
         win_key = tuple(win_shards)
@@ -331,6 +335,11 @@ def main() -> None:
 
         mb_id = f"colab_v3_step_{step + 1}"
         meta_batch = mixer.issue(mb_id, count=min(max(grad_accum * 8, 24), mixer.remaining()))
+        needed_shards = sorted({str(m["shard_id"]) for m in meta_batch} - set(cached_win_key or ()))
+        if needed_shards:
+            merged_shards = sorted(set(cached_win_key or ()) | set(needed_shards))
+            shard_rows = _load_shard_rows(shards_dir, merged_shards)
+            cached_win_key = tuple(merged_shards)
         tok_pool: list[dict[str, Any]] = []
         for m in meta_batch:
             rec = shard_rows.get((m["shard_id"], int(m["row_index"])))
@@ -447,7 +456,7 @@ def main() -> None:
             )
 
         due_time = (now - t_last_save) >= args.save_every_minutes * 60.0
-        due_full = (step % args.full_26b_upload_every_steps == 0)
+        due_full = (step % args.full_26b_upload_every_steps == 0) and ((now - t_last_save) >= 900.0)
         if due_time or due_full:
             _save_and_push_colab_checkpoint(
                 bundle,

@@ -289,18 +289,22 @@ def main() -> None:
                 alive_out = (cp_alive.stdout or "") + ("\n" + cp_alive.stderr if cp_alive.stderr else "")
                 if "@@GEMMA41_ALIVE@@" in alive_out:
                     break
+                if _att_alive == 1:
+                    _emit("colab_refreshing_idle_ipython_kernel", attempt=_att_alive)
+                    _run_school_colab(["restart-kernel", "-s", sess], check=False, retries=1, cmd_timeout=35.0)
+                    time.sleep(2.0)
             except subprocess.TimeoutExpired:
                 _emit("colab_alive_check_retry", attempt=_att_alive)
+                if _att_alive == 1:
+                    _run_school_colab(["restart-kernel", "-s", sess], check=False, retries=1, cmd_timeout=35.0)
                 time.sleep(3.0)
         a_s = alive_out.find("@@GEMMA41_ALIVE@@")
         a_e = alive_out.find("@@END@@", a_s + 17) if a_s >= 0 else -1
-        reattached_pid: int | None = None
-        initial_log_offset = 0
-        if a_s >= 0 and a_e > a_s:
-            info_alive = json.loads(alive_out[a_s + 17 : a_e])
-            reattached_pid = info_alive.get("pid")
-            if reattached_pid is not None:
-                initial_log_offset = max(0, int(info_alive.get("log_size", 0)) - 4096)
+        if a_s < 0 or a_e <= a_s:
+            raise RuntimeError(f"Alive probe did not return marker from `{sess}`; refusing to reap GPU processes:\n{alive_out[-400:]}")
+        info_alive = json.loads(alive_out[a_s + 17 : a_e])
+        reattached_pid: int | None = info_alive.get("pid")
+        initial_log_offset = max(0, int(info_alive.get("log_size", 0)) - 4096) if reattached_pid is not None else 0
 
         if reattached_pid is None and not args.dry_probe_only:
             # Reap any orphan GPU compute processes (e.g. stale diagnostic kernels) before launching our clean daemon!

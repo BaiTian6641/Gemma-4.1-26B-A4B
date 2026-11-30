@@ -167,7 +167,9 @@ def run_stage1_shuffled_sft(
 ) -> dict[str, Any]:
     shards_dir = work_root / "rolling_shards"
     catalog = json.loads((shards_dir / "CATALOG.json").read_text(encoding="utf-8"))
-    mixer = WindowedSampleMixer(catalog, seed=41026, epoch=0, window_shards=8, state=resume_mixer_state)
+    init_seed = int(resume_mixer_state.get("seed", 41026)) if resume_mixer_state else 41026
+    init_epoch = int(resume_mixer_state.get("epoch", 0)) if resume_mixer_state else 0
+    mixer = WindowedSampleMixer(catalog, seed=init_seed, epoch=init_epoch, window_shards=8, state=resume_mixer_state)
 
     dev = getattr(bundle, "primary_device", torch.device("cuda:0"))
     bundle.release_gpu_nvfp4_eval_cache()
@@ -192,7 +194,9 @@ def run_stage1_shuffled_sft(
     while step < target_optimizer_steps:
         t_step = time.monotonic()
         if mixer.remaining() < grad_accum * 4:
-            mixer = WindowedSampleMixer(catalog, seed=41026, epoch=(step // max(1, len(catalog) // 8)) + 1, window_shards=8)
+            next_ep = int(mixer.epoch) + 1
+            mixer = WindowedSampleMixer(catalog, seed=41026 + next_ep * 1009, epoch=next_ep, window_shards=8)
+            mixer.optimizer_step = step
 
         win_shards = mixer.current_window_shards()
         win_key = tuple(win_shards)
