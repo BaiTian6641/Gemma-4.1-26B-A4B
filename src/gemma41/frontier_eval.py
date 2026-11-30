@@ -26,6 +26,7 @@ from typing import Any, Callable, Sequence
 import zlib
 
 import torch
+from PIL import Image
 
 from pathlib import Path
 
@@ -1221,6 +1222,7 @@ def evaluate_8track_frontier_and_feel(
     hf_token: str | None = None,
     b50_bridge: ArcB50ClientBridge | None = None,
     enforce_gate3_contract: bool = False,
+    partial_cache_path: Path | None = None,
 ) -> dict[str, Any]:
     """Gate-3 Zero-Shortcut 8-Track Held-Out Frontier, Aesthetic, & Multimodal `HFE` (`16/16` `family pass^4`) Evaluator:
     - Every score comes 100% from reproducible container/repo/EDA exit codes (`returncode == 0`), rendered viewport
@@ -1228,6 +1230,8 @@ def evaluate_8track_frontier_and_feel(
     - Default `items_per_track = 96` (`>= 50` Gate-3 floor) yields `95%` Wilson CI half-width `<= ±0.0981` (`<= ±10%`)
       across all tracks even at worst-case `p = 0.50`.
     """
+    import json as _json
+
     eff_n = max(1, int(items_per_track))
     if enforce_gate3_contract and eff_n < 50:
         raise ValueError(f"Gate-3 requires items_per_track >= 50 (got {eff_n})")
@@ -1246,6 +1250,23 @@ def evaluate_8track_frontier_and_feel(
     if hasattr(bundle, "enable_gpu_nvfp4_eval_cache") and torch.cuda.is_available():
         bundle.enable_gpu_nvfp4_eval_cache()
     tracks: dict[str, Any] = {}
+    if partial_cache_path is not None and partial_cache_path.is_file():
+        try:
+            saved_p = _json.loads(partial_cache_path.read_text(encoding="utf-8"))
+            if saved_p.get("sample_seed") in (None, sample_seed) and isinstance(saved_p.get("tracks"), dict):
+                for tk, tv in saved_p["tracks"].items():
+                    if isinstance(tv, dict) and int(tv.get("evaluated", 0)) == eff_n:
+                        tracks[tk] = tv
+                if tracks:
+                    emit_event("eval_resumed_partial_tracks", stage=stage_label, resumed_tracks=sorted(tracks.keys()))
+        except Exception:
+            pass
+
+    def _save_partial() -> None:
+        if partial_cache_path is not None:
+            tmp_p = partial_cache_path.with_suffix(".tmp")
+            tmp_p.write_text(_json.dumps({"stage": stage_label, "sample_seed": sample_seed, "tracks": tracks}, indent=2), encoding="utf-8")
+            tmp_p.replace(partial_cache_path)
 
     def _h_for(domain_key: str) -> str:
         if domain_harness_map is not None:
@@ -1253,107 +1274,111 @@ def evaluate_8track_frontier_and_feel(
         return system_harness
 
     # Track 1: Terminal-Bench 4.1 (Stateful Podman/POSIX workspace execution — `0` keyword substring matching!)
-    tb_pool = build_terminal_bench_container_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
-    tb_selected = tb_pool[:eff_n]
-    tb_replies = generate_gemma4_replies_batched(
-        bundle,
-        [t["prompt"] for t in tb_selected],
-        system_harness=_h_for("terminal_cli"),
-        max_new_tokens=1536,
-        guaranteed_answer_tokens=768,
-        batch_size=eval_batch_size,
-    )
-    tb_pass = sum(1 for t, ans in zip(tb_selected, tb_replies) if execute_terminal_bench_container_task(t, ans)["passed"])
-    tracks["1_terminal_bench_4_1"] = {
-        "accuracy": round(tb_pass / len(tb_selected), 4),
-        "evaluated": len(tb_selected),
-        "ci95_halfwidth": _wilson_95_halfwidth(tb_pass, len(tb_selected)),
-        "scoring_mode": "sandbox_exit_code",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="1_terminal_bench_4_1", **tracks["1_terminal_bench_4_1"])
-
-    # Track 2: HLE-Verified & HLE-Rolling (Text + Multimodal `image` rows, strict final `Answer:` / `\boxed{}` match!)
-    def _valid_hle_row(r: dict[str, Any]) -> bool:
-        q = str(r.get("question") or r.get("prompt") or "").strip()
-        gt = str(r.get("answer") or r.get("ground_truth") or "").strip()
-        return bool(q and gt and len(gt) <= 64)
-
-    hle_rows = _load_hf_eval_rows(
-        "lmms-lab/HLE-Verified",
-        split="Gold",
-        max_items=eff_n,
-        pool_size=max(640, eff_n * 10),
-        sample_seed=sample_seed,
-        filter_fn=_valid_hle_row,
-        hf_token=hf_token,
-    )
-    if len(hle_rows) < eff_n:
-        hle_rows.extend(
-            _load_hf_eval_rows(
-                "cais/hle-rolling",
-                split="test",
-                max_items=eff_n - len(hle_rows),
-                pool_size=max(640, eff_n * 10),
-                sample_seed=sample_seed + 17,
-                filter_fn=_valid_hle_row,
-                hf_token=hf_token,
-            )
-        )
-    hle_items: list[dict[str, Any]] = []
-    for r in hle_rows[:eff_n]:
-        img_obj = r.get("image_preview") if r.get("image_preview") is not None else r.get("image")
-        hle_items.append(
-            {
-                "prompt": str(r.get("question") or r.get("prompt") or "")
-                + "\nEnd your response with the exact final line `Answer: <concise_final_answer>`.",
-                "gt": str(r.get("answer") or r.get("ground_truth") or "").strip(),
-                "image": img_obj if isinstance(img_obj, Image.Image) else None,
-            }
-        )
-    if len(hle_items) < eff_n:
-        for fq, fgt in build_offline_hle_exact_pool(min_items=eff_n, seed=sample_seed):
-            if len(hle_items) >= eff_n:
-                break
-            hle_items.append({"prompt": fq, "gt": fgt, "image": None})
-
-    has_mm_hle = any(it["image"] is not None for it in hle_items)
-    if has_mm_hle and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
-        bundle.set_vision_tower_mode(trainable=False)
-
-    txt_idxs = [i for i, it in enumerate(hle_items) if it["image"] is None]
-    hle_preds = [""] * len(hle_items)
-    if txt_idxs:
-        txt_outs = generate_gemma4_replies_batched(
+    if "1_terminal_bench_4_1" not in tracks:
+        tb_pool = build_terminal_bench_container_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
+        tb_selected = tb_pool[:eff_n]
+        tb_replies = generate_gemma4_replies_batched(
             bundle,
-            [hle_items[i]["prompt"] for i in txt_idxs],
-            system_harness=_h_for("frontier_stem"),
-            max_new_tokens=2048,
+            [t["prompt"] for t in tb_selected],
+            system_harness=_h_for("terminal_cli"),
+            max_new_tokens=1536,
             guaranteed_answer_tokens=768,
             batch_size=eval_batch_size,
         )
-        for loc_i, orig_i in enumerate(txt_idxs):
-            hle_preds[orig_i] = txt_outs[loc_i]
-    for i, it in enumerate(hle_items):
-        if it["image"] is not None:
-            hle_preds[i] = generate_gemma4_reply(
+        tb_pass = sum(1 for t, ans in zip(tb_selected, tb_replies) if execute_terminal_bench_container_task(t, ans)["passed"])
+        tracks["1_terminal_bench_4_1"] = {
+            "accuracy": round(tb_pass / len(tb_selected), 4),
+            "evaluated": len(tb_selected),
+            "ci95_halfwidth": _wilson_95_halfwidth(tb_pass, len(tb_selected)),
+            "scoring_mode": "sandbox_exit_code",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="1_terminal_bench_4_1", **tracks["1_terminal_bench_4_1"])
+
+    # Track 2: HLE-Verified & HLE-Rolling (Text + Multimodal `image` rows, strict final `Answer:` / `\boxed{}` match!)
+    if "2_hle_verified_and_rolling" not in tracks:
+        def _valid_hle_row(r: dict[str, Any]) -> bool:
+            q = str(r.get("question") or r.get("prompt") or "").strip()
+            gt = str(r.get("answer") or r.get("ground_truth") or "").strip()
+            return bool(q and gt and len(gt) <= 64)
+
+        hle_rows = _load_hf_eval_rows(
+            "lmms-lab/HLE-Verified",
+            split="Gold",
+            max_items=eff_n,
+            pool_size=max(640, eff_n * 10),
+            sample_seed=sample_seed,
+            filter_fn=_valid_hle_row,
+            hf_token=hf_token,
+        )
+        if len(hle_rows) < eff_n:
+            hle_rows.extend(
+                _load_hf_eval_rows(
+                    "cais/hle-rolling",
+                    split="test",
+                    max_items=eff_n - len(hle_rows),
+                    pool_size=max(640, eff_n * 10),
+                    sample_seed=sample_seed + 17,
+                    filter_fn=_valid_hle_row,
+                    hf_token=hf_token,
+                )
+            )
+        hle_items: list[dict[str, Any]] = []
+        for r in hle_rows[:eff_n]:
+            img_obj = r.get("image_preview") if r.get("image_preview") is not None else r.get("image")
+            hle_items.append(
+                {
+                    "prompt": str(r.get("question") or r.get("prompt") or "")
+                    + "\nEnd your response with the exact final line `Answer: <concise_final_answer>`.",
+                    "gt": str(r.get("answer") or r.get("ground_truth") or "").strip(),
+                    "image": img_obj if isinstance(img_obj, Image.Image) else None,
+                }
+            )
+        if len(hle_items) < eff_n:
+            for fq, fgt in build_offline_hle_exact_pool(min_items=eff_n, seed=sample_seed):
+                if len(hle_items) >= eff_n:
+                    break
+                hle_items.append({"prompt": fq, "gt": fgt, "image": None})
+
+        has_mm_hle = any(it["image"] is not None for it in hle_items)
+        if has_mm_hle and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
+            bundle.set_vision_tower_mode(trainable=False)
+
+        txt_idxs = [i for i, it in enumerate(hle_items) if it["image"] is None]
+        hle_preds = [""] * len(hle_items)
+        if txt_idxs:
+            txt_outs = generate_gemma4_replies_batched(
                 bundle,
-                it["prompt"],
-                image=it["image"],
+                [hle_items[i]["prompt"] for i in txt_idxs],
                 system_harness=_h_for("frontier_stem"),
                 max_new_tokens=2048,
                 guaranteed_answer_tokens=768,
+                batch_size=eval_batch_size,
             )
-    if has_mm_hle and hasattr(bundle, "set_vision_tower_mode"):
-        bundle.set_vision_tower_mode(device="cpu", trainable=False)
+            for loc_i, orig_i in enumerate(txt_idxs):
+                hle_preds[orig_i] = txt_outs[loc_i]
+        for i, it in enumerate(hle_items):
+            if it["image"] is not None:
+                hle_preds[i] = generate_gemma4_reply(
+                    bundle,
+                    it["prompt"],
+                    image=it["image"],
+                    system_harness=_h_for("frontier_stem"),
+                    max_new_tokens=2048,
+                    guaranteed_answer_tokens=768,
+                )
+        if has_mm_hle and hasattr(bundle, "set_vision_tower_mode"):
+            bundle.set_vision_tower_mode(device="cpu", trainable=False)
 
-    hle_hits = sum(1 for it, pred in zip(hle_items, hle_preds) if answers_match_strict(pred, it["gt"]))
-    tracks["2_hle_verified_and_rolling"] = {
-        "accuracy": round(hle_hits / len(hle_items), 4),
-        "evaluated": len(hle_items),
-        "ci95_halfwidth": _wilson_95_halfwidth(hle_hits, len(hle_items)),
-        "scoring_mode": "strict_exact_match",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="2_hle_verified_and_rolling", **tracks["2_hle_verified_and_rolling"])
+        hle_hits = sum(1 for it, pred in zip(hle_items, hle_preds) if answers_match_strict(pred, it["gt"]))
+        tracks["2_hle_verified_and_rolling"] = {
+            "accuracy": round(hle_hits / len(hle_items), 4),
+            "evaluated": len(hle_items),
+            "ci95_halfwidth": _wilson_95_halfwidth(hle_hits, len(hle_items)),
+            "scoring_mode": "strict_exact_match",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="2_hle_verified_and_rolling", **tracks["2_hle_verified_and_rolling"])
 
     # Track 3 (`SWE-bench Verified`) & Track 5 (`SWE-Bench Pro`):
     # 100% real `git init` -> `git apply` -> `FAIL_TO_PASS` + `PASS_TO_PASS` test execution (`0` diff-header credit!)
@@ -1361,6 +1386,8 @@ def evaluate_8track_frontier_and_feel(
         ("3_swe_bench_verified", build_swebench_verified_exec_pool),
         ("5_swe_bench_pro", build_swebench_pro_exec_pool),
     ):
+        if key_name in tracks:
+            continue
         swe_tasks = pool_builder(min_items=max(100, eff_n + 4), seed=sample_seed)[:eff_n]
         swe_replies = generate_gemma4_replies_batched(
             bundle,
@@ -1368,7 +1395,7 @@ def evaluate_8track_frontier_and_feel(
             system_harness=_h_for("terminal_swe"),
             max_new_tokens=2560,
             guaranteed_answer_tokens=2048,
-            batch_size=max(1, min(eval_batch_size, 4)),
+            batch_size=max(1, min(eval_batch_size, 12)),
         )
         swe_passed = sum(1 for t, ans in zip(swe_tasks, swe_replies) if execute_swe_repo_patch_task(t, ans)["passed"])
         tracks[key_name] = {
@@ -1377,136 +1404,145 @@ def evaluate_8track_frontier_and_feel(
             "ci95_halfwidth": _wilson_95_halfwidth(swe_passed, len(swe_tasks)),
             "scoring_mode": "sandbox_exit_code",
         }
+        _save_partial()
         emit_event("eval_track_done", stage=stage_label, track=key_name, **tracks[key_name])
 
     # Track 4: MLIRBench (`mlirbench/MLIRBench` — strict final-line `Verdict: EQUIV|DIVERGE|ERROR` parser, `0` substring bluffing!)
-    def _valid_mlir_row(r: dict[str, Any]) -> bool:
-        lbl = str(r.get("label") or r.get("verdict") or "").upper().strip()
-        pa = str(r.get("program_a") or r.get("ir_a") or r.get("src") or "").strip()
-        return bool(lbl in ("EQUIV", "DIVERGE", "ERROR") and pa)
+    if "4_mlirbench" not in tracks:
+        def _valid_mlir_row(r: dict[str, Any]) -> bool:
+            lbl = str(r.get("label") or r.get("verdict") or "").upper().strip()
+            pa = str(r.get("program_a") or r.get("ir_a") or r.get("src") or "").strip()
+            return bool(lbl in ("EQUIV", "DIVERGE", "ERROR") and pa)
 
-    mlir_rows = _load_hf_eval_rows(
-        "mlirbench/MLIRBench",
-        max_items=eff_n,
-        pool_size=max(640, eff_n * 10),
-        sample_seed=sample_seed,
-        filter_fn=_valid_mlir_row,
-        hf_token=hf_token,
-    )
-    mlir_items: list[tuple[str, str]] = [
-        (
-            f"Classify the MLIR pair strictly as `EQUIV`, `DIVERGE`, or `ERROR`, and end your response with the exact final line `Verdict: <LABEL>`:\n"
-            f"```mlir\n{str(r.get('program_a') or r.get('ir_a') or r.get('src') or '')[:2200]}\n```\n"
-            f"```mlir\n{str(r.get('program_b') or r.get('ir_b') or r.get('tgt') or '')[:2200]}\n```",
-            str(r.get("label") or r.get("verdict") or "").upper().strip(),
+        mlir_rows = _load_hf_eval_rows(
+            "mlirbench/MLIRBench",
+            max_items=eff_n,
+            pool_size=max(640, eff_n * 10),
+            sample_seed=sample_seed,
+            filter_fn=_valid_mlir_row,
+            hf_token=hf_token,
         )
-        for r in mlir_rows[:eff_n]
-    ]
-    if len(mlir_items) < eff_n:
-        for fq, flbl in build_offline_mlir_exact_pool(min_items=eff_n, seed=sample_seed):
-            if len(mlir_items) >= eff_n:
-                break
-            mlir_items.append((fq, flbl))
+        mlir_items: list[tuple[str, str]] = [
+            (
+                f"Classify the MLIR pair strictly as `EQUIV`, `DIVERGE`, or `ERROR`, and end your response with the exact final line `Verdict: <LABEL>`:\n"
+                f"```mlir\n{str(r.get('program_a') or r.get('ir_a') or r.get('src') or '')[:2200]}\n```\n"
+                f"```mlir\n{str(r.get('program_b') or r.get('ir_b') or r.get('tgt') or '')[:2200]}\n```",
+                str(r.get("label") or r.get("verdict") or "").upper().strip(),
+            )
+            for r in mlir_rows[:eff_n]
+        ]
+        if len(mlir_items) < eff_n:
+            for fq, flbl in build_offline_mlir_exact_pool(min_items=eff_n, seed=sample_seed):
+                if len(mlir_items) >= eff_n:
+                    break
+                mlir_items.append((fq, flbl))
 
-    mlir_preds = generate_gemma4_replies_batched(
-        bundle,
-        [q for q, _ in mlir_items],
-        system_harness=_h_for("mlir_compiler"),
-        max_new_tokens=2048,
-        guaranteed_answer_tokens=768,
-        batch_size=eval_batch_size,
-    )
-    mlir_hits = sum(1 for (_, lbl), pred in zip(mlir_items, mlir_preds) if extract_strict_final_verdict(pred) == lbl)
-    tracks["4_mlirbench"] = {
-        "accuracy": round(mlir_hits / len(mlir_items), 4),
-        "evaluated": len(mlir_items),
-        "ci95_halfwidth": _wilson_95_halfwidth(mlir_hits, len(mlir_items)),
-        "scoring_mode": "strict_exact_match",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="4_mlirbench", **tracks["4_mlirbench"])
+        mlir_preds = generate_gemma4_replies_batched(
+            bundle,
+            [q for q, _ in mlir_items],
+            system_harness=_h_for("mlir_compiler"),
+            max_new_tokens=2048,
+            guaranteed_answer_tokens=768,
+            batch_size=eval_batch_size,
+        )
+        mlir_hits = sum(1 for (_, lbl), pred in zip(mlir_items, mlir_preds) if extract_strict_final_verdict(pred) == lbl)
+        tracks["4_mlirbench"] = {
+            "accuracy": round(mlir_hits / len(mlir_items), 4),
+            "evaluated": len(mlir_items),
+            "ci95_halfwidth": _wilson_95_halfwidth(mlir_hits, len(mlir_items)),
+            "scoring_mode": "strict_exact_match",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="4_mlirbench", **tracks["4_mlirbench"])
 
     # Track 6: DeepSWE (`n >= 50..96` multi-file `git apply` + test suite execution)
-    dswe_pool = build_deepswe_expanded_pool(DEEPSWE_EXEC_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
-    dswe_selected = dswe_pool[:eff_n]
-    dswe_replies = generate_gemma4_replies_batched(
-        bundle,
-        [item["prompt"] for item in dswe_selected],
-        system_harness=_h_for("terminal_swe"),
-        max_new_tokens=2560,
-        guaranteed_answer_tokens=2048,
-        batch_size=max(1, min(eval_batch_size, 4)),
-    )
-    dswe_pass = 0
-    for item, ans in zip(dswe_selected, dswe_replies):
-        res = verify_deepswe_patch_or_code(
-            ans,
-            repo_files=item["repo_files"],
-            target_relpath=item["target_relpath"],
-            test_cmd=item["test_cmd"],
-            lang=item["lang"],
+    if "6_deep_swe" not in tracks:
+        dswe_pool = build_deepswe_expanded_pool(DEEPSWE_EXEC_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
+        dswe_selected = dswe_pool[:eff_n]
+        dswe_replies = generate_gemma4_replies_batched(
+            bundle,
+            [item["prompt"] for item in dswe_selected],
+            system_harness=_h_for("terminal_swe"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=max(1, min(eval_batch_size, 12)),
         )
-        if res.get("passed"):
-            dswe_pass += 1
-    tracks["6_deep_swe"] = {
-        "score": round(dswe_pass / len(dswe_selected), 4),
-        "evaluated": len(dswe_selected),
-        "ci95_halfwidth": _wilson_95_halfwidth(dswe_pass, len(dswe_selected)),
-        "scoring_mode": "sandbox_exit_code",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="6_deep_swe", **tracks["6_deep_swe"])
+        dswe_pass = 0
+        for item, ans in zip(dswe_selected, dswe_replies):
+            res = verify_deepswe_patch_or_code(
+                ans,
+                repo_files=item["repo_files"],
+                target_relpath=item["target_relpath"],
+                test_cmd=item["test_cmd"],
+                lang=item["lang"],
+            )
+            if res.get("passed"):
+                dswe_pass += 1
+        tracks["6_deep_swe"] = {
+            "score": round(dswe_pass / len(dswe_selected), 4),
+            "evaluated": len(dswe_selected),
+            "ci95_halfwidth": _wilson_95_halfwidth(dswe_pass, len(dswe_selected)),
+            "scoring_mode": "sandbox_exit_code",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="6_deep_swe", **tracks["6_deep_swe"])
 
     # Track 7: HDL Suite (`n >= 50..96` live Verilator `-sv -Wall` + Yosys synthesis + cycle-accurate testbench simulation!)
-    hdl_pool = build_hdl_eval_suite_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
-    hdl_selected = hdl_pool[:eff_n]
-    hdl_replies = generate_gemma4_replies_batched(
-        bundle,
-        [it["prompt"] for it in hdl_selected],
-        system_harness=_h_for("hdl_rtl_formal"),
-        max_new_tokens=2560,
-        guaranteed_answer_tokens=2048,
-        batch_size=eval_batch_size,
-    )
-    hdl_pass = sum(
-        1 for it, ans in zip(hdl_selected, hdl_replies) if verify_hdl_rtl_code(ans, testbench_sv=it["testbench_sv"])["passed"]
-    )
-    tracks["7_hdl_cvdp_and_verilogeval_v2"] = {
-        "verilator_yosys_pass_rate": round(hdl_pass / len(hdl_selected), 4),
-        "evaluated": len(hdl_selected),
-        "ci95_halfwidth": _wilson_95_halfwidth(hdl_pass, len(hdl_selected)),
-        "scoring_mode": "sandbox_exit_code",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="7_hdl_cvdp_and_verilogeval_v2", **tracks["7_hdl_cvdp_and_verilogeval_v2"])
+    if "7_hdl_cvdp_and_verilogeval_v2" not in tracks:
+        hdl_pool = build_hdl_eval_suite_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
+        hdl_selected = hdl_pool[:eff_n]
+        hdl_replies = generate_gemma4_replies_batched(
+            bundle,
+            [it["prompt"] for it in hdl_selected],
+            system_harness=_h_for("hdl_rtl_formal"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=eval_batch_size,
+        )
+        hdl_pass = sum(
+            1 for it, ans in zip(hdl_selected, hdl_replies) if verify_hdl_rtl_code(ans, testbench_sv=it["testbench_sv"])["passed"]
+        )
+        tracks["7_hdl_cvdp_and_verilogeval_v2"] = {
+            "verilator_yosys_pass_rate": round(hdl_pass / len(hdl_selected), 4),
+            "evaluated": len(hdl_selected),
+            "ci95_halfwidth": _wilson_95_halfwidth(hdl_pass, len(hdl_selected)),
+            "scoring_mode": "sandbox_exit_code",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="7_hdl_cvdp_and_verilogeval_v2", **tracks["7_hdl_cvdp_and_verilogeval_v2"])
 
     # Track 8: Aesthetic Interactive & Vector Suite (`n >= 50..96` Playwright + resvg + Intel Arc Pro B50 `xpu:0` RLRF)
-    aes_pool = build_aesthetic_eval_pool(AESTHETIC_RLRF_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
-    aes_selected = aes_pool[:eff_n]
-    aes_replies = generate_gemma4_replies_batched(
-        bundle,
-        [ap for _, ap in aes_selected],
-        system_harness=_h_for("aesthetic_ui_svg_3d"),
-        max_new_tokens=2560,
-        guaranteed_answer_tokens=2048,
-        batch_size=eval_batch_size,
-    )
-    aes_scores: list[float] = []
-    for (kind, _), ans in zip(aes_selected, aes_replies):
-        ren = render_html_playwright_and_check_dom(ans) if kind == "html" else render_svg_to_rgb_tensor(ans)
-        if ren.get("rendered") and "rgb_u8" in ren:
-            imgs = ren["rgb_u8"]
-            sc = b50_bridge.score_rendered_aesthetics(imgs) if b50_bridge is not None else compute_rendered_aesthetic_metrics_xpu(imgs, torch.device("cpu"))
-            mean_q = sum(x["composite_q_aesthetic"] for x in sc) / len(sc)
-            penalty = 0.25 if ren.get("banned_purple_gradient") else 0.0
-            overflow_pen = 0.20 if (ren.get("dom_no_overflow") is False) else 0.0
-            aes_scores.append(max(0.0, min(1.0, mean_q - penalty - overflow_pen)))
-        else:
-            aes_scores.append(0.0)
-    tracks["8_aesthetic_artifacts_svg_suite"] = {
-        "mean_rendered_q_aesthetic": round(sum(aes_scores) / len(aes_scores), 4),
-        "evaluated": len(aes_selected),
-        "ci95_halfwidth": _wilson_95_halfwidth(sum(aes_scores), len(aes_selected)),
-        "scoring_mode": "rendered_viewport_rlrf",
-    }
-    emit_event("eval_track_done", stage=stage_label, track="8_aesthetic_artifacts_svg_suite", **tracks["8_aesthetic_artifacts_svg_suite"])
+    if "8_aesthetic_artifacts_svg_suite" not in tracks:
+        aes_pool = build_aesthetic_eval_pool(AESTHETIC_RLRF_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
+        aes_selected = aes_pool[:eff_n]
+        aes_replies = generate_gemma4_replies_batched(
+            bundle,
+            [ap for _, ap in aes_selected],
+            system_harness=_h_for("aesthetic_ui_svg_3d"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=eval_batch_size,
+        )
+        aes_scores: list[float] = []
+        for (kind, _), ans in zip(aes_selected, aes_replies):
+            ren = render_html_playwright_and_check_dom(ans) if kind == "html" else render_svg_to_rgb_tensor(ans)
+            if ren.get("rendered") and "rgb_u8" in ren:
+                imgs = ren["rgb_u8"]
+                sc = b50_bridge.score_rendered_aesthetics(imgs) if b50_bridge is not None else compute_rendered_aesthetic_metrics_xpu(imgs, torch.device("cpu"))
+                mean_q = sum(x["composite_q_aesthetic"] for x in sc) / len(sc)
+                penalty = 0.25 if ren.get("banned_purple_gradient") else 0.0
+                overflow_pen = 0.20 if (ren.get("dom_no_overflow") is False) else 0.0
+                aes_scores.append(max(0.0, min(1.0, mean_q - penalty - overflow_pen)))
+            else:
+                aes_scores.append(0.0)
+        tracks["8_aesthetic_artifacts_svg_suite"] = {
+            "mean_rendered_q_aesthetic": round(sum(aes_scores) / len(aes_scores), 4),
+            "evaluated": len(aes_selected),
+            "ci95_halfwidth": _wilson_95_halfwidth(sum(aes_scores), len(aes_selected)),
+            "scoring_mode": "rendered_viewport_rlrf",
+        }
+        _save_partial()
+        emit_event("eval_track_done", stage=stage_label, track="8_aesthetic_artifacts_svg_suite", **tracks["8_aesthetic_artifacts_svg_suite"])
 
     # Held-Out 2025-2026 World Knowledge Verification Audit
     wk_rng = random.Random(sample_seed ^ 0x909)

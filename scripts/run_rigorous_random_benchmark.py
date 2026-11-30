@@ -137,6 +137,7 @@ def main() -> None:
                 hf_token=hf_token,
                 b50_bridge=b50,
                 enforce_gate3_contract=(args.items_per_track >= 50),
+                partial_cache_path=base_cache_path.with_suffix(".partial.json"),
             )
             atomic_write_json(base_cache_path, base_eval)
 
@@ -170,6 +171,7 @@ def main() -> None:
             hf_token=hf_token,
             b50_bridge=b50,
             enforce_gate3_contract=(args.items_per_track >= 50),
+            partial_cache_path=reports_dir / f"RIGOROUS_N{args.items_per_track}_SEED{args.seed}_{args.campaign_tag}_STAND.partial.json",
         )
 
         guard_eval = None
