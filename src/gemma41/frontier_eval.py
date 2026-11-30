@@ -1206,7 +1206,7 @@ def evaluate_8track_frontier_and_feel(
         with_harness=has_any_harness,
     )
     if hasattr(bundle, "enable_gpu_nvfp4_eval_cache") and torch.cuda.is_available():
-        bundle.enable_gpu_nvfp4_eval_cache("cuda:0")
+        bundle.enable_gpu_nvfp4_eval_cache()
     tracks: dict[str, Any] = {}
 
     def _h_for(domain_key: str) -> str:
@@ -1280,7 +1280,7 @@ def evaluate_8track_frontier_and_feel(
 
     has_mm_hle = any(it["image"] is not None for it in hle_items)
     if has_mm_hle and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
-        bundle.set_vision_tower_mode(device="cuda:0", trainable=False)
+        bundle.set_vision_tower_mode(trainable=False)
 
     txt_idxs = [i for i, it in enumerate(hle_items) if it["image"] is None]
     hle_preds = [""] * len(hle_items)
@@ -1646,7 +1646,7 @@ def evaluate_hfe_family_pass4(
 
     has_mm = any(fam.get("image") is not None for fam in chosen)
     if has_mm and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
-        bundle.set_vision_tower_mode(device="cuda:0", trainable=False)
+        bundle.set_vision_tower_mode(trainable=False)
 
     # Batch pure-text draws via `generate_gemma4_replies_batched` and execute multimodal draws via `generate_gemma4_reply(..., image=...)`
     txt_prompts: list[str] = []

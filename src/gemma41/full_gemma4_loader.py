@@ -112,6 +112,27 @@ def load_gemma4_multimodal_processor(base_dir: str | Path, tokenizer: Any = None
         return Gemma4PilImageTextProcessor(image_processor=img_proc, tokenizer=tok)
 
 
+def detect_workstation_cuda_topology(requested_device: str | torch.device = "cuda:0") -> tuple[torch.device, torch.device | None]:
+    """Auto-detect Option A Dual-Blackwell (`RTX PRO 4000 24 GB` + `RTX 5070 Ti 16 GB` = `40 GB` SM120 GDDR7).
+    Always assigns `primary_device` to the largest-VRAM GPU (`24 GB`) regardless of PCIe slot enumeration (`cuda:0` vs `cuda:1`),
+    and assigns `secondary_device` to the high-bandwidth companion GPU (`16 GB RTX 5070 Ti @ 896 GB/s`).
+    """
+    req_str = str(requested_device)
+    if not torch.cuda.is_available() or req_str.startswith("cpu"):
+        return torch.device(requested_device), None
+    n_gpus = torch.cuda.device_count()
+    if n_gpus >= 2 and req_str in ("auto", "cuda", "cuda:0") and os.environ.get("GEMMA41_DISABLE_MULTI_GPU", "0") != "1":
+        ranked = sorted(
+            range(n_gpus),
+            key=lambda idx: (torch.cuda.get_device_properties(idx).total_memory, -idx),
+            reverse=True,
+        )
+        pri = torch.device(f"cuda:{ranked[0]}")
+        sec = torch.device(f"cuda:{ranked[1]}")
+        return pri, sec
+    return torch.device(requested_device), None
+
+
 class LoadedSplitGemma4Bundle:
     def __init__(
         self,
@@ -125,6 +146,8 @@ class LoadedSplitGemma4Bundle:
         *,
         prefetcher: DoubleBufferedPCIePrefetcher | None = None,
         batched_opt: Batched3DExpertApolloOptimizer | None = None,
+        primary_device: torch.device | None = None,
+        secondary_device: torch.device | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -135,6 +158,8 @@ class LoadedSplitGemma4Bundle:
         self.base_dir = base_dir
         self.prefetcher = prefetcher
         self.batched_opt = batched_opt
+        self.primary_device = primary_device or next(model.parameters()).device
+        self.secondary_device = secondary_device
         self._eval_cache_active = False
 
     def set_expert_lr(self, lr: float) -> None:
@@ -142,12 +167,12 @@ class LoadedSplitGemma4Bundle:
         if self.batched_opt is not None:
             self.batched_opt.lr = float(lr)
 
-    def set_vision_tower_mode(self, *, device: str | torch.device = "cuda:0", trainable: bool = False) -> int:
+    def set_vision_tower_mode(self, *, device: str | torch.device | None = None, trainable: bool = False) -> int:
         """Move Gemma-4's native multimodal vision encoder + projector (`vision_tower` / `embed_vision`)
-        onto `device` (`cuda:0` for Stage-2 multimodal alignment and Gate-3 multimodal HFE evaluation,
+        onto `device` (`primary_device` by default for Stage-2 multimodal alignment and Gate-3 multimodal HFE,
         or `cpu` during 24K long-context text SFT) and toggle gradient computation cleanly.
         """
-        dev = torch.device(device)
+        dev = self.primary_device if device is None else torch.device(device)
         moved_params = 0
         for child_name, child_mod in self.model.model.named_children():
             if child_name != "language_model":
@@ -158,31 +183,44 @@ class LoadedSplitGemma4Bundle:
             torch.cuda.empty_cache()
         return moved_params
 
-    def enable_gpu_nvfp4_eval_cache(self, device: torch.device | str = "cuda:0", *, max_layers: int = 30) -> float:
+    def enable_gpu_nvfp4_eval_cache(self, device: torch.device | str | None = None, *, max_layers: int = 30) -> float:
         if self._eval_cache_active:
             return 0.0
         if self.prefetcher is not None:
             self.prefetcher.release_vram_buffers()
-        # Always free any leftover `.grad` tensors on active parameters (`~4.3 GiB`!) before caching eval experts!
         self.model.zero_grad(set_to_none=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        dev = torch.device(device)
+        pri_dev = self.primary_device if device is None else torch.device(device)
+        sec_dev = self.secondary_device if (self.secondary_device is not None and self.secondary_device != pri_dev) else None
         total_b = 0
-        cached_cnt = 0
+        cached_pri = 0
+        cached_sec = 0
         for m in self.expert_modules[:max_layers]:
-            if dev.type == "cuda" and torch.cuda.mem_get_info(dev)[0] < int(1.4 * (1024**3)):
+            # Option A Dual-Blackwell (`RTX 5070 Ti 896 GB/s` + `RTX PRO 4000 24 GB`):
+            # Pack up to 18 layers first onto the faster `896 GB/s` secondary Blackwell GPU (retaining >=2.4 GiB free),
+            # then pack all remaining layers onto the 24 GB primary Blackwell GPU -> 30/30 layers 100% GDDR7 resident!
+            if sec_dev is not None and sec_dev.type == "cuda" and cached_sec < 18 and torch.cuda.mem_get_info(sec_dev)[0] >= int(2.4 * (1024**3)):
+                total_b += m.build_gpu_nvfp4_eval_cache(sec_dev)
+                m.expert_compute_device = sec_dev
+                cached_sec += 1
+                continue
+            if pri_dev.type == "cuda" and torch.cuda.mem_get_info(pri_dev)[0] < int(1.4 * (1024**3)):
                 break
-            total_b += m.build_gpu_nvfp4_eval_cache(dev)
-            cached_cnt += 1
+            total_b += m.build_gpu_nvfp4_eval_cache(pri_dev)
+            m.expert_compute_device = pri_dev
+            cached_pri += 1
         self._eval_cache_active = True
         gb = round(total_b / (1024**3), 2)
         emit_event(
             "gpu_nvfp4_eval_cache_built",
-            cached_layers=cached_cnt,
+            cached_layers=cached_pri + cached_sec,
+            primary_gpu_layers=cached_pri,
+            secondary_gpu_layers=cached_sec,
             cached_gb=gb,
-            vram_allocated_gb=round(torch.cuda.memory_allocated(dev) / (1024**3), 2),
+            vram_primary_gb=round(torch.cuda.memory_allocated(pri_dev) / (1024**3), 2) if pri_dev.type == "cuda" else 0.0,
+            vram_secondary_gb=round(torch.cuda.memory_allocated(sec_dev) / (1024**3), 2) if (sec_dev is not None and sec_dev.type == "cuda") else 0.0,
         )
         return gb
 
@@ -191,6 +229,7 @@ class LoadedSplitGemma4Bundle:
             return
         for m in self.expert_modules:
             m.release_gpu_nvfp4_eval_cache()
+            m.expert_compute_device = m._train_expert_device
         self._eval_cache_active = False
         gc.collect()
         if torch.cuda.is_available():
@@ -364,8 +403,13 @@ def load_split_memory_gemma4_nvfp4(
     + `~28.55 GB` DDR5 `Block16FP8MasterMatrix` expert bank) with zero dense 50 GB BF16 allocation spike!
     """
     bdir = Path(base_model_dir)
-    dev = torch.device(device)
-    emit_event("loading_split_gemma4_start", base_dir=str(bdir), device=str(dev))
+    dev, sec_dev = detect_workstation_cuda_topology(device)
+    emit_event(
+        "loading_split_gemma4_start",
+        base_dir=str(bdir),
+        device=str(dev),
+        secondary_device=(str(sec_dev) if sec_dev is not None else None),
+    )
 
     raw_cfg_dict = json.loads((bdir / "config.json").read_text(encoding="utf-8"))
     clean_cfg_dict = copy.deepcopy(raw_cfg_dict)
@@ -412,16 +456,25 @@ def load_split_memory_gemma4_nvfp4(
 
     layer_expert_dicts: list[dict[tuple[int, str], Block16FP8MasterMatrix]] = [{} for _ in range(num_layers)]
     contiguous_banks: list[ContiguousLayerExpertBank] = []
+    layer_train_devices: list[torch.device] = [dev for _ in range(num_layers)]
     if use_turbo_grouped_engine:
+        sec_hbm_layers = 0
         if hbm_resident_layers == "auto":
             if dev.type == "cuda" and torch.cuda.is_available():
                 total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
-                if total_vram_gib >= 65.0:
-                    num_hbm = num_layers  # A100 80GB / H100 80GB: 100% HBM residency (0 PCIe traffic!)
+                if sec_dev is not None and sec_dev.type == "cuda":
+                    # Option A Dual-Blackwell (`24 GB RTX PRO 4000` + `16 GB RTX 5070 Ti` = `40 GB` SM120 GDDR7):
+                    # Host ~11-12 permanent FP8 expert banks on the fast `896 GB/s` 5070 Ti + ~6-8 banks on the 24 GB card!
+                    sec_total_gib = torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
+                    sec_hbm_layers = min(12, max(0, int((sec_total_gib - 4.2) // 0.90)))
+                    pri_hbm_layers = min(num_layers - sec_hbm_layers, max(0, int((total_vram_gib - 15.5) // 0.90)))
+                    num_hbm = sec_hbm_layers + pri_hbm_layers
+                elif total_vram_gib >= 65.0:
+                    num_hbm = num_layers  # G4 96GB / H100 80GB / A100 80GB: 100% HBM residency (0 PCIe traffic!)
                 elif total_vram_gib >= 36.0:
                     num_hbm = min(num_layers, 18)  # A100 40GB: 18/30 layers in HBM + 12 double-buffered in RAM
                 else:
-                    num_hbm = 0  # 24GB Blackwell SFF: 0 permanent HBM expert banks, 30 pinned DDR5 banks
+                    num_hbm = 0  # Single 16GB/24GB GPU: 0 permanent HBM expert banks, 30 pinned DDR5 banks
             else:
                 num_hbm = 0
         else:
@@ -432,9 +485,18 @@ def load_split_memory_gemma4_nvfp4(
             layers=num_layers,
             experts_per_layer=num_experts,
             hbm_resident_layers=num_hbm,
+            secondary_gpu_resident_layers=sec_hbm_layers,
         )
         for l_idx in range(num_layers):
-            res_dev: torch.device | str = dev if l_idx < num_hbm else "cpu"
+            if sec_dev is not None and l_idx < sec_hbm_layers:
+                res_dev: torch.device | str = sec_dev
+                layer_train_devices[l_idx] = sec_dev
+            elif l_idx < num_hbm:
+                res_dev = dev
+                layer_train_devices[l_idx] = dev
+            else:
+                res_dev = "cpu"
+                layer_train_devices[l_idx] = dev
             contiguous_banks.append(
                 ContiguousLayerExpertBank.allocate_empty(
                     l_idx, num_experts, moe_inter_dim, hid_dim, pin_memory=pin_ddr5_experts, resident_device=res_dev
@@ -446,6 +508,8 @@ def load_split_memory_gemma4_nvfp4(
         s_mod = SplitMemoryMoEExpertModule(
             l_idx, num_experts, layer_expert_dicts[l_idx], expert_opt, nvfp4_qat=nvfp4_qat
         )
+        s_mod.expert_compute_device = layer_train_devices[l_idx]
+        s_mod._train_expert_device = layer_train_devices[l_idx]
         model.model.language_model.layers[l_idx].experts = s_mod
         expert_modules.append(s_mod)
 
@@ -481,7 +545,7 @@ def load_split_memory_gemma4_nvfp4(
                 in_s = sf.get_tensor(f"{prefix}.input_scale")
                 if use_turbo_grouped_engine:
                     contiguous_banks[l_idx].load_expert_nvfp4_slice(
-                        e_idx, proj_name, w_u8, ws_fp8, ws2_f32, in_s, compute_device=dev
+                        e_idx, proj_name, w_u8, ws_fp8, ws2_f32, in_s, compute_device=layer_train_devices[l_idx]
                     )
                 else:
                     layer_expert_dicts[l_idx][(e_idx, proj_name)] = Block16FP8MasterMatrix.from_modelopt_nvfp4(
@@ -568,4 +632,6 @@ def load_split_memory_gemma4_nvfp4(
         base_dir=bdir,
         prefetcher=prefetcher,
         batched_opt=batched_opt,
+        primary_device=dev,
+        secondary_device=sec_dev,
     )

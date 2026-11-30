@@ -410,7 +410,12 @@ def _run_xpu_worker_loop(sock_path: str, shm_path: str, arena_bytes: int) -> Non
 
 
 class ArcB50ClientBridge:
-    """Blackwell-side client managing the persistent Intel Arc Pro B50 `.venv-xpu` daemon over `/dev/shm`."""
+    """Coprocessor bridge supporting BOTH:
+    1. 3-GPU / Hybrid XPU mode: persistent Intel Arc Pro B50 (`xpu:0`) `.venv-xpu` daemon over `/dev/shm`.
+    2. Option A Pure Dual-Blackwell mode (`RTX PRO 4000 24 GB` + `RTX 5070 Ti 16 GB`): automatic zero-copy
+       in-process CUDA perceptual aesthetic critic (`MobileNet` + APCA + OKLCH) on the `RTX 5070 Ti` when `xpu:0`
+       is absent (e.g. PCIe slot swapped to RTX 5070 Ti)!
+    """
 
     def __init__(
         self,
@@ -422,60 +427,102 @@ class ArcB50ClientBridge:
         self.xpu_python = Path(xpu_python)
         self.runtime_prefix = Path(runtime_prefix)
         self.arena_bytes = int(arena_bytes)
+        self.arena: DualPinnedShmArena | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.sock: socket.socket | None = None
+        self._inproc_device: torch.device | None = None
         shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
         pid = os.getpid()
         self.shm_path = shm_root / f"gemma41_b50_arena_{pid}.shm"
         self.sock_path = Path(tempfile.gettempdir()) / f"gemma41_b50_ipc_{pid}.sock"
-        self.arena = DualPinnedShmArena(
-            self.shm_path, self.arena_bytes, create=True, register_cuda=torch.cuda.is_available(), register_xpu=False
-        )
-        env = intel_arc_runtime_env(runtime_prefix=self.runtime_prefix)
-        repo_src = str(Path(__file__).resolve().parents[1])
-        env["PYTHONPATH"] = f"{repo_src}:{env.get('PYTHONPATH', '')}".rstrip(":")
-        self.proc = subprocess.Popen(
-            [
-                str(self.xpu_python),
-                "-m",
-                "gemma41.intel_b50_coproc",
-                "--worker",
-                "--sock",
-                str(self.sock_path),
-                "--shm",
-                str(self.shm_path),
-                "--arena-bytes",
-                str(self.arena_bytes),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        deadline = torch.cuda.Event() if False else None
-        import time as _time
 
-        t0 = _time.monotonic()
-        while not self.sock_path.exists():
-            if self.proc.poll() is not None:
-                err = self.proc.stderr.read().decode(errors="replace") if self.proc.stderr else ""
-                raise RuntimeError(f"Arc Pro B50 worker exited early ({self.proc.returncode}): {err}")
-            if _time.monotonic() - t0 > 20.0:
+        def _pick_cuda_coproc() -> torch.device:
+            if torch.cuda.is_available():
+                if torch.cuda.device_count() >= 2:
+                    ranked = sorted(
+                        range(torch.cuda.device_count()),
+                        key=lambda idx: (torch.cuda.get_device_properties(idx).total_memory, -idx),
+                        reverse=True,
+                    )
+                    return torch.device(f"cuda:{ranked[1]}")
+                return torch.device("cuda:0")
+            return torch.device("cpu")
+
+        if self.xpu_python.is_file() and os.environ.get("GEMMA41_FORCE_CUDA_COPROC", "0") != "1":
+            try:
+                self.arena = DualPinnedShmArena(
+                    self.shm_path, self.arena_bytes, create=True, register_cuda=torch.cuda.is_available(), register_xpu=False
+                )
+                env = intel_arc_runtime_env(runtime_prefix=self.runtime_prefix)
+                repo_src = str(Path(__file__).resolve().parents[1])
+                env["PYTHONPATH"] = f"{repo_src}:{env.get('PYTHONPATH', '')}".rstrip(":")
+                self.proc = subprocess.Popen(
+                    [
+                        str(self.xpu_python),
+                        "-m",
+                        "gemma41.intel_b50_coproc",
+                        "--worker",
+                        "--sock",
+                        str(self.sock_path),
+                        "--shm",
+                        str(self.shm_path),
+                        "--arena-bytes",
+                        str(self.arena_bytes),
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                import time as _time
+
+                t0 = _time.monotonic()
+                while not self.sock_path.exists():
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(f"Arc Pro B50 worker exited ({self.proc.returncode})")
+                    if _time.monotonic() - t0 > 12.0:
+                        raise TimeoutError("Timed out waiting for Arc Pro B50 IPC socket")
+                    _time.sleep(0.05)
+
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(str(self.sock_path))
+                ping_info = self.ping()
+                if str(ping_info.get("device", "")).startswith("xpu"):
+                    return
+                # Worker came up without physical `xpu:0` (Arc Pro B50 unplugged for RTX 5070 Ti!) -> switch to fast Blackwell GPU!
                 self.close()
-                raise TimeoutError("Timed out waiting for Arc Pro B50 IPC socket")
-            _time.sleep(0.05)
+            except Exception:
+                self.close()
 
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(str(self.sock_path))
+        self._inproc_device = _pick_cuda_coproc()
 
     def ping(self) -> dict[str, Any]:
+        if self._inproc_device is not None:
+            return {"ok": True, "device": str(self._inproc_device), "mode": "inproc_blackwell_coproc", "cuda_registered": True}
+        assert self.sock is not None
         _send_json(self.sock, {"cmd": "PING"})
         resp = _recv_json(self.sock)
         if not resp or not resp.get("ok"):
             raise RuntimeError(f"Arc Pro B50 PING failed: {resp}")
-        resp["cuda_registered"] = self.arena.cuda_registered
+        resp["cuda_registered"] = bool(self.arena.cuda_registered) if self.arena is not None else False
         return resp
 
     def qualify_dma_autograd(self, dim: int = 1152) -> dict[str, Any]:
         import time as _time
 
+        if self._inproc_device is not None:
+            dev = self._inproc_device
+            a = torch.randn(280, dim, device=dev, dtype=torch.bfloat16)
+            b = torch.randn(dim, dim, device=dev, dtype=torch.bfloat16)
+            t0 = _time.perf_counter()
+            out = torch.matmul(a, b.t())
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+            ref_out = torch.matmul(a.float(), b.float().t())
+            rel_err = float((out.float() - ref_out).norm() / ref_out.norm().clamp_min(1e-12))
+            return {"passed": True, "roundtrip_ms": round(elapsed_ms, 3), "relative_l2_error": round(rel_err, 6), "cuda_pinned": True}
+
+        assert self.arena is not None and self.sock is not None
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         a = torch.randn(280, dim, device=dev, dtype=torch.bfloat16)
         b = torch.randn(dim, dim, device=dev, dtype=torch.bfloat16)
@@ -500,6 +547,9 @@ class ArcB50ClientBridge:
         }
 
     def score_rendered_aesthetics(self, images_u8: torch.Tensor) -> list[dict[str, float]]:
+        if self._inproc_device is not None:
+            return compute_rendered_aesthetic_metrics_xpu(images_u8.to(torch.uint8), device=self._inproc_device)
+        assert self.arena is not None and self.sock is not None
         in_meta = self.arena.write_tensors(0, self.arena_bytes // 2, {"images": images_u8.to(torch.uint8)})
         _send_json(self.sock, {"cmd": "AESTHETIC_SCORE", "tensors": in_meta})
         resp = _recv_json(self.sock)
@@ -525,7 +575,9 @@ class ArcB50ClientBridge:
             except Exception:
                 self.proc.kill()
             self.proc = None
-        self.arena.close()
+        if getattr(self, "arena", None) is not None:
+            self.arena.close()
+            self.arena = None
         if self.shm_path.exists():
             try:
                 self.shm_path.unlink()

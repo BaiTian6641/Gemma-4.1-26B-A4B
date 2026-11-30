@@ -169,7 +169,7 @@ def run_stage1_shuffled_sft(
     catalog = json.loads((shards_dir / "CATALOG.json").read_text(encoding="utf-8"))
     mixer = WindowedSampleMixer(catalog, seed=41026, epoch=0, window_shards=8, state=resume_mixer_state)
 
-    dev = torch.device("cuda:0")
+    dev = getattr(bundle, "primary_device", torch.device("cuda:0"))
     bundle.release_gpu_nvfp4_eval_cache()
     bundle.model.train()
     bundle.set_expert_lr(lr)
@@ -419,7 +419,7 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     3. Unfreezes Gemma-4's native `~550M` Vision Tower on `cuda:0` (`set_vision_tower_mode(trainable=True)`) and trains
        `~15%` real multimodal (`image + text`) rendered UI/chart alignment steps end-to-end.
     """
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dev = getattr(bundle, "primary_device", torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
     prompt_pool = load_stage2_real_prompt_pool(work_root, min_prompts=2000, seed=42035)
     target_rollout_prompts = max(int(steps), int(onpolicy_rollout_prompts)) if onpolicy_rollout_prompts > 0 else max(int(steps), 48)
     target_rollout_prompts = min(len(prompt_pool), target_rollout_prompts)
@@ -427,7 +427,7 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     # Phase A: Harvest true on-policy `T=0.8` multi-rollouts in fast NVFP4 cached batches!
     bundle.set_vision_tower_mode(device="cpu", trainable=False)
     if dev.type == "cuda":
-        bundle.enable_gpu_nvfp4_eval_cache(dev)
+        bundle.enable_gpu_nvfp4_eval_cache()
 
     onpolicy_pairs: list[dict[str, Any]] = []
     b50_deltas: list[float] = []
@@ -714,10 +714,10 @@ def run_guard_rsi_outer_round(
     all_sibling = build_guard_verifiable_sibling_pool(work_root, min_tasks=320, seed=41026 + round_idx)
     extra_harvest = [t for t in all_sibling if t["id"] not in excl_ids]
 
-    dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dev = getattr(bundle, "primary_device", torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
     bundle.set_vision_tower_mode(device="cpu", trainable=False)
     if dev.type == "cuda":
-        bundle.enable_gpu_nvfp4_eval_cache(dev)
+        bundle.enable_gpu_nvfp4_eval_cache()
 
     def _model_batch_gen(prompts: list[str], sys_harness: str, temp: float) -> list[str]:
         return generate_gemma4_replies_batched(

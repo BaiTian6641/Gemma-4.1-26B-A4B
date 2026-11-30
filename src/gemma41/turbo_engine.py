@@ -947,6 +947,10 @@ class DoubleBufferedPCIePrefetcher:
         self.all_hbm_resident = self.enabled and all(b.gu_q_fp8.is_cuda for b in banks)
         self.h2d_stream = torch.cuda.Stream(device=device) if (self.enabled and not self.all_hbm_resident) else None
         self.opt_stream = torch.cuda.Stream(device=device) if self.enabled else None
+        self._opt_streams: dict[torch.device, torch.cuda.Stream] = (
+            {device: self.opt_stream} if self.opt_stream is not None else {}
+        )
+        self._d2h_grad_rings: dict[torch.device, list[Any]] = {}
         self._in_backward = False
         self._dirty_from_opt = False
         self._slots: list[dict[str, Any]] = []
@@ -964,16 +968,32 @@ class DoubleBufferedPCIePrefetcher:
                     }
                 )
 
+    def opt_stream_for(self, dev: torch.device) -> torch.cuda.Stream | None:
+        if not self.enabled or dev.type != "cuda":
+            return None
+        st = self._opt_streams.get(dev)
+        if st is None:
+            st = torch.cuda.Stream(device=dev)
+            self._opt_streams[dev] = st
+        return st
+
+    def d2h_ring_for(self, dev: torch.device) -> list[Any]:
+        ring = self._d2h_grad_rings.get(dev)
+        if ring is None:
+            ring = [None, None, 0]
+            self._d2h_grad_rings[dev] = ring
+        return ring
+
     def release_vram_buffers(self) -> None:
         self.synchronize_and_invalidate()
         self._slots.clear()
 
     def synchronize_and_invalidate(self) -> None:
-        """Wait for async `opt_stream` D2H master updates to finish and mark GPU staging slots dirty."""
+        """Wait for async `opt_stream` D2H master updates across all active Blackwell GPUs and mark staging slots dirty."""
         if self.enabled:
             cur = torch.cuda.current_stream(self.device)
-            if self.opt_stream is not None:
-                cur.wait_stream(self.opt_stream)
+            for dev_k, st_v in self._opt_streams.items():
+                torch.cuda.current_stream(dev_k).wait_stream(st_v)
             if self.h2d_stream is not None:
                 if self.opt_stream is not None:
                     self.h2d_stream.wait_stream(self.opt_stream)

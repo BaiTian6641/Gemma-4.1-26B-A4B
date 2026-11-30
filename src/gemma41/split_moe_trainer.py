@@ -450,6 +450,8 @@ class SplitMemoryMoEExpertModule(nn.Module):
         self.contiguous_bank: Any = None
         self.prefetcher: Any = None
         self.batched_opt: Any = None
+        self.expert_compute_device: torch.device | None = None
+        self._train_expert_device: torch.device | None = None
 
     def attach_turbo_engine(self, contiguous_bank: Any, prefetcher: Any, batched_opt: Any) -> None:
         self.contiguous_bank = contiguous_bank
@@ -552,16 +554,23 @@ class SplitMemoryMoEExpertModule(nn.Module):
         is_cuda = dev.type == "cuda"
         buf = self._get_or_alloc_3d_grad_buf(proj_kind, tuple(dw_gpu.shape), is_cuda)
         cnt = self._pending_3d_count.get(proj_kind, 0)
-        opt_stream = self.prefetcher.opt_stream if (is_cuda and self.prefetcher is not None) else None
+        opt_stream = (
+            self.prefetcher.opt_stream_for(dev)
+            if (is_cuda and self.prefetcher is not None and hasattr(self.prefetcher, "opt_stream_for"))
+            else (self.prefetcher.opt_stream if (is_cuda and self.prefetcher is not None) else None)
+        )
 
         if cnt == 0:
             self._pending_3d_sq_norm[proj_kind] = dw_gpu.detach().float().square().sum()
             if opt_stream is not None and buf.is_pinned():
-                # 2-slot D2H event ring on `prefetcher`: overlaps PCIe D2H with GPU backward while capping in-flight `dw_gpu` to <=2 layers!
-                d2h_ring = getattr(self.prefetcher, "_d2h_grad_events", None)
-                if d2h_ring is None:
-                    d2h_ring = [None, None, 0]
-                    setattr(self.prefetcher, "_d2h_grad_events", d2h_ring)
+                # Per-GPU 2-slot D2H event ring: overlaps PCIe D2H with GPU backward while capping in-flight `dw_gpu` to <=2 layers!
+                if hasattr(self.prefetcher, "d2h_ring_for"):
+                    d2h_ring = self.prefetcher.d2h_ring_for(dev)
+                else:
+                    d2h_ring = getattr(self.prefetcher, "_d2h_grad_events", None)
+                    if d2h_ring is None:
+                        d2h_ring = [None, None, 0]
+                        setattr(self.prefetcher, "_d2h_grad_events", d2h_ring)
                 slot_i = int(d2h_ring[2]) % 2
                 prev_ev = d2h_ring[slot_i]
                 if prev_ev is not None:
@@ -628,6 +637,21 @@ class SplitMemoryMoEExpertModule(nn.Module):
         return self.forward_routed(hidden_states, top_k_index, top_k_weights)
 
     def forward_routed(
+        self,
+        hidden_flat: torch.Tensor,
+        top_k_indices: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_dev = hidden_flat.device
+        target_dev = self.expert_compute_device
+        if target_dev is not None and target_dev.type == "cuda" and orig_dev != target_dev:
+            hidden_flat = hidden_flat.to(target_dev, non_blocking=True)
+            top_k_indices = top_k_indices.to(target_dev, non_blocking=True)
+            top_k_weights = top_k_weights.to(target_dev, non_blocking=True)
+        out = self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
+        return out.to(orig_dev, non_blocking=True) if out.device != orig_dev else out
+
+    def _forward_routed_impl(
         self,
         hidden_flat: torch.Tensor,
         top_k_indices: torch.Tensor,
@@ -702,8 +726,19 @@ class SplitMemoryMoEExpertModule(nn.Module):
     @torch.no_grad()
     def apply_accumulated_expert_step(self, *, grad_scale: float = 1.0, compute_device: torch.device) -> int:
         eff_scale = float(grad_scale)
-        if self.prefetcher is not None and self.prefetcher.opt_stream is not None and compute_device.type == "cuda":
-            torch.cuda.current_stream(compute_device).wait_stream(self.prefetcher.opt_stream)
+        eff_dev = (
+            self.expert_compute_device
+            if (self.expert_compute_device is not None and self.expert_compute_device.type == "cuda")
+            else compute_device
+        )
+        if self.prefetcher is not None and eff_dev.type == "cuda":
+            st = (
+                self.prefetcher.opt_stream_for(eff_dev)
+                if hasattr(self.prefetcher, "opt_stream_for")
+                else self.prefetcher.opt_stream
+            )
+            if st is not None:
+                torch.cuda.current_stream(eff_dev).wait_stream(st)
 
         if self.contiguous_bank is not None and self.batched_opt is not None:
             if not self._pending_3d_count:
@@ -724,9 +759,9 @@ class SplitMemoryMoEExpertModule(nn.Module):
                 if self._pending_3d_count.get(proj_kind, 0) <= 0:
                     continue
                 buf = self._pending_3d_grads[proj_kind]
-                g_gpu = buf.to(device=compute_device, non_blocking=buf.is_pinned())
-                q_cur = q_cpu if q_cpu.device == compute_device else q_cpu.to(device=compute_device, non_blocking=q_cpu.is_pinned())
-                s_cur = s_cpu if s_cpu.device == compute_device else s_cpu.to(device=compute_device, non_blocking=s_cpu.is_pinned())
+                g_gpu = buf.to(device=eff_dev, non_blocking=buf.is_pinned())
+                q_cur = q_cpu if q_cpu.device == eff_dev else q_cpu.to(device=eff_dev, non_blocking=q_cpu.is_pinned())
+                s_cur = s_cpu if s_cpu.device == eff_dev else s_cpu.to(device=eff_dev, non_blocking=s_cpu.is_pinned())
                 n_act = self.batched_opt.update_3d_bank(
                     layer_idx=self.layer_idx,
                     proj_kind=proj_kind,

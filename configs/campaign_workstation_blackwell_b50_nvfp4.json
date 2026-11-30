@@ -8,7 +8,10 @@
   "work_root": "/home/baitian6641/Gemma-4.1-26B-A4B/work",
   "hardware_profile": {
     "primary_gpu": "rtx_pro_4000_blackwell_sff_24gb_sm120",
-    "secondary_gpu": "intel_arc_pro_b50_16gb_xpu",
+    "secondary_gpu": "rtx_5070_ti_16gb_gddr7_896gbs_sm120",
+    "combined_blackwell_vram_gb": 40,
+    "dual_blackwell_moe_sharding": true,
+    "optional_coproc_xpu": "intel_arc_pro_b50_16gb_xpu_or_5070ti_fallback",
     "host_ram_gib": 62,
     "intel_arc_device": "xpu:0",
     "intel_arc_openvino_device": "GPU.0",
