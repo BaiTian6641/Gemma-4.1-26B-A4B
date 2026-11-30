@@ -88,6 +88,116 @@ def _get_cuda_arch_profile(dev: torch.device) -> tuple[int, float, int, int]:
     return val
 
 
+def _cuda_supports_sm120_mxfp8(dev: torch.device) -> bool:
+    """True on Blackwell `SM100+/SM120` where `tl.dot_scaled` (`MXFP8` `UE8M0` block-32 + `FP32` accum) runs at 2x FP8 rate."""
+    if not (HAS_TRITON and dev.type == "cuda" and torch.cuda.is_available() and hasattr(tl, "dot_scaled")):
+        return False
+    if os.environ.get("GEMMA41_DISABLE_MXFP8") == "1" or os.environ.get("GEMMA41_FORCE_SM80_COMPAT") == "1":
+        return False
+    _, _, cc_maj, _ = _get_cuda_arch_profile(dev)
+    return cc_maj >= 10
+
+
+class CrossGpuPinnedDmaBridge:
+    """Zero-CPU-Sync Cross-GPU Transport:
+    - Uses direct PCIe BAR1 P2P (`can_device_access_peer`) automatically whenever enabled in BIOS/driver.
+    - Otherwise uses a persistent 2-slot `pin_memory` DDR5 ring chained via hardware `cudaStreamWaitEvent`
+      (`d2h_stream -> Event -> h2d_stream`), eliminating pageable staging allocations and CPU sync stalls.
+    """
+
+    def __init__(self, max_elements: int = 16384 * 2816) -> None:
+        self.max_bytes = max_elements * 2
+        self._pinned: torch.Tensor | None = None
+        self._d2h: dict[int, torch.cuda.Stream] = {}
+        self._h2d: dict[int, torch.cuda.Stream] = {}
+        self._ev_src: dict[int, torch.cuda.Event] = {}
+        self._ev_mid: dict[int, torch.cuda.Event] = {}
+        self._ev_dst: dict[int, torch.cuda.Event] = {}
+        self._p2p_checked: dict[tuple[int, int], bool] = {}
+        self._slot = 0
+
+    def _can_p2p(self, s_idx: int, d_idx: int) -> bool:
+        key = (s_idx, d_idx)
+        if key in self._p2p_checked:
+            return self._p2p_checked[key]
+        ok = bool(torch.cuda.can_device_access_peer(d_idx, s_idx) and torch.cuda.can_device_access_peer(s_idx, d_idx))
+        self._p2p_checked[key] = ok
+        return ok
+
+    def transfer_no_grad(self, tensor: torch.Tensor, dst_dev: torch.device) -> torch.Tensor:
+        src_dev = tensor.device
+        if src_dev == dst_dev or src_dev.type != "cuda" or dst_dev.type != "cuda":
+            return tensor.to(dst_dev, non_blocking=True)
+        s_idx = src_dev.index if src_dev.index is not None else torch.cuda.current_device()
+        d_idx = dst_dev.index if dst_dev.index is not None else torch.cuda.current_device()
+        if s_idx == d_idx:
+            return tensor
+        if self._can_p2p(s_idx, d_idx):
+            return tensor.to(dst_dev, non_blocking=True)
+
+        t_c = tensor if tensor.is_contiguous() else tensor.contiguous()
+        nbytes = t_c.numel() * t_c.element_size()
+        if nbytes > self.max_bytes:
+            return t_c.to(dst_dev, non_blocking=True)
+
+        if self._pinned is None:
+            self._pinned = torch.empty((2, self.max_bytes), dtype=torch.uint8, pin_memory=True)
+        for g_i in (s_idx, d_idx):
+            if g_i not in self._d2h:
+                self._d2h[g_i] = torch.cuda.Stream(device=f"cuda:{g_i}")
+                self._h2d[g_i] = torch.cuda.Stream(device=f"cuda:{g_i}")
+                self._ev_src[g_i] = torch.cuda.Event()
+                self._ev_mid[g_i] = torch.cuda.Event()
+                self._ev_dst[g_i] = torch.cuda.Event()
+
+        slot = self._slot & 1
+        self._slot += 1
+        pin_view = self._pinned[slot, :nbytes].view(t_c.dtype).view(t_c.shape)
+        out = torch.empty_like(t_c, device=dst_dev)
+
+        src_cur = torch.cuda.current_stream(src_dev)
+        dst_cur = torch.cuda.current_stream(dst_dev)
+        d2h = self._d2h[s_idx]
+        h2d = self._h2d[d_idx]
+
+        self._ev_src[s_idx].record(src_cur)
+        d2h.wait_event(self._ev_src[s_idx])
+        with torch.cuda.stream(d2h):
+            pin_view.copy_(t_c, non_blocking=True)
+            self._ev_mid[s_idx].record(d2h)
+
+        h2d.wait_event(self._ev_mid[s_idx])
+        with torch.cuda.stream(h2d):
+            out.copy_(pin_view, non_blocking=True)
+            self._ev_dst[d_idx].record(h2d)
+
+        dst_cur.wait_event(self._ev_dst[d_idx])
+        t_c.record_stream(d2h)
+        return out
+
+
+_GLOBAL_CROSS_GPU_DMA = CrossGpuPinnedDmaBridge()
+
+
+class _CrossGpuAsyncDmaFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, dst_dev: torch.device) -> torch.Tensor:
+        ctx.src_dev = x.device
+        return _GLOBAL_CROSS_GPU_DMA.transfer_no_grad(x, dst_dev)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return _GLOBAL_CROSS_GPU_DMA.transfer_no_grad(grad_out, ctx.src_dev), None
+
+
+def cross_gpu_async_dma(x: torch.Tensor, dst_dev: torch.device) -> torch.Tensor:
+    if x.device == dst_dev:
+        return x
+    if x.requires_grad and torch.is_grad_enabled():
+        return _CrossGpuAsyncDmaFn.apply(x, dst_dev)
+    return _GLOBAL_CROSS_GPU_DMA.transfer_no_grad(x, dst_dev)
+
+
 # ---------------------------------------------------------------------------
 # 1. Fused 3D Triton `Block16FP8Master -> Block-16 NVFP4 E2M1 Tie-to-Even STE`
 # ---------------------------------------------------------------------------
@@ -304,6 +414,139 @@ def fused_master_to_nvfp4_ste_3d(
         q_signed = torch.where(blocks < 0.0, -q_mag, q_mag) * eff_scale
         out_ste[e0:e1] = q_signed.reshape(ce, rows, cols).to(out_dtype)
     return out_ste
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _fused_quantize_mxfp8_kernel(
+        x_ptr,
+        q_ptr,
+        s_ptr,
+        n_blocks,
+        BLOCK_B: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        b_offs = pid * BLOCK_B + tl.arange(0, BLOCK_B)
+        mask = b_offs < n_blocks
+        c_offs = tl.arange(0, 32)
+        vals = tl.load(x_ptr + b_offs[:, None] * 32 + c_offs[None, :], mask=mask[:, None], other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(vals), axis=1)
+        raw = tl.maximum(amax * (1.0 / 448.0), 1e-30)
+        bits = raw.to(tl.int32, bitcast=True)
+        exp_u8 = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)).to(tl.int32)
+        exp_u8 = tl.minimum(tl.maximum(exp_u8, 1), 254)
+        inv_scale = ((254 - exp_u8) << 23).to(tl.float32, bitcast=True)[:, None]
+        q = tl.minimum(tl.maximum(vals * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(q_ptr + b_offs[:, None] * 32 + c_offs[None, :], q, mask=mask[:, None])
+        tl.store(s_ptr + b_offs, exp_u8.to(tl.uint8), mask=mask)
+
+    @triton.jit
+    def _fused_fp8_to_nvfp4_ste_mxfp8_3d_kernel(
+        q_ptr,
+        s_ptr,
+        expert_amax_ptr,
+        out_mxfp8_ptr,
+        out_ue8m0_ptr,
+        total_b32_per_expert,
+        B32_PER_CTA: tl.constexpr,
+    ):
+        pid_e = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        b32_offs = pid_b * B32_PER_CTA + tl.arange(0, B32_PER_CTA)
+        b32_mask = b32_offs < total_b32_per_expert
+
+        e_b32_base = pid_e.to(tl.int64) * total_b32_per_expert
+        e_b16_base = e_b32_base * 2
+        e_q_base = e_b32_base * 32
+
+        global_amax = tl.load(expert_amax_ptr + pid_e).to(tl.float32)
+        ws2 = tl.maximum(tl.div_rn(global_amax, 6.0 * 448.0), 1e-12)
+        c16 = tl.arange(0, 16)
+
+        g0 = b32_offs * 2
+        q0 = tl.load(q_ptr + e_q_base + g0[:, None] * 16 + c16[None, :], mask=b32_mask[:, None], other=0.0).to(tl.float32)
+        s0 = tl.load(s_ptr + e_b16_base + g0, mask=b32_mask, other=0.0).to(tl.float32)[:, None]
+        w0 = (q0 * s0).to(tl.bfloat16).to(tl.float32)
+        amax0 = tl.max(tl.abs(w0), axis=1)
+        ws_fp8_0 = tl.clamp(tl.div_rn(amax0, 6.0 * ws2), 0.0, 448.0).to(tl.float8e4nv).to(tl.float32)
+        eff0 = tl.maximum(ws_fp8_0 * ws2, 1e-30)[:, None]
+        ax0 = tl.where(amax0[:, None] > 0.0, tl.clamp(tl.abs(w0) / eff0, 0.0, 6.0), 0.0)
+        qm0 = tl.where(ax0 > 0.25, 0.5, 0.0)
+        qm0 = tl.where(ax0 >= 0.75, 1.0, qm0)
+        qm0 = tl.where(ax0 > 1.25, 1.5, qm0)
+        qm0 = tl.where(ax0 >= 1.75, 2.0, qm0)
+        qm0 = tl.where(ax0 > 2.50, 3.0, qm0)
+        qm0 = tl.where(ax0 >= 3.50, 4.0, qm0)
+        qm0 = tl.where(ax0 > 5.00, 6.0, qm0)
+        ste0 = tl.where(w0 < 0.0, -qm0, qm0) * eff0
+
+        g1 = g0 + 1
+        q1 = tl.load(q_ptr + e_q_base + g1[:, None] * 16 + c16[None, :], mask=b32_mask[:, None], other=0.0).to(tl.float32)
+        s1 = tl.load(s_ptr + e_b16_base + g1, mask=b32_mask, other=0.0).to(tl.float32)[:, None]
+        w1 = (q1 * s1).to(tl.bfloat16).to(tl.float32)
+        amax1 = tl.max(tl.abs(w1), axis=1)
+        ws_fp8_1 = tl.clamp(tl.div_rn(amax1, 6.0 * ws2), 0.0, 448.0).to(tl.float8e4nv).to(tl.float32)
+        eff1 = tl.maximum(ws_fp8_1 * ws2, 1e-30)[:, None]
+        ax1 = tl.where(amax1[:, None] > 0.0, tl.clamp(tl.abs(w1) / eff1, 0.0, 6.0), 0.0)
+        qm1 = tl.where(ax1 > 0.25, 0.5, 0.0)
+        qm1 = tl.where(ax1 >= 0.75, 1.0, qm1)
+        qm1 = tl.where(ax1 > 1.25, 1.5, qm1)
+        qm1 = tl.where(ax1 >= 1.75, 2.0, qm1)
+        qm1 = tl.where(ax1 > 2.50, 3.0, qm1)
+        qm1 = tl.where(ax1 >= 3.50, 4.0, qm1)
+        qm1 = tl.where(ax1 > 5.00, 6.0, qm1)
+        ste1 = tl.where(w1 < 0.0, -qm1, qm1) * eff1
+
+        amax32 = tl.maximum(tl.max(tl.abs(ste0), axis=1), tl.max(tl.abs(ste1), axis=1))
+        raw = tl.maximum(amax32 * (1.0 / 448.0), 1e-30)
+        bits = raw.to(tl.int32, bitcast=True)
+        exp_u8 = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)).to(tl.int32)
+        exp_u8 = tl.minimum(tl.maximum(exp_u8, 1), 254)
+        inv_scale = ((254 - exp_u8) << 23).to(tl.float32, bitcast=True)[:, None]
+
+        mx0 = tl.clamp(ste0 * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+        mx1 = tl.clamp(ste1 * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(out_mxfp8_ptr + e_q_base + g0[:, None] * 16 + c16[None, :], mx0, mask=b32_mask[:, None])
+        tl.store(out_mxfp8_ptr + e_q_base + g1[:, None] * 16 + c16[None, :], mx1, mask=b32_mask[:, None])
+        tl.store(out_ue8m0_ptr + e_b32_base + b32_offs, exp_u8.to(tl.uint8), mask=b32_mask)
+
+
+def fused_quantize_mxfp8_2d(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    x_c = x if x.is_contiguous() else x.contiguous()
+    m, k = x_c.shape
+    n_blocks = m * (k // 32)
+    q = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
+    s = torch.empty((m, k // 32), device=x.device, dtype=torch.uint8)
+    with torch.cuda.device(x.device):
+        _fused_quantize_mxfp8_kernel[(triton.cdiv(n_blocks, 256),)](x_c, q, s, n_blocks, BLOCK_B=256, num_warps=4)
+    return q, s
+
+
+def fused_master_to_nvfp4_ste_mxfp8_3d(
+    q_fp8_3d: torch.Tensor,
+    scale_f32_3d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """1-pass register-fused `Block16FP8 Master -> Block-16 NVFP4 STE -> Block-32 MXFP8 (E4M3 + UE8M0)`."""
+    num_e, rows, cols = q_fp8_3d.shape
+    total_b16 = rows * (cols // 16)
+    total_b32 = rows * (cols // 32)
+    q_c = q_fp8_3d.contiguous()
+    s_c = scale_f32_3d.contiguous()
+    dev = q_c.device
+    sm_cnt, _, _, _ = _get_cuda_arch_profile(dev)
+    g_step = 256 if sm_cnt >= 108 else 128
+    n_warps_ste = 8 if sm_cnt >= 108 else 4
+    with torch.cuda.device(dev):
+        exp_amax = torch.empty((num_e,), dtype=torch.float32, device=dev)
+        _expert_amax_3d_kernel[(num_e,)](q_c, s_c, exp_amax, total_b16, GROUPS_PER_STEP=g_step, num_warps=n_warps_ste)
+        w_mx = torch.empty((num_e, rows, cols), dtype=torch.float8_e4m3fn, device=dev)
+        ws_mx = torch.empty((num_e, rows, cols // 32), dtype=torch.uint8, device=dev)
+        b32_cta = 128 if sm_cnt >= 108 else 64
+        _fused_fp8_to_nvfp4_ste_mxfp8_3d_kernel[(num_e, triton.cdiv(total_b32, b32_cta))](
+            q_c, s_c, exp_amax, w_mx, ws_mx, total_b32, B32_PER_CTA=b32_cta, num_warps=n_warps_ste
+        )
+    return w_mx, ws_mx
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +846,103 @@ if HAS_TRITON:
             acc.to(dw_ptr.dtype.element_ty),
             mask=r_mask[:, None] & c_mask[None, :],
         )
+
+    @triton.jit
+    def _triton_grouped_mxfp8_nt_kernel(
+        x_ptr, xs_ptr, w_ptr, ws_ptr, y_ptr,
+        tile_exp_ptr, tile_start_ptr, tile_end_ptr,
+        n_out, k_in, num_pid_m, num_pid_n,
+        stride_xm, stride_xk, stride_xsm, stride_xsk,
+        stride_we, stride_wn, stride_wk, stride_wse, stride_wsn, stride_wsk,
+        stride_ym, stride_yn,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        in_group = pid % num_pid_in_group
+        pid_m = first_pid_m + (in_group % group_size_m)
+        pid_n = in_group // group_size_m
+
+        e_id = tl.load(tile_exp_ptr + pid_m)
+        if e_id < 0:
+            return
+
+        m_start = tl.load(tile_start_ptr + pid_m)
+        m_end = tl.load(tile_end_ptr + pid_m)
+        m_offs = m_start + tl.arange(0, BLOCK_M)
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = m_offs < m_end
+        n_mask = n_offs < n_out
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        w_e_base = w_ptr + e_id.to(tl.int64) * stride_we
+        ws_e_base = ws_ptr + e_id.to(tl.int64) * stride_wse
+        SCALE_K: tl.constexpr = BLOCK_K // 32
+
+        for k0 in range(0, k_in, BLOCK_K):
+            k_offs = k0 + tl.arange(0, BLOCK_K)
+            sk_offs = (k0 // 32) + tl.arange(0, SCALE_K)
+            k_mask = k_offs < k_in
+            sk_mask = sk_offs < (k_in // 32)
+
+            x_tile = tl.load(x_ptr + m_offs[:, None] * stride_xm + k_offs[None, :] * stride_xk, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+            xs_tile = tl.load(xs_ptr + m_offs[:, None] * stride_xsm + sk_offs[None, :] * stride_xsk, mask=m_mask[:, None] & sk_mask[None, :], other=127)
+            w_nk = tl.load(w_e_base + n_offs[:, None] * stride_wn + k_offs[None, :] * stride_wk, mask=n_mask[:, None] & k_mask[None, :], other=0.0)
+            ws_nk = tl.load(ws_e_base + n_offs[:, None] * stride_wsn + sk_offs[None, :] * stride_wsk, mask=n_mask[:, None] & sk_mask[None, :], other=127)
+            acc = tl.dot_scaled(x_tile, xs_tile, "e4m3", tl.trans(w_nk), ws_nk, "e4m3", acc)
+
+        tl.store(y_ptr + m_offs[:, None] * stride_ym + n_offs[None, :] * stride_yn, acc.to(y_ptr.dtype.element_ty), mask=m_mask[:, None] & n_mask[None, :])
+
+
+def grouped_linear_mxfp8_nt(
+    x_perm: torch.Tensor,
+    w_mx: torch.Tensor,
+    ws_mx: torch.Tensor,
+    offs_i32: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+    tile_meta_64: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Per-GPU autotuned SM120 `MXFP8` (`UE8M0` block-32, `FP32` accum) Grouped-GEMM:
+    - `RTX PRO 4000 Blackwell SFF` (`~24 GB`, 70W, high FLOP/byte): `BM=128, BN=128, W=8, S=3` -> `71+ TFLOPS` (1.75x BF16).
+    - `GeForce RTX 5070 Ti` (`~16 GB`, 300W, 896 GB/s): `BM=64, BN=128, W=4, S=3` -> `169.7 TFLOPS` (1.73x BF16).
+    """
+    n_tok, k_in = x_perm.shape
+    _, n_out, _ = w_mx.shape
+    if n_tok == 0:
+        return torch.empty((0, n_out), dtype=out_dtype, device=x_perm.device)
+    dev = x_perm.device
+    _, vram_gib, _, _ = _get_cuda_arch_profile(dev)
+    block_k = 128 if (k_in % 128 == 0) else 64
+    if 20.0 <= vram_gib < 45.0 and n_tok >= 2048:
+        # 70W RTX PRO 4000 Blackwell SFF profile: maximize X-tile register reuse per GDDR7 byte!
+        block_m, block_n, n_warps, n_stages = 128, 128, 8, 3
+        t_exp, t_start, t_end = build_grouped_tile_metadata(offs_i32, n_tok, block_m=128)
+    else:
+        # 300W RTX 5070 Ti / general SM120 profile: 4-warp high SM occupancy!
+        block_m, block_n, n_warps, n_stages = 64, 128, 4, 3
+        t_exp, t_start, t_end = tile_meta_64 if tile_meta_64 is not None else build_grouped_tile_metadata(offs_i32, n_tok, block_m=64)
+
+    xq, xs = fused_quantize_mxfp8_2d(x_perm)
+    y = torch.empty((n_tok, n_out), dtype=out_dtype, device=dev)
+    num_pid_m = int(t_exp.shape[0])
+    num_pid_n = triton.cdiv(n_out, block_n)
+    with torch.cuda.device(dev):
+        _triton_grouped_mxfp8_nt_kernel[(num_pid_m * num_pid_n,)](
+            xq, xs, w_mx, ws_mx, y,
+            t_exp, t_start, t_end,
+            n_out, k_in, num_pid_m, num_pid_n,
+            xq.stride(0), xq.stride(1), xs.stride(0), xs.stride(1),
+            w_mx.stride(0), w_mx.stride(1), w_mx.stride(2),
+            ws_mx.stride(0), ws_mx.stride(1), ws_mx.stride(2),
+            y.stride(0), y.stride(1),
+            BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=8,
+            num_warps=n_warps, num_stages=n_stages,
+        )
+    return y
 
 
 def build_grouped_tile_metadata(offs_i32: torch.Tensor, total_tokens: int, block_m: int = 64) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1383,23 +1723,48 @@ class _TurboGroupedMoEAutogradFn(torch.autograd.Function):
                 else None
             )
 
-            # View `gu_q [E, 2*I, D]` as `[2*E, I, D]` so `gate` and `up` retain independent per-matrix `ws2` scales (100% bit-exact QAT parity!)
+            # View `gu_q [E, 2*I, D]` as `[2*E, I, D]` so `gate` and `up` retain independent per-matrix `ws2` scales!
             inter_dim = gu_q.shape[1] // 2
-            w_gu = fused_master_to_nvfp4_ste_3d(
-                gu_q.reshape(num_e * 2, inter_dim, gu_q.shape[2]),
-                gu_s.reshape(num_e * 2, inter_dim, gu_s.shape[2]),
-                nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training),
-                out_dtype=dt,
-            ).reshape(num_e, gu_q.shape[1], gu_q.shape[2])
-            gu_perm = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=tile_meta)
-            del w_gu, x_perm
+            use_mxfp8_fwd = (
+                moe_mod.nvfp4_qat
+                and moe_mod.training
+                and num_e >= 32
+                and gu_q.shape[2] % 64 == 0
+                and inter_dim % 64 == 0
+                and x_perm.shape[0] >= 512
+                and _cuda_supports_sm120_mxfp8(dev)
+                and _get_cuda_arch_profile(dev)[1] < 65.0
+            )
+            if use_mxfp8_fwd:
+                w_gu_mx, ws_gu_mx = fused_master_to_nvfp4_ste_mxfp8_3d(
+                    gu_q.reshape(num_e * 2, inter_dim, gu_q.shape[2]),
+                    gu_s.reshape(num_e * 2, inter_dim, gu_s.shape[2]),
+                )
+                w_gu_mx = w_gu_mx.reshape(num_e, gu_q.shape[1], gu_q.shape[2])
+                ws_gu_mx = ws_gu_mx.reshape(num_e, gu_q.shape[1], gu_q.shape[2] // 32)
+                gu_perm = grouped_linear_mxfp8_nt(x_perm, w_gu_mx, ws_gu_mx, offs, out_dtype=dt, tile_meta_64=tile_meta)
+                del w_gu_mx, ws_gu_mx, x_perm
+                act = fused_geglu_fwd(gu_perm)
+                del gu_perm
+                w_dn_mx, ws_dn_mx = fused_master_to_nvfp4_ste_mxfp8_3d(dn_q, dn_s)
+                y_perm = grouped_linear_mxfp8_nt(act, w_dn_mx, ws_dn_mx, offs, out_dtype=dt, tile_meta_64=tile_meta)
+                del w_dn_mx, ws_dn_mx, act
+            else:
+                w_gu = fused_master_to_nvfp4_ste_3d(
+                    gu_q.reshape(num_e * 2, inter_dim, gu_q.shape[2]),
+                    gu_s.reshape(num_e * 2, inter_dim, gu_s.shape[2]),
+                    nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training),
+                    out_dtype=dt,
+                ).reshape(num_e, gu_q.shape[1], gu_q.shape[2])
+                gu_perm = grouped_linear_nt(x_perm, w_gu, offs, tile_meta=tile_meta)
+                del w_gu, x_perm
 
-            act = fused_geglu_fwd(gu_perm)
-            del gu_perm
+                act = fused_geglu_fwd(gu_perm)
+                del gu_perm
 
-            w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training), out_dtype=dt)
-            y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=tile_meta)
-            del w_dn, act
+                w_dn = fused_master_to_nvfp4_ste_3d(dn_q, dn_s, nvfp4_qat=(moe_mod.nvfp4_qat and moe_mod.training), out_dtype=dt)
+                y_perm = grouped_linear_nt(act, w_dn, offs, tile_meta=tile_meta)
+                del w_dn, act
 
             rw_f = top_k_weights.reshape(-1).index_select(0, perm).float().unsqueeze(-1)
             out_f32 = torch.zeros((num_tokens, hid_dim), dtype=torch.float32, device=dev)

@@ -645,11 +645,18 @@ class SplitMemoryMoEExpertModule(nn.Module):
         orig_dev = hidden_flat.device
         target_dev = self.expert_compute_device
         if target_dev is not None and target_dev.type == "cuda" and orig_dev != target_dev:
-            hidden_flat = hidden_flat.to(target_dev, non_blocking=True)
-            top_k_indices = top_k_indices.to(target_dev, non_blocking=True)
-            top_k_weights = top_k_weights.to(target_dev, non_blocking=True)
-        out = self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
-        return out.to(orig_dev, non_blocking=True) if out.device != orig_dev else out
+            from .turbo_engine import cross_gpu_async_dma
+
+            hidden_flat = cross_gpu_async_dma(hidden_flat, target_dev)
+            top_k_indices = cross_gpu_async_dma(top_k_indices, target_dev)
+            top_k_weights = cross_gpu_async_dma(top_k_weights, target_dev)
+            with torch.cuda.device(target_dev):
+                out = self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
+            return cross_gpu_async_dma(out, orig_dev)
+        if orig_dev.type == "cuda":
+            with torch.cuda.device(orig_dev):
+                return self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
+        return self._forward_routed_impl(hidden_flat, top_k_indices, top_k_weights)
 
     def _forward_routed_impl(
         self,
@@ -696,6 +703,53 @@ class SplitMemoryMoEExpertModule(nn.Module):
                     out = torch.zeros_like(hidden_flat)
                     out.index_add_(0, token_idx, (y_perm * rw).to(dt))
                     return out
+
+            if (
+                hidden_flat.shape[0] >= 64
+                and self.gpu_nvfp4_3d_bank
+                and dev.type == "cuda"
+                and self.num_experts >= 32
+            ):
+                from .turbo_engine import _cuda_supports_sm120_mxfp8, fused_quantize_mxfp8_2d, grouped_linear_mxfp8_nt
+
+                if _cuda_supports_sm120_mxfp8(dev):
+                    with torch.no_grad():
+                        all_e = torch.arange(self.num_experts, device=dev, dtype=torch.long)
+                        wg = self._gather_3d_eval_weights(all_e, "gate_proj", dev, dt)
+                        wu = self._gather_3d_eval_weights(all_e, "up_proj", dev, dt)
+                        w_gu = torch.cat([wg, wu], dim=1)
+                        del wg, wu
+                        e_cnt, r_gu, c_gu = w_gu.shape
+                        w_gu_mx, ws_gu_mx = fused_quantize_mxfp8_2d(w_gu.reshape(e_cnt * r_gu, c_gu))
+                        del w_gu
+                        w_gu_mx = w_gu_mx.view(e_cnt, r_gu, c_gu)
+                        ws_gu_mx = ws_gu_mx.view(e_cnt, r_gu, c_gu // 32)
+
+                        top_k = top_k_indices.shape[1]
+                        flat_exp = top_k_indices.reshape(-1).clamp(0, self.num_experts - 1).to(torch.int32)
+                        perm = torch.argsort(flat_exp, stable=False)
+                        token_idx = perm // top_k
+                        x_perm = hidden_flat.index_select(0, token_idx).contiguous()
+                        offs = torch.bincount(flat_exp, minlength=self.num_experts).cumsum(0).to(torch.int32)
+
+                        g_pre, u_pre = grouped_linear_mxfp8_nt(x_perm, w_gu_mx, ws_gu_mx, offs, out_dtype=dt).chunk(2, dim=-1)
+                        del w_gu_mx, ws_gu_mx, x_perm
+                        act = F.gelu(g_pre, approximate="tanh") * u_pre
+                        del g_pre, u_pre
+
+                        w_dn = self._gather_3d_eval_weights(all_e, "down_proj", dev, dt)
+                        _, r_dn, c_dn = w_dn.shape
+                        w_dn_mx, ws_dn_mx = fused_quantize_mxfp8_2d(w_dn.reshape(e_cnt * r_dn, c_dn))
+                        del w_dn
+                        w_dn_mx = w_dn_mx.view(e_cnt, r_dn, c_dn)
+                        ws_dn_mx = ws_dn_mx.view(e_cnt, r_dn, c_dn // 32)
+                        y_perm = grouped_linear_mxfp8_nt(act, w_dn_mx, ws_dn_mx, offs, out_dtype=dt)
+                        del w_dn_mx, ws_dn_mx, act
+
+                        rw = top_k_weights.reshape(-1).index_select(0, perm).to(dt).unsqueeze(-1)
+                        out = torch.zeros_like(hidden_flat)
+                        out.index_add_(0, token_idx, (y_perm * rw).to(dt))
+                        return out
 
             out = torch.zeros_like(hidden_flat)
             with torch.no_grad():
@@ -762,16 +816,29 @@ class SplitMemoryMoEExpertModule(nn.Module):
                 g_gpu = buf.to(device=eff_dev, non_blocking=buf.is_pinned())
                 q_cur = q_cpu if q_cpu.device == eff_dev else q_cpu.to(device=eff_dev, non_blocking=q_cpu.is_pinned())
                 s_cur = s_cpu if s_cpu.device == eff_dev else s_cpu.to(device=eff_dev, non_blocking=s_cpu.is_pinned())
-                n_act = self.batched_opt.update_3d_bank(
-                    layer_idx=self.layer_idx,
-                    proj_kind=proj_kind,
-                    q_fp8_cpu=q_cpu,
-                    scale_f32_cpu=s_cpu,
-                    q_fp8_gpu_cur=q_cur,
-                    scale_f32_gpu_cur=s_cur,
-                    grad_3d_gpu=g_gpu,
-                    clip_coef=eff_scale,
-                )
+                if eff_dev.type == "cuda":
+                    with torch.cuda.device(eff_dev):
+                        n_act = self.batched_opt.update_3d_bank(
+                            layer_idx=self.layer_idx,
+                            proj_kind=proj_kind,
+                            q_fp8_cpu=q_cpu,
+                            scale_f32_cpu=s_cpu,
+                            q_fp8_gpu_cur=q_cur,
+                            scale_f32_gpu_cur=s_cur,
+                            grad_3d_gpu=g_gpu,
+                            clip_coef=eff_scale,
+                        )
+                else:
+                    n_act = self.batched_opt.update_3d_bank(
+                        layer_idx=self.layer_idx,
+                        proj_kind=proj_kind,
+                        q_fp8_cpu=q_cpu,
+                        scale_f32_cpu=s_cpu,
+                        q_fp8_gpu_cur=q_cur,
+                        scale_f32_gpu_cur=s_cur,
+                        grad_3d_gpu=g_gpu,
+                        clip_coef=eff_scale,
+                    )
                 updated_matrices += int(n_act) * mult
                 del g_gpu, q_cur, s_cur
             self.zero_pending_grads()
