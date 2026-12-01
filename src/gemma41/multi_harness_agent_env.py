@@ -30,7 +30,26 @@ import tempfile
 import threading
 from typing import Any, Callable, Sequence
 
-DEFAULT_OMP_BIN = "/home/baitian6641/.local/bin/omp"
+def resolve_omp_binary() -> str:
+    """Resolve `oh-my-pi` (`omp`) binary across Colab G4 (`/root/.local/bin/omp`), Fedora workstation, and PATH."""
+    env_p = os.environ.get("OMP_BIN", "").strip()
+    if env_p and Path(env_p).is_file():
+        return env_p
+    which_p = shutil.which("omp")
+    if which_p and Path(which_p).is_file():
+        return which_p
+    for cand in (
+        Path.home() / ".local" / "bin" / "omp",
+        Path("/root/.local/bin/omp"),
+        Path("/home/baitian6641/.local/bin/omp"),
+        Path("/usr/local/bin/omp"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return "/home/baitian6641/.local/bin/omp"
+
+
+DEFAULT_OMP_BIN = resolve_omp_binary()
 
 
 # ---------------------------------------------------------------------------
@@ -155,10 +174,10 @@ class OhMyPiLiveBridge:
         self,
         turn_responder: Callable[[list[dict[str, Any]], list[dict[str, Any]]], dict[str, Any]],
         *,
-        omp_bin: str = DEFAULT_OMP_BIN,
+        omp_bin: str | None = None,
     ) -> None:
         self.turn_responder = turn_responder
-        self.omp_bin = omp_bin
+        self.omp_bin = omp_bin or resolve_omp_binary()
         self.captured_requests: list[dict[str, Any]] = []
 
     def run_episode(self, workspace_dir: str | Path, prompt: str, *, timeout_sec: float = 30.0) -> dict[str, Any]:
@@ -280,6 +299,7 @@ class OhMyPiLiveBridge:
                         prompt,
                     ],
                     env=env,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=timeout_sec,
@@ -531,3 +551,205 @@ def verify_rtl_team_optimized_module(
         "candidate_cells": cand_cells,
         "latches": cand_latches,
     }
+
+
+# ---------------------------------------------------------------------------
+# 4. POSIX Shell Sandbox Verifier & Live Multi-Turn `oh-my-pi` Episode Harvester
+# ---------------------------------------------------------------------------
+
+def verify_posix_shell_sandbox_task(
+    reply: str,
+    *,
+    setup_files: dict[str, str],
+    verify_py: str,
+) -> dict[str, Any]:
+    """Execute a candidate POSIX `bash` command/script inside an isolated directory and verify filesystem state."""
+    from .guard_rsi import strip_think_block
+    from .sandbox_verifiers import extract_fenced_code
+
+    _, body = strip_think_block(reply)
+    cmd = extract_fenced_code(body).strip()
+    if not cmd:
+        lines = [ln for ln in body.strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
+        cmd = "\n".join(lines).strip()
+    if not cmd:
+        return {"passed": False, "diagnostics": "empty_shell_command"}
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = Path(td)
+        for rel, content in setup_files.items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        try:
+            cp_sh = subprocess.run(
+                ["bash", "-e", "-c", cmd],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "diagnostics": "shell_timeout"}
+        if cp_sh.returncode != 0:
+            return {"passed": False, "diagnostics": (cp_sh.stderr or cp_sh.stdout)[-320:]}
+
+        cp_v = subprocess.run(
+            ["python3", "-B", "-c", verify_py],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+        )
+        return {
+            "passed": cp_v.returncode == 0,
+            "diagnostics": "" if cp_v.returncode == 0 else (cp_v.stderr or cp_v.stdout)[-320:],
+        }
+
+
+def run_live_omp_model_episode(
+    single_gen_fn: Callable[[str], str],
+    *,
+    workspace_files: dict[str, str],
+    target_relpath: str,
+    user_goal: str,
+    test_cmd: Sequence[str],
+    max_turns: int = 5,
+) -> dict[str, Any]:
+    """Run a multi-turn `oh-my-pi` (`omp`) agent episode (`read` -> `[PATH#TAG]` -> `edit PUT` -> `bash` -> summary)
+    using `OhMyPiLiveBridge` when the `omp` binary is installed (Colab G4 & Linux workstation), with a bit-compatible
+    in-process `omp` environment loop fallback on macOS/CI. Returns mask-isolated `messages` on sandbox test pass.
+    """
+    from .guard_rsi import strip_think_block
+    from .sandbox_verifiers import extract_fenced_code
+
+    def _parse_omp_tool_json(raw_reply: str) -> tuple[str, dict[str, Any] | None]:
+        think_txt, body = strip_think_block(raw_reply)
+        cand_json = extract_fenced_code(body).strip() or body.strip()
+        m_obj = re.search(r"\{.*\}", cand_json, flags=re.DOTALL)
+        if m_obj:
+            try:
+                parsed = json.loads(m_obj.group(0))
+                if isinstance(parsed, dict) and parsed.get("tool") in ("read", "edit", "bash", "task"):
+                    args_d = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else parsed
+                    return think_txt, {"tool": str(parsed["tool"]), "arguments": dict(args_d)}
+                if isinstance(parsed, dict) and "input" in parsed and "i" in parsed:
+                    return think_txt, {"tool": "edit", "arguments": parsed}
+            except Exception:
+                pass
+        return think_txt, None
+
+    with tempfile.TemporaryDirectory() as td:
+        ws = Path(td)
+        for rel, content in workspace_files.items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        transcript_msgs: list[dict[str, str]] = [{"role": "user", "content": user_goal}]
+        omp_bin = resolve_omp_binary()
+        ran_live_bin = False
+
+        if Path(omp_bin).is_file():
+            turn_idx = 0
+
+            def _responder(messages: list[dict[str, Any]], _tools: list[dict[str, Any]]) -> dict[str, Any]:
+                nonlocal turn_idx
+                turn_idx += 1
+                if turn_idx > max_turns:
+                    return {"role": "assistant", "content": "Done checking workspace."}
+                hist_lines: list[str] = []
+                for m in messages[-8:]:
+                    r = str(m.get("role", ""))
+                    if r == "system":
+                        continue
+                    c = str(m.get("content") or "")
+                    if m.get("tool_calls"):
+                        c = json.dumps(m["tool_calls"], ensure_ascii=False)
+                    hist_lines.append(f"[{r.upper()}]\n{c[:1800]}")
+                prompt_str = (
+                    "You are operating inside `oh-my-pi` (`omp v18.20+`).\n"
+                    "Emit ONE JSON tool call (`{\"tool\": \"read\", \"arguments\": {\"i\": \"...\", \"path\": \"...\"}}`, "
+                    "`{\"tool\": \"edit\", \"arguments\": {\"i\": \"...\", \"input\": \"[path#TAG]\\nPUT N.=M:\\n+...\"}}`, or "
+                    "`{\"tool\": \"bash\", \"arguments\": {\"i\": \"...\", \"command\": \"...\"}}`), "
+                    "or once tests pass, reply in a natural, grounded friend-like summary without JSON.\n\n"
+                    + "\n\n".join(hist_lines)
+                )
+                raw_out = single_gen_fn(prompt_str)
+                _, tc = _parse_omp_tool_json(raw_out)
+                transcript_msgs.append({"role": "assistant", "content": raw_out})
+                if tc is not None:
+                    return {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": f"call_omp_{turn_idx}",
+                                "type": "function",
+                                "function": {"name": tc["tool"], "arguments": json.dumps(tc["arguments"])},
+                            }
+                        ],
+                    }
+                return {"role": "assistant", "content": strip_think_block(raw_out)[1] or raw_out}
+
+            bridge = OhMyPiLiveBridge(_responder, omp_bin=omp_bin)
+            ep = bridge.run_episode(ws, user_goal, timeout_sec=45.0)
+            ran_live_bin = bool(ep.get("ran_live_binary"))
+            if bridge.captured_requests:
+                # Reconstruct interleaved user/assistant/tool messages with tool observations masked on user role
+                rebuilt: list[dict[str, str]] = [{"role": "user", "content": user_goal}]
+                a_idx = 0
+                for req_m in bridge.captured_requests[-1].get("messages", []):
+                    if req_m.get("role") == "tool":
+                        rebuilt.append({"role": "user", "content": f"[OMP_TOOL_OUTPUT]\n{str(req_m.get('content') or '')[:1600]}"})
+                    elif req_m.get("role") == "assistant" and a_idx < len(transcript_msgs) - 1:
+                        a_idx += 1
+                        rebuilt.append(transcript_msgs[a_idx])
+                if a_idx < len(transcript_msgs) - 1:
+                    rebuilt.append(transcript_msgs[-1])
+                if rebuilt[-1]["role"] != "assistant" and len(transcript_msgs) > 1:
+                    rebuilt.append(transcript_msgs[-1])
+                transcript_msgs = rebuilt
+        else:
+            # Portable multi-turn `omp` environment execution (`read` -> `edit` -> `bash`)
+            obs = user_goal
+            for t_i in range(max_turns):
+                if t_i > 0:
+                    transcript_msgs.append({"role": "user", "content": obs})
+                hist_txt = "\n\n".join(f"[{m['role'].upper()}]\n{m['content'][:1600]}" for m in transcript_msgs[-6:])
+                prompt_str = (
+                    f"You are operating inside `oh-my-pi` (`omp v18.20+`) on `{target_relpath}`.\n"
+                    "Emit ONE JSON tool call (`read`, `edit` with `[PATH#TAG]\\nPUT N.=M:`, or `bash`), "
+                    "or once tests pass, give a natural concise wrap-up.\n\n" + hist_txt
+                )
+                raw_out = single_gen_fn(prompt_str)
+                transcript_msgs.append({"role": "assistant", "content": raw_out})
+                _, tc = _parse_omp_tool_json(raw_out)
+                if tc is None:
+                    break
+                tname = tc["tool"]
+                targs = tc["arguments"]
+                if tname == "read":
+                    rp = str(targs.get("path") or target_relpath)
+                    fp = ws / rp
+                    obs = f"[OMP_TOOL_OUTPUT]\n{format_omp_read_view(rp, fp.read_text(encoding='utf-8'))}" if fp.is_file() else f"[OMP_TOOL_OUTPUT]\nFile not found: {rp}"
+                elif tname == "edit":
+                    er = apply_omp_hashline_edit(ws, str(targs.get("input") or ""), strict_tag=True)
+                    obs = f"[OMP_TOOL_OUTPUT]\n{json.dumps(er)}"
+                elif tname == "bash":
+                    bcmd = str(targs.get("command") or "")
+                    cp_b = subprocess.run(["bash", "-c", bcmd], cwd=str(ws), capture_output=True, text=True, timeout=10.0)
+                    obs = f"[OMP_TOOL_OUTPUT]\nrc={cp_b.returncode}\n{(cp_b.stdout + cp_b.stderr)[-800:]}"
+                else:
+                    obs = "[OMP_TOOL_OUTPUT]\nsubagent task acknowledged"
+
+        cp_final = subprocess.run(list(test_cmd), cwd=str(ws), capture_output=True, text=True, timeout=12.0)
+        passed = cp_final.returncode == 0
+        raw_ser = json.dumps(transcript_msgs, ensure_ascii=False)
+        return {
+            "passed": passed,
+            "ran_live_binary": ran_live_bin,
+            "messages": transcript_msgs,
+            "sha256": hashlib.sha256(raw_ser.encode("utf-8")).hexdigest(),
+            "diagnostics": "" if passed else (cp_final.stderr or cp_final.stdout)[-300:],
+        }

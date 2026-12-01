@@ -327,6 +327,17 @@ def is_high_precision_gemma4_param(
     return False
 
 
+def _extract_text_layer_index(param_name: str) -> int | None:
+    lower = param_name.lower()
+    if "vision_tower" in lower or "embed_vision" in lower or "audio_tower" in lower:
+        return None
+    parts = lower.split(".")
+    for idx, tok in enumerate(parts[:-1]):
+        if tok == "layers" and parts[idx + 1].isdigit():
+            return int(parts[idx + 1])
+    return None
+
+
 def build_gemma4_apollo_param_groups(
     named_params: Iterable[tuple[str, nn.Parameter]],
     *,
@@ -338,19 +349,38 @@ def build_gemma4_apollo_param_groups(
     min_apollo_dim: int = 256,
     moment_codec: str = "coat_fp8",
     update_proj_gap: int = 200,
+    freeze_text_layers_below: int = 0,
+    freeze_embeddings: bool = False,
+    mid_layer_cutoff: int = 14,
+    mid_lr_mult: float = 1.0,
+    deep_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
     buckets: dict[tuple[str, float, float], list[nn.Parameter]] = {}
     names_map: dict[tuple[str, float, float], list[str]] = {}
     seen: set[int] = set()
 
     for name, p in named_params:
-        if not p.requires_grad or id(p) in seen:
+        if id(p) in seen:
+            continue
+        lower = name.lower()
+        if freeze_embeddings and ("embed_tokens" in lower or "lm_head" in lower):
+            p.requires_grad_(False)
+            continue
+        l_idx = _extract_text_layer_index(name)
+        if l_idx is not None and l_idx < int(freeze_text_layers_below):
+            p.requires_grad_(False)
+            continue
+        if not p.requires_grad:
             continue
         seen.add(id(p))
-        lower = name.lower()
         is_router = "router" in lower
         is_vision = "vision_tower" in lower or "embed_vision" in lower
-        lr = router_lr if is_router else (vision_lr if is_vision else backbone_lr)
+        base_lr = router_lr if is_router else (vision_lr if is_vision else backbone_lr)
+        if l_idx is not None and not is_vision:
+            depth_mult = float(mid_lr_mult) if l_idx < int(mid_layer_cutoff) else float(deep_lr_mult)
+            lr = round(base_lr * depth_mult, 12)
+        else:
+            lr = base_lr
         no_decay = p.ndim < 2 or any(tok in lower for tok in ("norm", "bias", "scalar", "scale", "router"))
         wd = 0.0 if no_decay else weight_decay
 

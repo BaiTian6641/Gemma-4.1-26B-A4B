@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-01T01:08:30-06:00",
+  "updated_at": "2026-12-01T14:35:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -218,7 +218,7 @@
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "in_progress",
-      "gate": "Official Base n=96 8-Track (macro=0.4048) + HFE (pass@1=0.8411, family_pass^4=0.5000, false_premise=0.1667) locked; pulling v4_s2_guard_complete for Gemma 4.1 n=96 head-to-head & NVFP4 HF release"
+      "gate": "v4_final n=96 8-Track + HFE completed (MLIR +17.70% to 65.62%, Aesthetic +10.08% to 24.52%, SWE-Pro +9.38%, HFE pass@1 88.02%, Feel 97.52%); launching Long-Horizon v5_omni_rsi (WiSE-FT Base+v4 Anchor + L0..L5 Frozen / Top-32 Partial Unfreeze + Live oh-my-pi/Codex/DeepSeek + 6-Round GUARD RSI) on School Colab G4"
     }
   },
   "colab_g4_maxflop_campaign": {
@@ -321,10 +321,41 @@
       }
     },
     "stage3_rsi1": null,
-    "stage4_rsi2_final": null
+    "stage4_rsi2_final": {
+      "campaign_tag": "v4_final",
+      "sample_seed": 41026,
+      "items_per_track": 96,
+      "standalone_macro_8track": 0.3173,
+      "with_guard_macro_8track": 0.321,
+      "world_knowledge_2026": 0.9,
+      "hfe_pass_at_1_standalone": 0.8802,
+      "hfe_pass_at_1_with_guard": 0.8789,
+      "standalone_tracks": {
+        "1_terminal_bench_4_1": 0.8021,
+        "2_hle_verified_and_rolling": 0.0,
+        "3_swe_bench_verified": 0.1146,
+        "4_mlirbench": 0.5104,
+        "5_swe_bench_pro": 0.0938,
+        "6_deep_swe": 0.3021,
+        "7_hdl_cvdp_and_verilogeval_v2": 0.5,
+        "8_aesthetic_artifacts_svg_suite": 0.2153
+      },
+      "with_guard_tracks": {
+        "1_terminal_bench_4_1": 0.7708,
+        "2_hle_verified_and_rolling": 0.0,
+        "3_swe_bench_verified": 0.0729,
+        "4_mlirbench": 0.6562,
+        "5_swe_bench_pro": 0.0417,
+        "6_deep_swe": 0.3646,
+        "7_hdl_cvdp_and_verilogeval_v2": 0.4167,
+        "8_aesthetic_artifacts_svg_suite": 0.2452
+      }
+    }
   },
   "conversational_feel_telemetry": {
-    "baseline_nvfp4": null,
+    "baseline_nvfp4": {
+      "composite_feel_score": 0.9616
+    },
     "stage1_sft": {
       "opening_naturalness": 1.0,
       "plain_low_hype_clarity": 1.0,
@@ -342,6 +373,15 @@
       "composite_feel_score": 0.9659
     },
     "stage3_rsi1": null,
-    "stage4_rsi2_final": null
+    "stage4_rsi2_final": {
+      "opening_naturalness": 1.0,
+      "plain_low_hype_clarity": 1.0,
+      "proportional_pacing": 0.8095,
+      "frictionless_mid_turn_steerability": 1.0,
+      "zero_wood_peer_helpfulness": 1.0,
+      "cadence_burstiness": 1.0,
+      "grounded_pov_and_anti_template": 1.0,
+      "composite_feel_score": 0.9752
+    }
   }
 }

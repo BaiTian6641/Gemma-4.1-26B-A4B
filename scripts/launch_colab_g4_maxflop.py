@@ -238,10 +238,18 @@ def main() -> None:
     ap.add_argument("--full-26b-upload-every-steps", type=int, default=200)
     ap.add_argument("--max-wall-hours", type=float, default=22.5)
     ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_clean_s1")
-    ap.add_argument("--mode", type=str, default="sft", choices=["sft", "s2-guard"], help="sft = Stage-1 24K SFT; s2-guard = Stage-2 FTPO + 4-Round GUARD RSI")
+    ap.add_argument(
+        "--mode",
+        type=str,
+        default="sft",
+        choices=["sft", "s2-guard", "v5-omni-rsi"],
+        help="sft = Stage-1 24K SFT; s2-guard = v4 Stage-2+RSI; v5-omni-rsi = Long-Horizon WiSE-FT + Partial-Unfreeze + Multi-Harness omp/Codex/DeepSeek RSI",
+    )
     ap.add_argument("--dry-probe-only", action="store_true")
     ap.add_argument("--keep-vm", action="store_true")
     args = ap.parse_args()
+    if args.mode == "v5-omni-rsi" and args.ckpt_subfolder == "colab_v4_clean_s1":
+        args.ckpt_subfolder = "colab_v5_omni_rsi"
 
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if not hf_token:
@@ -332,7 +340,7 @@ def main() -> None:
                 "if killed:\n"
                 "    time.sleep(1.5)\n"
                 "ck_root = Path('/content/work/checkpoints')\n"
-                f"keep_slots = {{'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}, 'slot_colab_v4_clean_s1'}}\n"
+                f"keep_slots = {{'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}, 'slot_colab_v4_clean_s1', 'slot_colab_v4_s2_guard_final'}}\n"
                 "if ck_root.is_dir():\n"
                 "    for d in ck_root.iterdir():\n"
                 "        if d.is_dir() and d.name not in keep_slots:\n"
@@ -372,12 +380,14 @@ def main() -> None:
         if reattached_pid is not None:
             _emit("colab_reattached_live_daemon", session=sess, pid=reattached_pid, log_offset=initial_log_offset)
         else:
+            is_rsi_mode = args.mode in ("s2-guard", "v5-omni-rsi")
             extra_s2_boot = (
                 "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'resvg_py', 'pillow', 'playwright', 'pytest'], check=True)\n"
                 "subprocess.run([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], check=False)\n"
                 "subprocess.run(['apt-get', 'update', '-qq'], check=False)\n"
                 "subprocess.run(['apt-get', 'install', '-y', '-qq', 'iverilog', 'verilator', 'yosys'], check=False)\n"
-                if args.mode == "s2-guard"
+                "subprocess.run(['bash', '-c', 'if [ ! -x /root/.local/bin/omp ]; then curl -fsSL https://omp.sh/install | sh -s -- --binary || true; fi'], check=False)\n"
+                if is_rsi_mode
                 else ""
             )
             bootstrap_py = (
@@ -401,6 +411,7 @@ def main() -> None:
 
             upload_list = [
                 "src/gemma41/common.py",
+                "src/gemma41/nvfp4_qat.py",
                 "src/gemma41/apollo_optimizer.py",
                 "src/gemma41/split_moe_trainer.py",
                 "src/gemma41/rolling_shuffle.py",
@@ -408,7 +419,9 @@ def main() -> None:
                 "src/gemma41/full_gemma4_loader.py",
                 "src/gemma41/turbo_engine.py",
                 "src/gemma41/frontier_eval.py",
+                "src/gemma41/benchmark_sandboxes.py",
                 "src/gemma41/guard_rsi.py",
+                "src/gemma41/multi_harness_agent_env.py",
                 "src/gemma41/intel_b50_coproc.py",
                 "src/gemma41/sandbox_verifiers.py",
                 "scripts/run_colab_300cu_long_sft.py",
@@ -422,7 +435,7 @@ def main() -> None:
 
             target_script = (
                 "/content/Gemma-4.1-26B-A4B/scripts/run_colab_s2_and_guard_rsi.py"
-                if args.mode == "s2-guard"
+                if is_rsi_mode
                 else "/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py"
             )
             verify_imports_py = (
@@ -467,19 +480,27 @@ def main() -> None:
                     "        and Path('/content/work/rolling_shards/CATALOG.json').is_file()",
                     (
                         "    )"
-                        if args.mode == "s2-guard"
+                        if is_rsi_mode
                         else "        and Path(f'/content/work/checkpoints/slot_{subf}/COMMITTED.json').is_file()\n        and Path(f'/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors').is_file()\n    )"
                     ),
                     "    if not have_local:",
                     (
-                        "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)"
-                        if args.mode == "s2-guard"
-                        else "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--no-ckpt', '--work-root', '/content/work'], env=env, check=True)"
+                        if args.mode == "v5-omni-rsi"
+                        else (
+                            "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)"
+                            if args.mode == "s2-guard"
+                            else "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        )
                     ),
                     (
-                        "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
-                        if args.mode == "s2-guard"
-                        else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--warmstart-mode', 'wise-ft-v4', '--source-v4-subfolder', 'colab_v4_s2_guard_final', '--ckpt-subfolder', raw_subf, '--pingpong-prefix', 'Gemma-4.1-26B-A4B-NVFP4-v5', '--s2-steps', '80', '--rsi-rounds', '6', '--rsi-tasks-per-round', '72', '--rsi-distill-steps', '36'], env=env, check=True)"
+                        if args.mode == "v5-omni-rsi"
+                        else (
+                            "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                            if args.mode == "s2-guard"
+                            else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        )
                     ),
                     "    rc = 0",
                     "except subprocess.CalledProcessError as exc:",

@@ -89,8 +89,11 @@ def _sync_s2_pingpong(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Colab G4 All-HBM Stage-2 FTPO/ORPO + 4-Round GUARD RSI Runner")
     ap.add_argument("--work-root", type=Path, default=Path("/content/work"))
+    ap.add_argument("--warmstart-mode", type=str, default="stage1-full", choices=["stage1-full", "wise-ft-v4"])
     ap.add_argument("--source-s1-subfolder", type=str, default="colab_v4_clean_s1")
+    ap.add_argument("--source-v4-subfolder", type=str, default="colab_v4_s2_guard_final")
     ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_s2_guard_final")
+    ap.add_argument("--pingpong-prefix", type=str, default="Gemma-4.1-26B-A4B-NVFP4-s2")
     ap.add_argument("--s2-steps", type=int, default=96)
     ap.add_argument("--s2-rollout-prompts", type=int, default=160)
     ap.add_argument("--rsi-rounds", type=int, default=4)
@@ -105,12 +108,20 @@ def main() -> None:
     hf_user = str(api.whoami()["name"])
 
     s1_pp = PingPongHFCheckpointManager(hf_user=hf_user, api=api)
-    s2_pp = PingPongHFCheckpointManager(
+    v4_pp = PingPongHFCheckpointManager(
         hf_user=hf_user,
         api=api,
         repo_a_suffix="Gemma-4.1-26B-A4B-NVFP4-s2-a",
         repo_b_suffix="Gemma-4.1-26B-A4B-NVFP4-s2-b",
         legacy_repo_suffix="Gemma-4.1-26B-A4B-NVFP4-s2-a",
+    )
+    pp_pfx = args.pingpong_prefix.strip("-")
+    s2_pp = PingPongHFCheckpointManager(
+        hf_user=hf_user,
+        api=api,
+        repo_a_suffix=f"{pp_pfx}-a",
+        repo_b_suffix=f"{pp_pfx}-b",
+        legacy_repo_suffix=f"{pp_pfx}-a",
     )
 
     vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
@@ -128,16 +139,18 @@ def main() -> None:
 
     subf_s2 = args.ckpt_subfolder.strip("/")
     subf_s1 = args.source_s1_subfolder.strip("/")
+    subf_v4 = args.source_v4_subfolder.strip("/")
+    campaign_label = "v5_omni_rsi" if "v5" in subf_s2 else "v4_final"
     slot_s2 = args.work_root / "checkpoints" / f"slot_{subf_s2}"
     slot_s1 = args.work_root / "checkpoints" / f"slot_{subf_s1}"
+    slot_v4 = args.work_root / "checkpoints" / f"slot_{subf_v4}"
     reports_dir = args.work_root / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    s2_report_path = reports_dir / "STAGE2_REPORT_v4_final.json"
-    guard_state_path = reports_dir / "GUARD_STATE_v4_final.json"
+    s2_report_path = reports_dir / f"STAGE2_REPORT_{campaign_label}.json"
+    guard_state_path = reports_dir / f"GUARD_STATE_{campaign_label}.json"
     distill_pool_path = reports_dir / "GUARD_VERIFIED_DISTILL_POOL.jsonl"
 
     cursor_step = 0
-    # 1. Check if a Stage-2 / GUARD checkpoint already exists locally or on `s2-{a,b}`
     if not (slot_s2 / "COMMITTED.json").is_file():
         remote_s2 = s2_pp.find_latest_valid_remote(subf_s2, include_legacy_fallback=False)
         if remote_s2 is not None:
@@ -160,15 +173,44 @@ def main() -> None:
         cursor_step = int(meta_s2.get("step", 0))
         bundle.load_full_split_state(slot_s2)
         for fn, dst_p in (
-            ("STAGE2_REPORT_v4_final.json", s2_report_path),
-            ("GUARD_STATE_v4_final.json", guard_state_path),
+            (s2_report_path.name, s2_report_path),
+            (guard_state_path.name, guard_state_path),
             ("GUARD_VERIFIED_DISTILL_POOL.jsonl", distill_pool_path),
         ):
             if (slot_s2 / fn).is_file() and not dst_p.is_file():
                 shutil.copy2(slot_s2 / fn, dst_p)
         emit_event("colab_s2_resumed_from_slot", cursor_step=cursor_step, slot=str(slot_s2))
+    elif args.warmstart_mode == "wise-ft-v4":
+        if not ((slot_v4 / "active_backbone.safetensors").is_file() and (slot_v4 / "routed_experts_master.safetensors").is_file()):
+            remote_v4 = v4_pp.find_latest_valid_remote(subf_v4, include_legacy_fallback=False, require_full_26b=True)
+            if remote_v4 is None:
+                raise RuntimeError(f"Could not find v4_final full 26B checkpoint for subfolder={subf_v4!r}")
+            emit_event("colab_v5_pulling_v4_anchor_from_hf", repo=remote_v4["repo_id"], step=remote_v4["step"])
+            dl_v4 = Path(
+                snapshot_download(
+                    repo_id=remote_v4["repo_id"],
+                    repo_type="model",
+                    allow_patterns=[f"{subf_v4}/*"],
+                    token=hf_token,
+                )
+            ) / subf_v4
+            slot_v4.mkdir(parents=True, exist_ok=True)
+            for fp in dl_v4.iterdir():
+                if fp.is_file():
+                    shutil.copy2(fp, slot_v4 / fp.name)
+        blended = bundle.blend_layerwise_wise_ft_from_slot(
+            slot_v4,
+            freeze_layers_below=6,
+            mid_layer_cutoff=14,
+            mid_alpha=0.25,
+            deep_alpha=0.45,
+            non_layer_alpha=0.35,
+            embed_alpha=0.0,
+        )
+        emit_event("colab_v5_wise_ft_anchor_ready", slot=str(slot_v4), **blended)
+        if shutil.disk_usage(args.work_root).free < int(90 * (1024**3)) and slot_v4.is_dir():
+            shutil.rmtree(slot_v4, ignore_errors=True)
     else:
-        # Warm-start from `step 2,400` Stage-1 checkpoint!
         if not ((slot_s1 / "active_backbone.safetensors").is_file() and (slot_s1 / "routed_experts_master.safetensors").is_file()):
             remote_s1 = s1_pp.find_latest_valid_remote(subf_s1, include_legacy_fallback=False, require_full_26b=True)
             if remote_s1 is None:
@@ -248,7 +290,7 @@ def main() -> None:
             round_cursor = 1 + r_idx
             if cursor_step >= round_cursor:
                 continue
-            round_lr = max(2.5e-6, 5.0e-6 - 6.0e-7 * (r_idx - 1))
+            round_lr = max(2.0e-6, 3.6e-6 - 3.0e-7 * (r_idx - 1))
             emit_event("colab_guard_rsi_round_start", round=r_idx, total_rounds=args.rsi_rounds, lr=round_lr)
             harness, domain_rule_map, r_summary = run_guard_rsi_outer_round(
                 bundle,
@@ -279,34 +321,36 @@ def main() -> None:
 
             is_last = r_idx == args.rsi_rounds
             if is_last:
-                emit_event("colab_post_rsi_ftpo_polish_start", steps=16)
+                emit_event("colab_post_rsi_ftpo_polish_start", steps=24)
                 polish_res = run_stage2_ftpo_aesthetic_and_neon_voice(
                     bundle,
                     work_root=args.work_root,
                     b50_bridge=coproc,
-                    steps=16,
-                    lr=1.5e-6,
-                    onpolicy_rollout_prompts=32,
+                    steps=24,
+                    lr=1.2e-6,
+                    onpolicy_rollout_prompts=48,
+                    multimodal_ratio=0.20,
+                    partial_expert_freeze=True,
                 )
                 r_summary["post_rsi_polish"] = polish_res
 
-            # Upload full 26B on Round 2 and Round 4 (and lightweight backbone+state on Rounds 1 & 3 for fast checkpointing!)
             _sync_s2_pingpong(
                 bundle,
                 slot_dir=slot_s2,
                 pingpong=s2_pp,
                 subfolder=subf_s2,
                 cursor_step=round_cursor,
-                stage_name="v4_s2_guard_complete" if is_last else f"guard_rsi_r{r_idx}",
+                stage_name=f"{campaign_label}_complete" if is_last else f"guard_rsi_r{r_idx}",
                 metrics={
                     "round": r_idx,
                     "distilled_trajectories": r_summary.get("distilled_trajectories", 0),
+                    "live_omp_episodes_passed": r_summary.get("live_omp_episodes_passed", 0),
                     "distill_final_loss": r_summary.get("distill_final_loss"),
                     "active_rules_count": len(harness.active_rules),
                     "pinned_rules_count": len(harness.pinned_rules),
                 },
                 extra_files=[s2_report_path, guard_state_path, distill_pool_path],
-                upload_full=(is_last or r_idx == 2),
+                upload_full=(is_last or (r_idx % 2 == 0)),
             )
             cursor_step = round_cursor
 

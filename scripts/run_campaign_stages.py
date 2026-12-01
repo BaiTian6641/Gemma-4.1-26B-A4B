@@ -415,6 +415,7 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     rollout_temperature: float = 0.8,
     multimodal_ratio: float = 0.15,
     max_len: int = 3072,
+    partial_expert_freeze: bool = True,
 ) -> dict[str, Any]:
     """Gate-2 Stage 2:
     1. Loads `>= 2,000` real zero-contamination prompts (`STAGE2_PROMPT_AND_PREF_POOL.jsonl` + shards; `0` hardcoded 4-dict stubs!).
@@ -519,12 +520,29 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
                     {"sample_id": it["sample_id"], "prompt": it["prompt"], "chosen": it["chosen_ref"], "rejected": it["rejected_ref"]}
                 )
 
-    # Phase B: Unfreeze Gemma-4 Vision Tower on `cuda:0` for ~15% Multimodal + On-Policy ORPO/FTPO Optimization!
+    # Phase B: Unfreeze Gemma-4 Vision Tower on `cuda:0` + surgical `L0..L5` freeze / Top-32 expert unfreeze!
     moved_vision_params = bundle.set_vision_tower_mode(device=dev, trainable=True)
     bundle.model.train()
     bundle.set_expert_lr(lr)
+    if partial_expert_freeze:
+        bundle.configure_partial_expert_unfreeze(
+            freeze_layers_below=6,
+            mid_layer_cutoff=14,
+            mid_lr_mult=0.65,
+            deep_lr_mult=1.20,
+            top_m_experts_per_layer=32,
+        )
     groups = build_gemma4_apollo_param_groups(
-        bundle.model.named_parameters(), backbone_lr=lr, router_lr=lr * 0.3, vision_lr=lr * 1.5, rank=64
+        bundle.model.named_parameters(),
+        backbone_lr=lr,
+        router_lr=lr * 0.3,
+        vision_lr=lr * 1.5,
+        rank=64,
+        freeze_text_layers_below=(6 if partial_expert_freeze else 0),
+        freeze_embeddings=bool(partial_expert_freeze),
+        mid_layer_cutoff=14,
+        mid_lr_mult=(0.65 if partial_expert_freeze else 1.0),
+        deep_lr_mult=(1.20 if partial_expert_freeze else 1.0),
     )
     opt = ApolloMergedOptimizer(groups, seed=42035)
 
@@ -652,6 +670,8 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     opt.zero_grad(set_to_none=True)
     bundle.model.zero_grad(set_to_none=True)
     bundle.set_vision_tower_mode(device="cpu", trainable=False)
+    if partial_expert_freeze:
+        bundle.reset_full_expert_unfreeze()
     del opt
     gc.collect()
     if torch.cuda.is_available():
@@ -797,6 +817,45 @@ def run_guard_rsi_outer_round(
         rollout_temperature=0.7,
         min_verified_distill_samples=min_verified_distill_samples,
     )
+    # Harvest live multi-turn `oh-my-pi` (`omp`) episodes (`read` -> `[PATH#TAG]` -> `edit PUT` -> `bash`) into verified ledger!
+    live_omp_passed = 0
+    if dev.type == "cuda":
+        from gemma41.multi_harness_agent_env import run_live_omp_model_episode
+
+        omp_cands = [t for t in all_sibling if t.get("kind") == "multi_harness_agent" and t.get("harness_style") == "omp_hashline"]
+        omp_slice = omp_cands[(round_idx - 1) * 4 : (round_idx - 1) * 4 + 4] or omp_cands[:4]
+        seen_shas = {str(x.get("sha256", "")) for x in ledger}
+        for omp_t in omp_slice:
+            ep_res = run_live_omp_model_episode(
+                lambda p_s: generate_gemma4_reply(
+                    bundle,
+                    p_s,
+                    enable_thinking=True,
+                    max_new_tokens=768,
+                    guaranteed_answer_tokens=384,
+                    temperature=0.4,
+                    top_p=0.95,
+                    do_sample=True,
+                    offload_kv_to_ddr5=False,
+                ),
+                workspace_files=dict(omp_t["repo_files"]),
+                target_relpath=str(omp_t["target_relpath"]),
+                user_goal=f"Inspect `{omp_t['target_relpath']}` with `read`, fix the 1-based pagination bug via `edit`, and verify `{ ' '.join(omp_t['test_cmd']) }` via `bash`.",
+                test_cmd=list(omp_t["test_cmd"]),
+                max_turns=5,
+            )
+            if ep_res.get("passed") and ep_res["sha256"] not in seen_shas:
+                seen_shas.add(ep_res["sha256"])
+                live_omp_passed += 1
+                ledger.append(
+                    {
+                        "sample_id": f"omp_live_r{round_idx}_{omp_t['id']}",
+                        "domain": "terminal_swe",
+                        "messages": ep_res["messages"],
+                        "sha256": ep_res["sha256"],
+                    }
+                )
+    audit["live_omp_episodes_passed"] = live_omp_passed
     bundle.set_vision_tower_mode(device="cpu", trainable=False)
 
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -818,6 +877,7 @@ def run_guard_rsi_outer_round(
             if r_item and m.get("domain") in (
                 "neon_conversational_voice",
                 "world_knowledge_2026",
+                "terminal_cli",
                 "terminal_swe",
                 "hdl_rtl_formal",
                 "frontier_stem",
@@ -830,7 +890,7 @@ def run_guard_rsi_outer_round(
     if len(ledger) >= min_verified_distill_samples and distill_steps > 0:
         bundle.model.train()
         bundle.set_expert_lr(lr)
-        # Surgical partial expert unfreezing during RSI: keep L0..L5 lexical/shell experts frozen (`0` syntax drift),
+        # Surgical partial expert unfreezing during RSI: keep L0..L5 lexical/shell experts + backbone frozen (`0` syntax drift),
         # scale L6..L13 at `0.65x` and L14..L29 deep reasoning/knowledge experts at `1.20x`, updating Top-32/128 active specialists!
         expert_unfreeze_cfg = bundle.configure_partial_expert_unfreeze(
             freeze_layers_below=6,
@@ -841,7 +901,16 @@ def run_guard_rsi_outer_round(
         )
         audit["partial_expert_unfreeze"] = expert_unfreeze_cfg
         groups = build_gemma4_apollo_param_groups(
-            bundle.model.named_parameters(), backbone_lr=lr * 0.6, router_lr=lr * 0.2, vision_lr=lr * 0.3, rank=64
+            bundle.model.named_parameters(),
+            backbone_lr=lr * 0.6,
+            router_lr=lr * 0.2,
+            vision_lr=lr * 0.3,
+            rank=64,
+            freeze_text_layers_below=6,
+            freeze_embeddings=True,
+            mid_layer_cutoff=14,
+            mid_lr_mult=0.65,
+            deep_lr_mult=1.20,
         )
         opt = ApolloMergedOptimizer(groups, seed=41026 + 1009 * round_idx)
         rng = random.Random(41026 + 1009 * round_idx)
@@ -866,9 +935,12 @@ def run_guard_rsi_outer_round(
                 else:
                     rec = distill_pool[d_cursor % len(distill_pool)]
                     d_cursor += 1
-                    enc = _encode_supervised_pair(
-                        bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=True, max_len=target_pack_len - len(packed_ids)
-                    )
+                    if "messages" in rec:
+                        enc = encode_multiturn_record(bundle.tokenizer, rec, max_len=target_pack_len - len(packed_ids))
+                    else:
+                        enc = _encode_supervised_pair(
+                            bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=True, max_len=target_pack_len - len(packed_ids)
+                        )
                 s_ids = enc["input_ids"]
                 s_lbl = enc["labels"]
                 if not s_ids or not any(x != -100 for x in s_lbl):

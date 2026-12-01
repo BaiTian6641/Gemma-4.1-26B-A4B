@@ -40,6 +40,7 @@ def main() -> None:
     ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_clean_s1")
     ap.add_argument("--prefer-official-base", action="store_true", default=True)
     ap.add_argument("--allow-release-warmstart", action="store_true")
+    ap.add_argument("--no-ckpt", action="store_true")
     args = ap.parse_args()
 
     hf_token = resolve_hf_token(allow_stdin_json=args.allow_stdin_token)
@@ -111,7 +112,7 @@ def main() -> None:
 
         # 3. Check Dual-Repo Ping-Pong (`-ckpt-a` / `-ckpt-b` + legacy fallback) for latest verified checkpoint
         sub = args.ckpt_subfolder.strip("/")
-        live_hit = pingpong.find_latest_valid_remote(sub, include_legacy_fallback=True)
+        live_hit = None if args.no_ckpt else pingpong.find_latest_valid_remote(sub, include_legacy_fallback=True)
         if live_hit is not None:
             active_ckpt_repo = live_hit["repo_id"]
             slot_dst = args.work_root / "checkpoints" / f"slot_{sub}"

@@ -212,6 +212,10 @@ class LoadedSplitGemma4Bundle:
         if self.batched_opt is not None:
             self.batched_opt.layer_lr_multipliers.clear()
             self.batched_opt.top_m_active_experts = None
+        if hasattr(self.model, "model") and hasattr(self.model.model, "language_model"):
+            for name, param in self.model.model.language_model.named_parameters():
+                if ".experts." not in name and not param.is_meta:
+                    param.requires_grad_(True)
 
     def set_vision_tower_mode(self, *, device: str | torch.device | None = None, trainable: bool = False) -> int:
         """Move Gemma-4's native multimodal vision encoder + projector (`vision_tower` / `embed_vision`)
@@ -390,6 +394,110 @@ class LoadedSplitGemma4Bundle:
                 self.prefetcher.synchronize_and_invalidate()
         emit_event("restored_full_split_state", slot=str(sdir), restored_bb=restored_bb, restored_experts=restored_exp)
         return {"restored_bb": restored_bb, "restored_experts": restored_exp}
+
+    def blend_layerwise_wise_ft_from_slot(
+        self,
+        slot_dir: str | Path,
+        *,
+        freeze_layers_below: int = 6,
+        mid_layer_cutoff: int = 14,
+        mid_alpha: float = 0.30,
+        deep_alpha: float = 0.50,
+        non_layer_alpha: float = 0.35,
+        embed_alpha: float = 0.0,
+    ) -> dict[str, int]:
+        """Layer-graded `WiSE-FT` interpolation `(1 - alpha_l) * W_base + alpha_l * W_slot` in FP32:
+        - Preserves `100%` pristine Gemma-4 Base weights on `embed_tokens` + `L0 .. freeze_layers_below - 1`
+          (`alpha = 0.0`, zero re-quantization rounding!) so shell/SystemVerilog/diff lexical grammar stays intact.
+        - Smoothly blends mid layers (`mid_alpha`) and deep specialist reasoning/voice layers (`deep_alpha`)
+          from a previous campaign slot (`v4_final`) across both BF16 backbone and 11,520 FP8 expert banks.
+        """
+        from gemma41.apollo_optimizer import _extract_text_layer_index
+        from gemma41.nvfp4_qat import NVFP4_BLOCK_SIZE
+
+        sdir = Path(slot_dir)
+        skipped_bb = 0
+        blended_bb = 0
+        skipped_exp = 0
+        blended_exp = 0
+
+        bb_path = sdir / "active_backbone.safetensors"
+        if bb_path.is_file():
+            with safe_open(str(bb_path), framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                with torch.no_grad():
+                    for n, p in self.model.named_parameters():
+                        if n not in keys:
+                            continue
+                        low = n.lower()
+                        l_idx = _extract_text_layer_index(n)
+                        if "embed_tokens" in low or "lm_head" in low:
+                            alpha = float(embed_alpha)
+                        elif l_idx is not None:
+                            if l_idx < int(freeze_layers_below):
+                                alpha = 0.0
+                            elif l_idx < int(mid_layer_cutoff):
+                                alpha = float(mid_alpha)
+                            else:
+                                alpha = float(deep_alpha)
+                        else:
+                            alpha = float(non_layer_alpha)
+                        if alpha <= 0.0:
+                            skipped_bb += 1
+                            continue
+                        slot_t = sf.get_tensor(n).to(device=p.device, dtype=torch.float32)
+                        merged = (1.0 - alpha) * p.data.float() + alpha * slot_t
+                        p.data.copy_(merged.to(dtype=p.dtype))
+                        blended_bb += 1
+                    if getattr(self.model.config, "tie_word_embeddings", True):
+                        self.model.lm_head.weight = self.model.model.language_model.embed_tokens.weight
+
+        exp_path = sdir / "routed_experts_master.safetensors"
+        if exp_path.is_file():
+            comp_dev = self.primary_device if self.primary_device.type == "cuda" else torch.device("cpu")
+            with safe_open(str(exp_path), framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                with torch.no_grad():
+                    for mod in self.expert_modules:
+                        l_idx = int(mod.layer_idx)
+                        if l_idx < int(freeze_layers_below):
+                            skipped_exp += len(mod.masters)
+                            continue
+                        alpha = float(mid_alpha) if l_idx < int(mid_layer_cutoff) else float(deep_alpha)
+                        if alpha <= 0.0:
+                            skipped_exp += len(mod.masters)
+                            continue
+                        for (e_idx, proj_name), master in mod.masters.items():
+                            q_k = f"L{l_idx}.E{e_idx}.{proj_name}.q_fp8"
+                            s_k = f"L{l_idx}.E{e_idx}.{proj_name}.scale_f32"
+                            if q_k not in keys or s_k not in keys:
+                                continue
+                            w_base = master.dequantize(device=comp_dev, dtype=torch.float32, non_blocking=False)
+                            rows, cols = w_base.shape
+                            sq = sf.get_tensor(q_k).to(device=comp_dev, dtype=torch.float32)
+                            ss = sf.get_tensor(s_k).to(device=comp_dev, dtype=torch.float32)
+                            w_slot = (sq.reshape(rows, cols // NVFP4_BLOCK_SIZE, NVFP4_BLOCK_SIZE) * ss.unsqueeze(-1)).reshape(rows, cols)
+                            master.update_from_float_((1.0 - alpha) * w_base + alpha * w_slot)
+                            blended_exp += 1
+            if self.prefetcher is not None:
+                self.prefetcher.synchronize_and_invalidate()
+            if comp_dev.type == "cuda":
+                torch.cuda.empty_cache()
+
+        emit_event(
+            "blended_layerwise_wise_ft_state",
+            slot=str(sdir),
+            skipped_bb=skipped_bb,
+            blended_bb=blended_bb,
+            skipped_experts=skipped_exp,
+            blended_experts=blended_exp,
+        )
+        return {
+            "skipped_bb": skipped_bb,
+            "blended_bb": blended_bb,
+            "skipped_experts": skipped_exp,
+            "blended_experts": blended_exp,
+        }
 
     def export_nvfp4(self, output_dir: str | Path, *, work_root: str | Path) -> dict[str, Any]:
         self.release_gpu_nvfp4_eval_cache()

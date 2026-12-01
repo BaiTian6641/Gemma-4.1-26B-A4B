@@ -357,7 +357,87 @@ def _solve_task_deterministically(task: dict[str, Any]) -> str:
         )
         return f"<think>\nApply clock-enable gating on vld_in with zero combinational latch path.\n</think>\n\n```systemverilog\n{sv}\n```"
 
+    if kind == "posix_shell":
+        sk = task.get("subkind")
+        k = int(tid.rsplit("_", 1)[1])
+        if sk == "shell_log_count":
+            cmd = f"mkdir -p out && grep -c 'ERR_{400 + k}' logs/service_{k}.log > out/count.txt"
+        elif sk == "shell_find_prune":
+            cmd = "find cache_dir -type f -name '*.tmp' -delete"
+        else:
+            cmd = f"awk -F, 'NR>1 {{s+=$2}} END {{print s}}' metrics_{k}.csv > sum.txt"
+        return f"<think>\nRun clean POSIX command for {tid}.\n</think>\n\n```bash\n{cmd}\n```"
+
     raise AssertionError(f"Unhandled task kind: {task}")
+
+
+def test_v5_omni_rsi_wise_ft_freeze_and_live_omp_episode() -> None:
+    import torch
+    from torch import nn
+    from gemma41.apollo_optimizer import build_gemma4_apollo_param_groups
+    from gemma41.multi_harness_agent_env import compute_omp_tag, run_live_omp_model_episode, verify_posix_shell_sandbox_task
+
+    params = {
+        "model.language_model.embed_tokens.weight": nn.Parameter(torch.randn(32, 32)),
+        "model.language_model.layers.0.self_attn.q_proj.weight": nn.Parameter(torch.randn(32, 32)),
+        "model.language_model.layers.5.mlp.gate_proj.weight": nn.Parameter(torch.randn(32, 32)),
+        "model.language_model.layers.8.self_attn.q_proj.weight": nn.Parameter(torch.randn(32, 32)),
+        "model.language_model.layers.20.self_attn.q_proj.weight": nn.Parameter(torch.randn(32, 32)),
+        "model.vision_tower.encoder.layers.0.fc1.weight": nn.Parameter(torch.randn(32, 32)),
+    }
+    groups = build_gemma4_apollo_param_groups(
+        params.items(),
+        backbone_lr=1.0e-5,
+        vision_lr=1.5e-5,
+        freeze_text_layers_below=6,
+        freeze_embeddings=True,
+        mid_layer_cutoff=14,
+        mid_lr_mult=0.65,
+        deep_lr_mult=1.20,
+    )
+    assert params["model.language_model.embed_tokens.weight"].requires_grad is False
+    assert params["model.language_model.layers.0.self_attn.q_proj.weight"].requires_grad is False
+    assert params["model.language_model.layers.5.mlp.gate_proj.weight"].requires_grad is False
+    assert params["model.language_model.layers.8.self_attn.q_proj.weight"].requires_grad is True
+    assert params["model.language_model.layers.20.self_attn.q_proj.weight"].requires_grad is True
+    active_names = {nm for g in groups for nm in g["param_names"]}
+    assert "model.language_model.layers.0.self_attn.q_proj.weight" not in active_names
+    assert "model.language_model.layers.20.self_attn.q_proj.weight" in active_names
+
+    sh_ok = verify_posix_shell_sandbox_task(
+        "<think>count</think>\n```bash\nmkdir -p out && echo 6 > out/count.txt\n```",
+        setup_files={"a.txt": "x"},
+        verify_py="from pathlib import Path; assert Path('out/count.txt').read_text().strip() == '6'",
+    )
+    assert sh_ok["passed"] is True
+
+    buggy = "def paginate_slice(items, page, size=5):\n    start = page * size\n    return items[start:start+size]\n"
+    test_f = "from pager import paginate_slice\nassert paginate_slice([0,1,2,3,4], 1, 2) == [0, 1]\n"
+    turn_n = 0
+
+    def _omp_responder(prompt_in: str) -> str:
+        nonlocal turn_n
+        turn_n += 1
+        if turn_n == 1:
+            return '<think>Read pager first.</think>\n```json\n{"tool": "read", "arguments": {"i": "Read pager", "path": "pager.py"}}\n```'
+        if turn_n == 2:
+            m_tag = re.search(r"pager\.py#([0-9a-zA-Z]+)", prompt_in)
+            tg = m_tag.group(1) if m_tag else compute_omp_tag(buggy)
+            return f'<think>Fix line 2 offset.</think>\n```json\n{{"tool": "edit", "arguments": {{"i": "Fix offset", "input": "[pager.py#{tg}]\\nPUT 2.=2:\\n+    start = (page - 1) * size"}}}}\n```'
+        if turn_n == 3:
+            return '<think>Run tests.</think>\n```json\n{"tool": "bash", "arguments": {"i": "Verify tests", "command": "python3 -B test_p.py"}}\n```'
+        return "<think>All green.</think>\n搞定了，`page=1` 的起始下标已经改成 `(page - 1) * size`，单测全过。"
+
+    ep = run_live_omp_model_episode(
+        _omp_responder,
+        workspace_files={"pager.py": buggy, "test_p.py": test_f},
+        target_relpath="pager.py",
+        user_goal="Fix 1-based offset in pager.py",
+        test_cmd=["python3", "-B", "test_p.py"],
+        max_turns=5,
+    )
+    assert ep["passed"] is True
+    assert len(ep["messages"]) >= 5
 
 
 def test_gate2_1_source_code_anti_shortcut_and_config_audit() -> None:
