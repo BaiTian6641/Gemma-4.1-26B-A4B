@@ -86,10 +86,27 @@ def _render_markdown_comparison(payload: dict[str, Any]) -> str:
     g_fl_str = f"`{guard['conversational_feel_5axis']['composite_feel_score']*100:.2f}%`" if guard is not None else "—"
     d_fl = s_fl - b_fl
 
+    b_hfe = base.get("hfe_reliability_floor_audit") or {}
+    s_hfe = stand.get("hfe_reliability_floor_audit") or {}
+    g_hfe = (guard.get("hfe_reliability_floor_audit") or {}) if guard is not None else {}
+    b_p1 = float(b_hfe.get("pass_at_1", 0.0)) * 100.0
+    s_p1 = float(s_hfe.get("pass_at_1", 0.0)) * 100.0
+    g_p1 = float(g_hfe.get("pass_at_1", 0.0)) * 100.0 if g_hfe else None
+    d_p1 = (max(s_p1, g_p1) if g_p1 is not None else s_p1) - b_p1
+    g_p1_str = f"`{g_p1:.2f}%`" if g_p1 is not None else "—"
+
+    b_f4 = float(b_hfe.get("family_pass_4", 0.0)) * 100.0
+    s_f4 = float(s_hfe.get("family_pass_4", 0.0)) * 100.0
+    g_f4 = float(g_hfe.get("family_pass_4", 0.0)) * 100.0 if g_hfe else None
+    d_f4 = (max(s_f4, g_f4) if g_f4 is not None else s_f4) - b_f4
+    g_f4_str = f"`{g_f4:.2f}%`" if g_f4 is not None else "—"
+
     lines.extend(
         [
             f"| **8-Track Macro Average** | **{stand.get('total_8track_items_evaluated', 0)}** | **`{b_mac:.2f}%`** | **`{s_mac:.2f}%`** | **{f'`{g_mac:.2f}%`' if g_mac is not None else '—'}** | **`{'+' if d_mac >= 0 else ''}{d_mac:.2f}%`** |",
             f"| `world_knowledge_2026_audit` | {stand['world_knowledge_2026_audit']['evaluated']} | `{b_wk:.2f}%` | `{s_wk:.2f}%` | {g_wk_str} | `{'+' if d_wk >= 0 else ''}{d_wk:.2f}%` |",
+            f"| `hfe_pass_at_1` (`768` rollouts) | {s_hfe.get('total_rollouts_evaluated', 0)} | `{b_p1:.2f}%` | `{s_p1:.2f}%` | {g_p1_str} | `{'+' if d_p1 >= 0 else ''}{d_p1:.2f}%` |",
+            f"| **`hfe_family_pass_4` (`16/16` floor)** | **{s_hfe.get('families_evaluated', 0)}** | **`{b_f4:.2f}%`** | **`{s_f4:.2f}%`** | **{g_f4_str}** | **`{'+' if d_f4 >= 0 else ''}{d_f4:.2f}%`** |",
             f"| `conversational_feel_5axis` | 8 | `{b_fl:.2f}%` | `{s_fl:.2f}%` | {g_fl_str} | `{'+' if d_fl >= 0 else ''}{d_fl:.2f}%` |",
             "",
         ]
@@ -194,6 +211,8 @@ def main() -> None:
                     eval_batch_size=args.batch_size,
                     hf_token=hf_token,
                     b50_bridge=b50,
+                    enforce_gate3_contract=(args.items_per_track >= 50),
+                    partial_cache_path=reports_dir / f"RIGOROUS_N{args.items_per_track}_SEED{args.seed}_{args.campaign_tag}_GUARD.partial.json",
                 )
 
         payload = {

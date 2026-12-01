@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-30T20:12:00-06:00",
+  "updated_at": "2026-12-01T01:08:30-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -213,17 +213,17 @@
       "gate": "GUARD RSI Round 1 PASS (gain_rate=0.3333, hurt_rate=0.0, pinned_regressions=0, pinned_rules=5, 20-step APOLLO/COAT distill_loss=0.4211)"
     },
     "phase_6_stage4_guard_rsi_round2_and_distillation": {
-      "status": "in_progress",
-      "gate": "GUARD RSI Round 2 PASS (hurt_rate=0.0, pinned_rules=6, 20-step distill_loss=0.7363); running mid-RSI 8-track eval + Rounds 3-4"
+      "status": "completed",
+      "gate": "Colab G4 v4_final Stage-2 (96 steps on-policy T=0.8 FTPO/ORPO + Vision Tower) + 4-Round Dynamic GUARD RSI (829 SHA-256 verified trajectories distilled, unseen pass_pass 29/64 -> 46/64 [+26.6%], 11 active [iff] rules, 0 pinned regressions) + 16-step Post-RSI FTPO Polish PASS & VM terminated"
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
-      "status": "pending",
-      "gate": "Clean 8-track frontier & aesthetic scorecard + ModelOpt NVFP4 vLLM smoke check + public HF upload & receipt verified"
+      "status": "in_progress",
+      "gate": "Official Base n=96 8-Track (macro=0.4048) + HFE (pass@1=0.8411, family_pass^4=0.5000, false_premise=0.1667) locked; pulling v4_s2_guard_complete for Gemma 4.1 n=96 head-to-head & NVFP4 HF release"
     }
   },
   "colab_g4_maxflop_campaign": {
-    "status": "completed_stage1_2400_running_stage2_ftpo_and_guard_rsi",
-    "endpoint": "gpu-g4-s-euw4a0-1fcbn9uw5m9ja",
+    "status": "completed_all_stages_s1_2400_s2_96_guard_r4_polish_16_vm_terminated",
+    "endpoint": "gpu-g4-s-euw4a0-1fcbn9uw5m9ja (terminated cleanly at 2026-12-01T07:06:20Z, 408.7 CU remaining)",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
     "engine_version": "v4_gate0_deferred_apollo_clip_gate1_multiturn_pingpong",
     "max_seq_len": 24576,
@@ -239,20 +239,55 @@
     "peak_vram_gb": 59.61,
     "private_hf_checkpoint_subfolder": "colab_v4_clean_s1",
     "active_pingpong_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-b",
-    "s2_guard_pingpong_repos": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-s2-{a,b}",
+    "s2_guard_final_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-s2-a",
+    "s2_guard_final_subfolder": "colab_v4_s2_guard_final",
+    "s2_guard_summary": {
+      "stage2_ftpo_steps": 96,
+      "ftpo_branches_penalized": 77,
+      "ftpo_loss_end": 0.07602,
+      "orpo_loss_end": 1.36853,
+      "vision_tower_params_unfrozen": 572792112,
+      "guard_rounds_completed": 4,
+      "unseen_64task_pass_pass_progression": [29, 31, 35, 46],
+      "verified_distill_trajectories": 829,
+      "active_iff_rules": 11,
+      "pinned_regressions": 0,
+      "post_rsi_polish_steps": 16
+    },
     "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891, 1141, 1391, 1607, 1730, 1853, 2347, 2400]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
-    "workstation_occupied_gb": 122.0,
+    "workstation_occupied_gb": 181.0,
     "local_active_slots": [
       "slot_v2_full_s1_step_260",
-      "slot_v2_full_s2_ftpo",
-      "slot_colab_g4_pro_max"
+      "slot_v2_full_stage2_done",
+      "slot_v4_final_s2_guard"
     ]
   },
   "benchmarks": {
-    "baseline_nvfp4": null,
+    "baseline_nvfp4": {
+      "sample_seed": 41026,
+      "items_per_track": 96,
+      "total_8track_items_evaluated": 768,
+      "macro_8track_score": 0.4048,
+      "world_knowledge_2026": 0.9,
+      "hfe_pass_at_1": 0.8411,
+      "hfe_family_pass_4": 0.5,
+      "hfe_visual_family_pass_4": 0.5429,
+      "hfe_text_family_pass_4": 0.3846,
+      "hfe_false_premise_family_pass_4": 0.1667,
+      "tracks": {
+        "1_terminal_bench_4_1": 1.0,
+        "2_hle_verified_and_rolling": 0.0,
+        "3_swe_bench_verified": 0.1771,
+        "4_mlirbench": 0.4792,
+        "5_swe_bench_pro": 0.0,
+        "6_deep_swe": 0.5521,
+        "7_hdl_cvdp_and_verilogeval_v2": 0.8854,
+        "8_aesthetic_artifacts_svg_suite": 0.1444
+      }
+    },
     "stage1_sft": {
       "sample_seed": 41026,
       "items_per_track": 8,

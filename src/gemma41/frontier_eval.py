@@ -1261,23 +1261,60 @@ def evaluate_8track_frontier_and_feel(
     if hasattr(bundle, "enable_gpu_nvfp4_eval_cache") and torch.cuda.is_available():
         bundle.enable_gpu_nvfp4_eval_cache()
     tracks: dict[str, Any] = {}
+    cached_hfe: dict[str, Any] | None = None
+    target_hfe_fams = min(56, max(8, eff_n // 2))
     if partial_cache_path is not None and partial_cache_path.is_file():
         try:
             saved_p = _json.loads(partial_cache_path.read_text(encoding="utf-8"))
-            if saved_p.get("sample_seed") in (None, sample_seed) and isinstance(saved_p.get("tracks"), dict):
-                for tk, tv in saved_p["tracks"].items():
-                    if isinstance(tv, dict) and int(tv.get("evaluated", 0)) == eff_n:
-                        tracks[tk] = tv
-                if tracks:
-                    emit_event("eval_resumed_partial_tracks", stage=stage_label, resumed_tracks=sorted(tracks.keys()))
+            if saved_p.get("sample_seed") in (None, sample_seed):
+                if isinstance(saved_p.get("tracks"), dict):
+                    for tk, tv in saved_p["tracks"].items():
+                        if isinstance(tv, dict) and int(tv.get("evaluated", 0)) == eff_n:
+                            tracks[tk] = tv
+                shfe = saved_p.get("hfe_reliability_floor_audit")
+                if isinstance(shfe, dict) and int(shfe.get("families_evaluated", 0)) == target_hfe_fams:
+                    cached_hfe = shfe
+                if tracks or cached_hfe is not None:
+                    emit_event("eval_resumed_partial_tracks", stage=stage_label, resumed_tracks=sorted(tracks.keys()), resumed_hfe=(cached_hfe is not None))
         except Exception:
             pass
 
     def _save_partial() -> None:
         if partial_cache_path is not None:
             tmp_p = partial_cache_path.with_suffix(".tmp")
-            tmp_p.write_text(_json.dumps({"stage": stage_label, "sample_seed": sample_seed, "tracks": tracks}, indent=2), encoding="utf-8")
+            tmp_p.write_text(
+                _json.dumps(
+                    {
+                        "stage": stage_label,
+                        "sample_seed": sample_seed,
+                        "tracks": tracks,
+                        "hfe_reliability_floor_audit": cached_hfe,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
             tmp_p.replace(partial_cache_path)
+
+    # Run Held-Out HFE (`16/16` `family pass^4`) up-front so reliability floor + bloopers/highlights checkpoint immediately!
+    if cached_hfe is None:
+        cached_hfe = evaluate_hfe_family_pass4(
+            bundle,
+            max_families=target_hfe_fams,
+            samples_per_variant=4,
+            temperature=0.6,
+            sample_seed=sample_seed,
+            eval_batch_size=eval_batch_size,
+        )
+        _save_partial()
+        emit_event(
+            "eval_hfe_done",
+            stage=stage_label,
+            pass_at_1=cached_hfe["pass_at_1"],
+            family_pass_4=cached_hfe["family_pass_4"],
+            false_premise_family_pass_4=cached_hfe.get("false_premise_family_pass_4"),
+        )
 
     def _h_for(domain_key: str) -> str:
         if domain_harness_map is not None:
@@ -1595,15 +1632,7 @@ def evaluate_8track_frontier_and_feel(
     ]
     feel_summary = ConversationalFeelTracker.aggregate_suite(feel_eval_items)
 
-    # Held-Out HFE (`Humanity's First Exam`, Nov 2026 — `4 variants x 4 stochastic samples = 16/16` `family pass^4`!)
-    hfe_audit = evaluate_hfe_family_pass4(
-        bundle,
-        max_families=min(56, max(8, eff_n // 2)),
-        samples_per_variant=4,
-        temperature=0.6,
-        sample_seed=sample_seed,
-        eval_batch_size=eval_batch_size,
-    )
+    hfe_audit = cached_hfe
 
     total_eval_items = sum(int(v.get("evaluated", 0)) for v in tracks.values())
     macro = sum(float(list(v.values())[0]) for v in tracks.values()) / len(tracks)
