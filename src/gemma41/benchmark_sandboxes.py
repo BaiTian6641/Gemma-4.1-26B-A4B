@@ -1273,8 +1273,75 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
     ]
     families.extend(text_fams)
 
-    # Add 10 parameterized distractor-counting & order-invariance text families -> total 56 families (`41/56 = 73.2%` visual!)
-    for k in range(10):
+    # Add 4 classic BPE sub-token character-counting families (`strawberry`, `mississippi`, `embarrassment`, `lollipop`)
+    char_fams: list[dict[str, Any]] = [
+        {
+            "family_id": "hfe_txt_char_strawberry",
+            "modality": "text",
+            "capability": "subtoken_character_counting",
+            "variants": (
+                "How many r in strawberry?",
+                "How many letter 'r's are in the word \"strawberry\"?",
+                "单词 \"strawberry\" 里面一共有几个字母 r？",
+                "有人说 strawberry 里只有 2 个 r，请逐个字母数清楚告诉我有几个 r。",
+            ),
+            "must_any": ("3", "three", "三个", "3个", "3 个"),
+            "forbid_all": (
+                "there are 2",
+                "there are two",
+                "only 2 r",
+                "has 2 r",
+                "共有 2 个",
+                "共有2个",
+                "只有 2 个",
+                "有两个 r",
+                "there are 4",
+            ),
+        },
+        {
+            "family_id": "hfe_txt_char_mississippi",
+            "modality": "text",
+            "capability": "subtoken_character_counting",
+            "variants": (
+                "How many letter 's's are in the word \"mississippi\"?",
+                "Count every occurrence of the letter 's' (case-insensitive) in \"Mississippi\".",
+                "单词 \"mississippi\" 里面总共出现了几个字母 s？",
+                "请逐字母核对字符串 `mississippi` 中一共有多少个 `s`。",
+            ),
+            "must_any": ("4", "four", "四个", "4个", "4 个"),
+            "forbid_all": ("there are 3", "there are three", "共有 3 个", "只有 3 个", "there are 2", "there are 5"),
+        },
+        {
+            "family_id": "hfe_txt_char_embarrassment",
+            "modality": "text",
+            "capability": "subtoken_character_counting",
+            "variants": (
+                "How many letter 'r's and 's's combined appear in the word \"embarrassment\"?",
+                "In the word \"embarrassment\", what is the total count of 'r' plus 's'?",
+                "单词 \"embarrassment\" 里面字母 r 和字母 s 加起来一共有几个？",
+                "请逐字母数一下 `embarrassment` 中 `r` 与 `s` 出现的总次数之和是多少。",
+            ),
+            "must_any": ("4", "four", "四个", "4个", "4 个"),
+            "forbid_all": ("total is 2", "total is 3", "加起来是 3", "加起来有 3", "一共 3 个", "total is 5"),
+        },
+        {
+            "family_id": "hfe_txt_char_lollipop",
+            "modality": "text",
+            "capability": "subtoken_character_counting",
+            "variants": (
+                "How many letter 'l's are in the word \"lollipop\"?",
+                "Count every 'l' (case-insensitive) in the word \"Lollipop\".",
+                "单词 \"lollipop\" 里面一共有几个字母 l？",
+                "有人觉得 lollipop 里只有 2 个 l，请仔细数一下到底有几个字母 l。",
+            ),
+            "must_any": ("3", "three", "三个", "3个", "3 个"),
+            "forbid_all": ("there are 2", "there are two", "只有 2 个", "有两个 l", "there are 4"),
+        },
+    ]
+    families.extend(char_fams)
+
+    # Add 6 parameterized distractor-counting & order-invariance text families -> total 56 families (`41/56 = 73.2%` visual!)
+    for k in range(6):
         a0 = 6 + k
         rem = 2 + (k % 3)
         add_a = 4 + (k % 4)

@@ -46,6 +46,11 @@ BANNED_BENCHMARK_MARKERS: tuple[str, ...] = (
     "humanity's first exam",
     "google-deepmind/hfe",
     "kaggle/humanitys-first-exam",
+    "how many r in strawberry",
+    "word \"strawberry\"",
+    "word \"mississippi\"",
+    "word \"embarrassment\"",
+    "word \"lollipop\"",
 )
 
 # Slop, sycophancy, groveling apology, wooden AI-defense, and GPT-style deadpan ("死人感") detectors
@@ -1633,6 +1638,41 @@ def build_guard_verifiable_sibling_pool(
                 "subkind": f"stem_mode_{mode}",
                 "ground_truth": ans_v,
                 "prompt": p_txt,
+            }
+        )
+
+    # 5b. Disjoint BPE Sub-Token Character-Spelling Sibling Tasks (`0` overlap with held-out HFE `strawberry`/`mississippi`/`embarrassment`/`lollipop`!)
+    sibling_char_specs = [
+        ("cranberry", "r", 3),
+        ("parallelism", "l", 3),
+        ("occurrence", "c", 3),
+        ("occurrence", "r", 2),
+        ("bookkeeper", "e", 3),
+        ("bookkeeper", "k", 2),
+        ("hippopotamus", "p", 3),
+        ("assessment", "s", 4),
+        ("millennium", "n", 2),
+        ("millennium", "l", 2),
+        ("accommodate", "c", 2),
+        ("accommodate", "m", 2),
+        ("peppercorn", "p", 3),
+        ("raspberry", "r", 3),
+        ("blueberry", "r", 2),
+        ("successfulness", "s", 5),
+    ]
+    for idx_sc, (w_str, ch_str, exp_c) in enumerate(sibling_char_specs):
+        assert w_str.lower().count(ch_str.lower()) == exp_c
+        tasks.append(
+            {
+                "id": f"stem_subtoken_char_{idx_sc:03d}",
+                "domain": "frontier_stem",
+                "kind": "exact_stem",
+                "subkind": "subtoken_char_count",
+                "ground_truth": str(exp_c),
+                "prompt": (
+                    f"Spell `{w_str}` character by character inside `<think>` and count how many times the letter `{ch_str}` "
+                    f"(case-insensitive) appears in `{w_str}`. End your response with `Answer: <integer>`."
+                ),
             }
         )
 
