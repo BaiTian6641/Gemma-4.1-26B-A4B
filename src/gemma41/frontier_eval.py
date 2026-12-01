@@ -266,10 +266,15 @@ def generate_gemma4_reply(
         in_len = int(enc["input_ids"].shape[1])
         pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
 
+        def _true_free_gddr7_bytes(d: torch.device) -> int:
+            if d.type != "cuda" or not torch.cuda.is_available():
+                return 0
+            free_drv, _ = torch.cuda.mem_get_info(d)
+            free_pool = max(0, torch.cuda.memory_reserved(d) - torch.cuda.memory_allocated(d))
+            return int(free_drv + free_pool)
+
         def _has_abundant_gddr7_kv_headroom() -> bool:
-            if dev.type != "cuda" or not torch.cuda.is_available():
-                return False
-            return torch.cuda.mem_get_info(dev)[0] >= int(5.5 * (1024**3))
+            return _true_free_gddr7_bytes(dev) >= int(4.5 * (1024**3))
 
         def _run_phase1(use_all_offload: bool) -> tuple[torch.Tensor, Any]:
             eff_offload = offload_kv_to_ddr5 and (use_all_offload or not _has_abundant_gddr7_kv_headroom())
@@ -443,9 +448,12 @@ def generate_gemma4_replies_batched(
                 raw_b_enc = tok(rendered_batch, return_tensors="pt", padding=True)
                 enc = {k: (v.to(dev) if hasattr(v, "to") else v) for k, v in raw_b_enc.items()}
                 in_len = int(enc["input_ids"].shape[1])
-                gddr7_kv_ok = dev.type == "cuda" and torch.cuda.is_available() and (
-                    torch.cuda.mem_get_info(dev)[0] >= int(max(5.5, 0.45 * len(sub_prompts)) * (1024**3))
+                free_gddr7 = (
+                    int(torch.cuda.mem_get_info(dev)[0] + max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)))
+                    if (dev.type == "cuda" and torch.cuda.is_available())
+                    else 0
                 )
+                gddr7_kv_ok = free_gddr7 >= int(max(4.5, 0.40 * len(sub_prompts)) * (1024**3))
                 kv_cache = (
                     build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=(len(sub_prompts) >= 3))
                     if (offload_kv_to_ddr5 and not gddr7_kv_ok)
@@ -491,9 +499,12 @@ def generate_gemma4_replies_batched(
                         L_r = int(t_1d.shape[0])
                         p2_ids[r_i, max_p2 - L_r :] = t_1d
                         p2_mask[r_i, max_p2 - L_r :] = 1
-                    p2_gddr7_ok = dev.type == "cuda" and torch.cuda.is_available() and (
-                        torch.cuda.mem_get_info(dev)[0] >= int(max(5.5, 0.55 * len(p2_seqs)) * (1024**3))
+                    p2_free_gddr7 = (
+                        int(torch.cuda.mem_get_info(dev)[0] + max(0, torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev)))
+                        if (dev.type == "cuda" and torch.cuda.is_available())
+                        else 0
                     )
+                    p2_gddr7_ok = p2_free_gddr7 >= int(max(4.5, 0.45 * len(p2_seqs)) * (1024**3))
                     p2_kv = (
                         build_ddr5_offloaded_kv_cache(model, device=dev, offload_all_layers=True)
                         if (offload_kv_to_ddr5 and not p2_gddr7_ok)
@@ -1719,16 +1730,20 @@ def evaluate_hfe_family_pass4(
     eff_temp = max(1e-4, float(temperature))
 
     has_mm = any(fam.get("image") is not None for fam in chosen)
+    if torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
     if has_mm and hasattr(bundle, "set_vision_tower_mode") and torch.cuda.is_available():
         bundle.set_vision_tower_mode(trainable=False)
 
-    # Batch pure-text draws via `generate_gemma4_replies_batched` and execute multimodal draws via `generate_gemma4_reply(..., image=...)`
+    # Batch pure-text draws via `generate_gemma4_replies_batched` and execute multimodal draws in GDDR7 batches (`mm_bs=8`)
     txt_prompts: list[str] = []
     txt_map: list[tuple[int, int, int]] = []
     fam_rollouts: list[list[list[str]]] = [[[] for _ in range(4)] for _ in chosen]
 
     proc = getattr(bundle, "processor", None)
     mm_bs = max(1, min(int(eval_batch_size), 8))
+    mm_done = 0
     for f_i, fam in enumerate(chosen):
         v_list = list(fam["variants"])[:4]
         img_obj = fam.get("image")
@@ -1785,6 +1800,9 @@ def evaluate_hfe_family_pass4(
                                 fam_rollouts[f_i][v_i].append(decode_gemma4_generation(tok, g_sl))
                         del seq_b, enc_gpu
                     tok.padding_side = prev_side
+                    mm_done += 1
+                    if mm_done % 10 == 0:
+                        emit_event("hfe_mm_progress", mm_families_done=mm_done, family_index=f_i + 1, total_families=len(chosen))
                     continue
                 except Exception:
                     for v_i in range(4):
@@ -1840,21 +1858,28 @@ def evaluate_hfe_family_pass4(
     fp_families_passed = 0
     blooper_samples: list[dict[str, Any]] = []
     highlight_samples: list[dict[str, Any]] = []
+    seen_blooper_fams: set[str] = set()
 
     for f_i, fam in enumerate(chosen):
         fam_outcomes: list[bool] = []
         v_list = list(fam["variants"])[:4]
+        fid = str(fam.get("family_id", f"fam_{f_i}"))
         for v_i in range(4):
             for r_txt in fam_rollouts[f_i][v_i]:
                 ok = score_hfe_single_rollout(r_txt, fam)
                 fam_outcomes.append(ok)
-                if not ok and len(blooper_samples) < 8:
+                if not ok and len(blooper_samples) < 12 and (fid not in seen_blooper_fams or len(blooper_samples) < 6):
+                    seen_blooper_fams.add(fid)
+                    thk, bdy = strip_think_block(r_txt)
                     blooper_samples.append(
                         {
-                            "family_id": fam.get("family_id"),
+                            "family_id": fid,
+                            "modality": fam.get("modality", "multimodal_image" if fam.get("image") is not None else "text"),
                             "capability": fam.get("capability"),
                             "prompt": v_list[v_i],
-                            "response_excerpt": r_txt[-360:],
+                            "expected": fam.get("exact_answer") or fam.get("must_any"),
+                            "think_excerpt": thk[:500] if thk else "",
+                            "answer_excerpt": bdy[:420] if bdy else r_txt[-420:],
                         }
                     )
         total_rollouts += len(fam_outcomes)
@@ -1862,13 +1887,17 @@ def evaluate_hfe_family_pass4(
         all_16_ok = (len(fam_outcomes) == 4 * k_draws) and all(fam_outcomes)
         if all_16_ok:
             passed_families_all16 += 1
-            if len(highlight_samples) < 6 and fam_rollouts[f_i][0]:
+            if len(highlight_samples) < 8 and fam_rollouts[f_i][0]:
+                thk_h, bdy_h = strip_think_block(fam_rollouts[f_i][0][0])
                 highlight_samples.append(
                     {
-                        "family_id": fam.get("family_id"),
+                        "family_id": fid,
+                        "modality": fam.get("modality", "multimodal_image" if fam.get("image") is not None else "text"),
                         "capability": fam.get("capability"),
                         "prompt": v_list[0],
-                        "response_excerpt": fam_rollouts[f_i][0][0][-360:],
+                        "pass_count": f"{sum(1 for ok in fam_outcomes if ok)}/{len(fam_outcomes)}",
+                        "think_excerpt": thk_h[:420] if thk_h else "",
+                        "answer_excerpt": bdy_h[:360] if bdy_h else fam_rollouts[f_i][0][0][-360:],
                     }
                 )
         if fam.get("image") is not None:
