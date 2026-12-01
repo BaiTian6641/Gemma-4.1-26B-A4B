@@ -487,14 +487,14 @@ def verify_rtl_team_optimized_module(
     3. If `yosys` is installed, synthesize both `baseline_sv` and candidate SV (`proc; opt; techmap; opt; stat -json`)
        and verify zero inferred `$dlatch` latches AND `candidate_cells <= baseline_cells` (no PPA bloat!).
     """
-    from .sandbox_verifiers import _find_eda_tool, extract_fenced_code, verify_hdl_rtl_code
+    from .sandbox_verifiers import extract_fenced_code, verify_hdl_rtl_code
 
     sim_res = verify_hdl_rtl_code(reply, testbench_sv=testbench_sv)
     if not sim_res.get("passed"):
         return {"passed": False, "diagnostics": str(sim_res.get("diagnostics") or sim_res.get("reason") or "sim_failed")}
 
     cand_sv = extract_fenced_code(reply)
-    yosys_bin = _find_eda_tool("yosys")
+    yosys_bin = shutil.which("yosys")
     if not yosys_bin:
         return {"passed": True, "diagnostics": "sim_clean_no_yosys"}
 
