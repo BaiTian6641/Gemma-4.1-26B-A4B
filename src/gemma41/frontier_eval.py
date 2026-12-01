@@ -1767,7 +1767,7 @@ def evaluate_hfe_family_pass4(
                             )
                             for _, vp in sub_j
                         ]
-                        b_enc = proc(text=texts, images=[[img_obj] for _ in sub_j], return_tensors="pt", padding=True)
+                        b_enc = proc(text=texts, images=[img_obj for _ in sub_j], return_tensors="pt", padding=True)
                         enc_gpu = {}
                         for k, v in b_enc.items():
                             if hasattr(v, "to"):
@@ -1788,12 +1788,12 @@ def evaluate_hfe_family_pass4(
                             g_sl = seq_b[loc_k, in_l:]
                             raw_s = str(tok.decode(g_sl, skip_special_tokens=False))
                             if _detect_unclosed_thinking_suffix(raw_s) is not None:
-                                # Re-run single phase-2 fallback only when 512 tokens didn't close `<think>`
                                 fam_rollouts[f_i][v_i].append(
                                     generate_gemma4_reply(
                                         bundle, vp, image=img_obj, enable_thinking=True,
                                         max_new_tokens=512, guaranteed_answer_tokens=256,
                                         temperature=eff_temp, top_p=top_p, do_sample=True,
+                                        offload_kv_to_ddr5=False,
                                     )
                                 )
                             else:
@@ -1801,10 +1801,11 @@ def evaluate_hfe_family_pass4(
                         del seq_b, enc_gpu
                     tok.padding_side = prev_side
                     mm_done += 1
-                    if mm_done % 10 == 0:
+                    if mm_done % 5 == 0:
                         emit_event("hfe_mm_progress", mm_families_done=mm_done, family_index=f_i + 1, total_families=len(chosen))
                     continue
-                except Exception:
+                except Exception as mm_exc:
+                    emit_event("hfe_mm_batch_fallback", error=f"{type(mm_exc).__name__}: {mm_exc}")
                     for v_i in range(4):
                         fam_rollouts[f_i][v_i].clear()
             for v_i, v_prompt in enumerate(v_list):

@@ -71,7 +71,13 @@ class Gemma4PilImageTextProcessor:
                 enc["mm_token_type_ids"] = torch.zeros_like(enc["input_ids"])
             return enc
 
-        img_list = list(images) if isinstance(images, (list, tuple)) else [images]
+        raw_imgs = list(images) if isinstance(images, (list, tuple)) else [images]
+        img_list: list[Any] = []
+        for it in raw_imgs:
+            if isinstance(it, (list, tuple)):
+                img_list.extend(it)
+            else:
+                img_list.append(it)
         img_out = dict(self.image_processor(images=img_list, return_tensors=return_tensors))
         soft_counts = [int(x) for x in img_out.pop("num_soft_tokens_per_image", [280] * len(img_list))]
 
