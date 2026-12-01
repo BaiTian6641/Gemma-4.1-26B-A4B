@@ -1784,24 +1784,62 @@ def evaluate_hfe_family_pass4(
                             use_cache=True,
                             pad_token_id=pad_id,
                         )
-                        for loc_k, (v_i, vp) in enumerate(sub_j):
+                        p2_locs: list[int] = []
+                        p2_seqs: list[torch.Tensor] = []
+                        p2_in_lens: list[int] = []
+                        mm_batch_outs: list[str | None] = [None] * len(sub_j)
+                        img_tok_id = int(getattr(proc, "image_token_id", getattr(tok, "image_token_id", -1)))
+                        for loc_k in range(len(sub_j)):
                             g_sl = seq_b[loc_k, in_l:]
                             raw_s = str(tok.decode(g_sl, skip_special_tokens=False))
-                            if _detect_unclosed_thinking_suffix(raw_s) is not None:
-                                fam_rollouts[f_i][v_i].append(
-                                    generate_gemma4_reply(
-                                        bundle, vp, image=img_obj, enable_thinking=True,
-                                        max_new_tokens=512, guaranteed_answer_tokens=256,
-                                        temperature=eff_temp, top_p=top_p, do_sample=True,
-                                        offload_kv_to_ddr5=False,
-                                    )
+                            close_suf = _detect_unclosed_thinking_suffix(raw_s)
+                            if close_suf is not None:
+                                row_mask = enc_gpu["attention_mask"][loc_k].bool()
+                                prompt_nonpad = seq_b[loc_k, :in_l][row_mask]
+                                close_ids = tok.encode(close_suf, add_special_tokens=False)
+                                ext_1d = torch.cat(
+                                    [prompt_nonpad, g_sl, torch.tensor(close_ids, dtype=seq_b.dtype, device=dev)], dim=0
                                 )
+                                p2_locs.append(loc_k)
+                                p2_seqs.append(ext_1d)
+                                p2_in_lens.append(int(prompt_nonpad.shape[0]))
                             else:
-                                fam_rollouts[f_i][v_i].append(decode_gemma4_generation(tok, g_sl))
+                                mm_batch_outs[loc_k] = decode_gemma4_generation(tok, g_sl)
+                        if p2_locs:
+                            max_p2 = max(int(t.shape[0]) for t in p2_seqs)
+                            p2_ids = torch.full((len(p2_seqs), max_p2), pad_id, dtype=seq_b.dtype, device=dev)
+                            p2_mask = torch.zeros((len(p2_seqs), max_p2), dtype=torch.long, device=dev)
+                            for r_i, t_1d in enumerate(p2_seqs):
+                                lr = int(t_1d.shape[0])
+                                p2_ids[r_i, max_p2 - lr :] = t_1d
+                                p2_mask[r_i, max_p2 - lr :] = 1
+                            p2_kw: dict[str, Any] = {
+                                "input_ids": p2_ids,
+                                "attention_mask": p2_mask,
+                                "max_new_tokens": 256,
+                                "do_sample": True,
+                                "temperature": eff_temp,
+                                "top_p": top_p,
+                                "use_cache": True,
+                                "pad_token_id": pad_id,
+                            }
+                            if "mm_token_type_ids" in enc_gpu and img_tok_id >= 0:
+                                p2_kw["mm_token_type_ids"] = (p2_ids == img_tok_id).to(torch.long)
+                            for vk in ("pixel_values", "image_position_ids"):
+                                if vk in enc_gpu and hasattr(enc_gpu[vk], "__getitem__"):
+                                    p2_kw[vk] = enc_gpu[vk][p2_locs]
+                            p2_out = bundle.model.generate(**p2_kw)
+                            for r_i, loc_k in enumerate(p2_locs):
+                                pad_l = max_p2 - int(p2_seqs[r_i].shape[0])
+                                ans_s = pad_l + p2_in_lens[r_i]
+                                mm_batch_outs[loc_k] = decode_gemma4_generation(tok, p2_out[r_i, ans_s:])
+                            del p2_out, p2_ids, p2_mask
+                        for loc_k, (v_i, _vp) in enumerate(sub_j):
+                            fam_rollouts[f_i][v_i].append(mm_batch_outs[loc_k] or "")
                         del seq_b, enc_gpu
                     tok.padding_side = prev_side
                     mm_done += 1
-                    if mm_done % 5 == 0:
+                    if mm_done == 1 or mm_done % 5 == 0:
                         emit_event("hfe_mm_progress", mm_families_done=mm_done, family_index=f_i + 1, total_families=len(chosen))
                     continue
                 except Exception as mm_exc:
