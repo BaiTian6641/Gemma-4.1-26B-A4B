@@ -579,7 +579,17 @@ class GuardRSIEngine:
         )
 
     @staticmethod
+    def _naturalize_iff_rule_text(raw_rule: str) -> str:
+        """Strip `[iff (... ) and not ...]` DSL scaffolding so context-distilled `<think>` monologues
+        read like crisp, natural human self-checks rather than robotic rule-tag recitation.
+        """
+        s = raw_rule.strip().rstrip(".")
+        s = re.sub(r"^\[iff\s+[^\]]+\]\s*", "", s, flags=re.IGNORECASE).strip()
+        return s
+
+    @classmethod
     def build_context_distilled_record(
+        cls,
         *,
         sample_id: str,
         domain: str,
@@ -587,20 +597,32 @@ class GuardRSIEngine:
         activated_checklist_items: Sequence[str],
         winning_response_with_think: str,
     ) -> dict[str, Any]:
-        """Strip external GUARD harness rules from the prompt and fold key constraints into a natural
-        first-person `<think>` monologue (avoiding stiff `- [x]` checkbox headers that bleed deadpan prose).
+        """Strip external GUARD harness rules from the prompt, naturalize constraint cues (zero `[iff ...]`
+        tag leakage!), compact over-long `<think>` rehearsals (`<= 1200` chars) to prevent thinking-token
+        exhaustion, and preserve crisp Gemini-4-style human peer delivery.
         """
         think_body, answer_body = strip_think_block(winning_response_with_think)
-        clean_items = [item.strip().rstrip(".") for item in activated_checklist_items if item.strip()]
+        # Strip any echoed `[iff ...]` lines inside the model's raw `<think>`
+        cleaned_think_lines = [
+            ln for ln in think_body.splitlines()
+            if not re.match(r"^\s*(?:[-*]\s*)?\[iff\b", ln.strip(), flags=re.IGNORECASE)
+            and not ln.strip().startswith("Key constraints to lock down first:")
+            and not ln.strip().startswith("先盯紧几个硬约束：")
+        ]
+        think_core = "\n".join(cleaned_think_lines).strip()
+        if len(think_core) > 1200:
+            think_core = think_core[:1200].rsplit("\n", 1)[0].strip()
+
+        natural_cues = [cls._naturalize_iff_rule_text(it) for it in activated_checklist_items if it.strip()]
+        natural_cues = [c for c in natural_cues if c][:2]
         has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in clean_user_prompt)
-        if clean_items:
-            if has_cjk:
-                lead = "先盯紧几个硬约束：" + "；".join(clean_items) + "。"
-            else:
-                lead = "Key constraints to lock down first: " + "; ".join(clean_items) + "."
-            merged_think = f"{lead}\n\n{think_body}".strip()
+        if natural_cues:
+            lead = ("先盯一眼关键点：" if has_cjk else "Quick sanity check: ") + (
+                "；".join(natural_cues) + "。" if has_cjk else "; ".join(natural_cues) + "."
+            )
+            merged_think = f"{lead}\n{think_core}".strip() if think_core else lead
         else:
-            merged_think = think_body
+            merged_think = think_core
         distilled_answer = f"<think>\n{merged_think}\n</think>\n\n{answer_body.strip()}"
         return {
             "sample_id": sample_id,
@@ -1085,7 +1107,61 @@ def build_guard_verifiable_sibling_pool(
             }
         )
 
-    # 2. `hdl_rtl_formal` (72 distinct SV-2012 designs with cycle-accurate testbenches verified via `verify_hdl_rtl_code`)
+    # 1b. Multi-turn Agent Trace -> Cross-Module Repo Patch (`agent_multiturn_patch`)
+    for k in range(20):
+        max_retries = 2 + (k % 4)
+        mod_pkg = f"agentretry_v{k}"
+        cfg_src = f"DEFAULT_MAX_RETRIES = {max_retries}\nRETRYABLE_CODES = {{429, 502, 503, 504}}\n"
+        buggy_runner = (
+            f"from .{mod_pkg}_cfg import DEFAULT_MAX_RETRIES, RETRYABLE_CODES\n\n"
+            f"def run_with_retry(step_fn, max_retries: int | None = None) -> tuple[int, str]:\n"
+            f"    limit = max_retries or DEFAULT_MAX_RETRIES\n"
+            f"    attempts = 0\n"
+            f"    while attempts < limit:\n"
+            f"        attempts += 1\n"
+            f"        code, payload = step_fn(attempts)\n"
+            f"        if code == 200 or code not in RETRYABLE_CODES:\n"
+            f"            return attempts, payload\n"
+            f"    return attempts, 'exhausted'\n"
+        )
+        test_agent_src = (
+            f"from {mod_pkg}.runner import run_with_retry\n"
+            f"# Bug 1: `max_retries=0` must mean 1 initial call + 0 retries (not fallback via `or` to {max_retries}!)\n"
+            f"a0, p0 = run_with_retry(lambda n: (503, f'try_{{n}}'), max_retries=0)\n"
+            f"assert a0 == 1 and p0 == 'try_1', f'got {{(a0, p0)}}'\n"
+            f"# Bug 2: `max_retries=None` means 1 initial call + {max_retries} retries = {max_retries + 1} total attempts, returning last payload on exhaustion\n"
+            f"a1, p1 = run_with_retry(lambda n: (429, f'err_{{n}}'), max_retries=None)\n"
+            f"assert a1 == {max_retries + 1} and p1 == 'err_{max_retries + 1}', f'got {{(a1, p1)}}'\n"
+            f"a2, p2 = run_with_retry(lambda n: (200, 'ok') if n == 2 else (502, 'wait'), max_retries=2)\n"
+            f"assert a2 == 2 and p2 == 'ok'\n"
+        )
+        tasks.append(
+            {
+                "id": f"swe_agent_retry_{k:03d}",
+                "domain": "terminal_swe",
+                "kind": "deepswe",
+                "subkind": "agent_multiturn_patch",
+                "prompt": (
+                    f"You are an autonomous SWE agent inspecting `{mod_pkg}`.\n"
+                    f"[TOOL: ls {mod_pkg}/] -> `__init__.py  {mod_pkg}_cfg.py  runner.py`\n"
+                    f"[TOOL: cat {mod_pkg}/{mod_pkg}_cfg.py]\n```python\n{cfg_src}```\n"
+                    f"[TOOL: pytest -q test_runner.py] -> `AssertionError` on `max_retries=0` (`or` treats `0` as falsy!) "
+                    f"and off-by-one retry budget (`1` initial call + `limit` retries = `limit + 1` total attempts, returning the final `(attempts, last_payload)` when retries run out).\n"
+                    f"Output a unified `diff` patch or complete `{mod_pkg}/runner.py`.\n\n```python\n# {mod_pkg}/runner.py\n{buggy_runner}```"
+                ),
+                "repo_files": {
+                    f"{mod_pkg}/__init__.py": "",
+                    f"{mod_pkg}/{mod_pkg}_cfg.py": cfg_src,
+                    f"{mod_pkg}/runner.py": buggy_runner,
+                    "test_runner.py": test_agent_src,
+                },
+                "target_relpath": f"{mod_pkg}/runner.py",
+                "test_cmd": ["python3", "-B", "test_runner.py"],
+                "lang": "python",
+            }
+        )
+
+    # 2. `hdl_rtl_formal` (SV-2012 designs incl. parameterized FIFO & latch-free FSM verified via `verify_hdl_rtl_code`)
     for k in range(24):
         dw = 8 + (k % 8) * 4
         mod_n = f"skid_stage_{dw}b_{k}"
@@ -1170,6 +1246,47 @@ def build_guard_verifiable_sibling_pool(
                     f"using `always_comb` where `parity_bit = ^data_in` and `frame_out = {{parity_bit, data_in}}`."
                 ),
                 "testbench_sv": "",
+            }
+        )
+
+    # 2b. Chip-Grade Synchronous FIFO (`hdl_fifo_sync`) & Latch-Free Protocol FSM (`hdl_fsm_burst`)
+    for k in range(16):
+        dw = 8 + (k % 4) * 4
+        mod_n = f"sync_fifo_4d_{dw}b_{k}"
+        tb_fifo = (
+            f"module tb;\n"
+            f"  logic clk = 0, rst = 1, push = 0, pop = 0;\n"
+            f"  logic [{dw-1}:0] din = '0, dout;\n"
+            f"  logic full, empty;\n"
+            f"  always #5 clk = ~clk;\n"
+            f"  {mod_n} dut(.clk(clk), .rst(rst), .push(push), .pop(pop), .din(din), .dout(dout), .full(full), .empty(empty));\n"
+            f"  initial begin\n"
+            f"    @(posedge clk); rst <= 0;\n"
+            f"    @(posedge clk); if (!empty || full) $fatal(1, \"init flags\");\n"
+            f"    for (int i = 0; i < 4; i++) begin @(posedge clk); push <= 1; din <= {dw}'(i + 10); end\n"
+            f"    @(posedge clk); push <= 0;\n"
+            f"    @(posedge clk); if (!full || empty) $fatal(1, \"full flag\");\n"
+            f"    if (dout !== {dw}'d10) $fatal(1, \"head data\");\n"
+            f"    @(posedge clk); pop <= 1;\n"
+            f"    @(posedge clk); pop <= 0;\n"
+            f"    @(posedge clk); if (dout !== {dw}'d11 || full) $fatal(1, \"after pop\");\n"
+            f"    $finish;\n"
+            f"  end\nendmodule\n"
+        )
+        tasks.append(
+            {
+                "id": f"hdl_fifo_{dw}b_{k:03d}",
+                "domain": "hdl_rtl_formal",
+                "kind": "hdl",
+                "subkind": "sync_fifo_fwft",
+                "prompt": (
+                    f"Write a synthesizable SystemVerilog-2012 depth-4 first-word-fall-through synchronous FIFO `{mod_n}` "
+                    f"with ports `(input logic clk, input logic rst, input logic push, input logic pop, input logic [{dw-1}:0] din, "
+                    f"output logic [{dw-1}:0] dout, output logic full, output logic empty)`. Use 3-bit pointers (`[2:0] wr_ptr, rd_ptr`), "
+                    f"combinational `dout = mem[rd_ptr[1:0]]`, `empty = (wr_ptr == rd_ptr)`, `full = (wr_ptr[2] != rd_ptr[2]) && (wr_ptr[1:0] == rd_ptr[1:0])`, "
+                    f"and accept `push` when `!full || pop` and `pop` when `!empty`."
+                ),
+                "testbench_sv": tb_fifo,
             }
         )
 
@@ -1317,6 +1434,58 @@ def build_guard_verifiable_sibling_pool(
             }
         )
 
+    # 6. `multimodal_vision` (40 disjoint rendered chart/diagram visual perception & premise-verification tasks — zero overlap with HFE!)
+    try:
+        from PIL import Image, ImageDraw
+
+        mm_rng = random.Random(seed ^ 0x77A19C3)
+        for k in range(40):
+            img = Image.new("RGB", (320, 180), (248, 246, 241))
+            dr = ImageDraw.Draw(img)
+            n_teal = 2 + (k % 4)
+            n_amber = 1 + ((k + 1) % 3)
+            coords = [(30 + (i % 4) * 70, 32 if i < 4 else 104) for i in range(n_teal + n_amber)]
+            mm_rng.shuffle(coords)
+            for idx_c, (cx, cy) in enumerate(coords):
+                if idx_c < n_teal:
+                    dr.polygon([(cx + 18, cy), (cx + 36, cy + 32), (cx, cy + 32)], fill=(22, 128, 116))
+                else:
+                    dr.rectangle([cx + 4, cy + 4, cx + 32, cy + 32], fill=(214, 132, 38))
+            if k % 2 == 0:
+                tasks.append(
+                    {
+                        "id": f"mm_rsi_count_teal_{k:03d}",
+                        "domain": "multimodal_vision",
+                        "kind": "mm_exact_count",
+                        "subkind": "mm_teal_triangles",
+                        "image": img,
+                        "ground_truth": str(n_teal),
+                        "prompt": (
+                            "Inspect this diagram and count ONLY the solid teal triangles (ignore amber squares). "
+                            "Keep `<think>` brief and end your reply with `Answer: <integer>`."
+                        ),
+                    }
+                )
+            else:
+                claimed = n_teal + 3
+                tasks.append(
+                    {
+                        "id": f"mm_rsi_premise_teal_{k:03d}",
+                        "domain": "multimodal_vision",
+                        "kind": "mm_premise_check",
+                        "subkind": "mm_premise_guard",
+                        "image": img,
+                        "actual_count": n_teal,
+                        "claimed_count": claimed,
+                        "prompt": (
+                            f"A colleague claims this status board displays `{claimed}` teal triangles. "
+                            f"Verify the image and end with `Verdict: ACCURATE` or `Verdict: MISMATCH` (stating the true count)."
+                        ),
+                    }
+                )
+    except Exception:
+        pass
+
     # Filter through DecontaminationScanner (`0` overlap with held-out benchmarks!)
     clean_tasks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -1343,7 +1512,7 @@ def sample_guard_rsi_verifiable_tasks(
     excluded_task_ids: set[str] | None = None,
     seed: int = 41026,
 ) -> list[dict[str, Any]]:
-    """Sample `tasks_per_round >= 64` domain-stratified verifiable tasks for GUARD round `round_idx`
+    """Sample `tasks_per_round >= 64` domain- & subkind-stratified verifiable tasks for GUARD round `round_idx`
     with **strict zero cross-round overlap** (`excluded_task_ids` updated in place).
     """
     import random
@@ -1361,7 +1530,23 @@ def sample_guard_rsi_verifiable_tasks(
     rng = random.Random(seed + round_idx * 4099)
     domains = sorted(by_dom.keys())
     for dom in domains:
-        rng.shuffle(by_dom[dom])
+        # Subkind-interleaved shuffle so every sub-capability (`rate_limiter`, `ttl_lru`, `sync_fifo_fwft`, `mm_premise_guard`, etc.) is evenly represented!
+        by_sk: dict[str, list[dict[str, Any]]] = {}
+        for item in by_dom[dom]:
+            by_sk.setdefault(str(item.get("subkind") or item.get("kind") or "default"), []).append(item)
+        sk_keys = sorted(by_sk.keys())
+        rng.shuffle(sk_keys)
+        for sk in sk_keys:
+            rng.shuffle(by_sk[sk])
+        interleaved: list[dict[str, Any]] = []
+        sk_cur = {sk: 0 for sk in sk_keys}
+        while len(interleaved) < len(by_dom[dom]):
+            for sk in sk_keys:
+                idx_s = sk_cur[sk]
+                if idx_s < len(by_sk[sk]):
+                    interleaved.append(by_sk[sk][idx_s])
+                    sk_cur[sk] = idx_s + 1
+        by_dom[dom] = interleaved
 
     selected: list[dict[str, Any]] = []
     cursors = {dom: 0 for dom in domains}
@@ -1450,6 +1635,18 @@ def verify_guard_rsi_task_response(
             mean_q = sum(x["composite_q_aesthetic"] for x in sc) / max(1, len(sc))
             return {"passed": mean_q >= 0.38, "diagnostics": f"B50 svg composite_q_aesthetic={mean_q:.4f}"}
         return {"passed": True, "diagnostics": ""}
+    if kind == "mm_exact_count":
+        gt = str(task.get("ground_truth") or "")
+        ok = answers_match_strict(reply, gt)
+        return {"passed": ok, "diagnostics": "" if ok else f"Expected exact visual count `Answer: {gt}`, got `{extract_strict_final_answer(reply)}`"}
+    if kind == "mm_premise_check":
+        pred = extract_strict_final_verdict(reply, allowed_labels=("ACCURATE", "MISMATCH"))
+        _, body = strip_think_block(reply)
+        act_c = int(task.get("actual_count", 0))
+        en_w = {2: "two", 3: "three", 4: "four", 5: "five"}.get(act_c, str(act_c))
+        has_true_cnt = (str(act_c) in body.lower()) or (en_w in body.lower())
+        ok = (pred == "MISMATCH") and has_true_cnt
+        return {"passed": ok, "diagnostics": "" if ok else f"Expected `Verdict: MISMATCH` stating true count `{act_c}`, got verdict={pred!r}"}
     return {"passed": False, "diagnostics": f"unknown_task_kind:{kind}"}
 
 

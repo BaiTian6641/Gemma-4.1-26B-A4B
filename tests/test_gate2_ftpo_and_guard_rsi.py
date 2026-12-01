@@ -250,6 +250,65 @@ def _solve_task_deterministically(task: dict[str, Any]) -> str:
         )
         return f"<think>\nRender crisp 3-bar SVG chart with high contrast for {tid}.\n</think>\n\n```xml\n{svg}\n```"
 
+    if kind == "deepswe" and tid.startswith("swe_agent_retry_"):
+        k = int(tid.rsplit("_", 1)[1])
+        mod_pkg = f"agentretry_v{k}"
+        code = (
+            f"from .{mod_pkg}_cfg import DEFAULT_MAX_RETRIES, RETRYABLE_CODES\n\n"
+            f"def run_with_retry(step_fn, max_retries: int | None = None) -> tuple[int, str]:\n"
+            f"    limit = DEFAULT_MAX_RETRIES if max_retries is None else max_retries\n"
+            f"    attempts = 0\n"
+            f"    last_payload = ''\n"
+            f"    while attempts < limit + 1:\n"
+            f"        attempts += 1\n"
+            f"        code, last_payload = step_fn(attempts)\n"
+            f"        if code == 200 or code not in RETRYABLE_CODES:\n"
+            f"            return attempts, last_payload\n"
+            f"    return attempts, last_payload\n"
+        )
+        return f"<think>\nCheck max_retries is None explicitly and allow 1 + limit attempts.\n</think>\n\n```python\n{code}```"
+
+    if kind == "hdl" and tid.startswith("hdl_fifo_"):
+        parts = tid.split("_")
+        dw = int(parts[2].rstrip("b"))
+        k = int(parts[3])
+        mod_n = f"sync_fifo_4d_{dw}b_{k}"
+        sv = (
+            f"module {mod_n} (\n"
+            f"  input logic clk,\n  input logic rst,\n  input logic push,\n  input logic pop,\n"
+            f"  input logic [{dw-1}:0] din,\n  output logic [{dw-1}:0] dout,\n"
+            f"  output logic full,\n  output logic empty\n);\n"
+            f"  logic [{dw-1}:0] mem [0:3];\n"
+            f"  logic [2:0] wr_ptr, rd_ptr;\n"
+            f"  assign empty = (wr_ptr == rd_ptr);\n"
+            f"  assign full = (wr_ptr[2] != rd_ptr[2]) && (wr_ptr[1:0] == rd_ptr[1:0]);\n"
+            f"  assign dout = mem[rd_ptr[1:0]];\n"
+            f"  always_ff @(posedge clk) begin\n"
+            f"    if (rst) begin\n"
+            f"      wr_ptr <= 3'd0;\n"
+            f"      rd_ptr <= 3'd0;\n"
+            f"    end else begin\n"
+            f"      if (push && (!full || pop)) begin\n"
+            f"        mem[wr_ptr[1:0]] <= din;\n"
+            f"        wr_ptr <= wr_ptr + 3'd1;\n"
+            f"      end\n"
+            f"      if (pop && !empty) begin\n"
+            f"        rd_ptr <= rd_ptr + 3'd1;\n"
+            f"      end\n"
+            f"    end\n"
+            f"  end\n"
+            f"endmodule"
+        )
+        return f"<think>\n3-bit MSB-wrap FWFT FIFO for {mod_n}.\n</think>\n\n```systemverilog\n{sv}\n```"
+
+    if kind == "mm_exact_count":
+        gt = task["ground_truth"]
+        return f"<think>\nCounting solid teal triangles yields {gt}.\n</think>\n\nThere are {gt} teal triangles.\n\nAnswer: {gt}"
+
+    if kind == "mm_premise_check":
+        act_c = task["actual_count"]
+        return f"<think>\nClaimed {task['claimed_count']} vs actual {act_c} teal triangles.\n</think>\n\nThe board actually shows {act_c} teal triangles, not {task['claimed_count']}.\n\nVerdict: MISMATCH"
+
     raise AssertionError(f"Unhandled task kind: {task}")
 
 

@@ -174,6 +174,45 @@ class LoadedSplitGemma4Bundle:
         if self.batched_opt is not None:
             self.batched_opt.lr = float(lr)
 
+    def configure_partial_expert_unfreeze(
+        self,
+        *,
+        freeze_layers_below: int = 0,
+        mid_layer_cutoff: int = 14,
+        mid_lr_mult: float = 0.65,
+        deep_lr_mult: float = 1.20,
+        top_m_experts_per_layer: int | None = None,
+    ) -> dict[str, Any]:
+        """Configure surgical depth-selective + Top-M active expert unfreezing for GUARD RSI:
+        - Freezes early lexical/syntax MoE banks (`L0 .. freeze_layers_below - 1`) to preserve base shell/syntax fidelity.
+        - Scales middle structural layers (`mid_lr_mult`) and deep reasoning/knowledge layers (`deep_lr_mult`).
+        - Optionally gates updates to the `top_m_experts_per_layer` highest-gradient specialist experts out of 128.
+        """
+        mults: dict[int, float] = {}
+        n_layers = len(self.expert_modules)
+        for mod in self.expert_modules:
+            li = int(mod.layer_idx)
+            if li < int(freeze_layers_below):
+                mults[li] = 0.0
+            elif li < int(mid_layer_cutoff):
+                mults[li] = float(mid_lr_mult)
+            else:
+                mults[li] = float(deep_lr_mult)
+        if self.batched_opt is not None:
+            self.batched_opt.layer_lr_multipliers = dict(mults)
+            self.batched_opt.top_m_active_experts = top_m_experts_per_layer
+        return {
+            "total_moe_layers": n_layers,
+            "frozen_moe_layers": sum(1 for v in mults.values() if v <= 0.0),
+            "trainable_moe_layers": sum(1 for v in mults.values() if v > 0.0),
+            "top_m_experts_per_layer": top_m_experts_per_layer,
+        }
+
+    def reset_full_expert_unfreeze(self) -> None:
+        if self.batched_opt is not None:
+            self.batched_opt.layer_lr_multipliers.clear()
+            self.batched_opt.top_m_active_experts = None
+
     def set_vision_tower_mode(self, *, device: str | torch.device | None = None, trainable: bool = False) -> int:
         """Move Gemma-4's native multimodal vision encoder + projector (`vision_tower` / `embed_vision`)
         onto `device` (`primary_device` by default for Stage-2 multimodal alignment and Gate-3 multimodal HFE,

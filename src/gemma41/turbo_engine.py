@@ -1711,6 +1711,8 @@ class Batched3DExpertApolloOptimizer:
         self.states: dict[tuple[int, str], _BatchedApolloLayerState] = {}
         self._basis_cache: dict[tuple[int, int, int, torch.device], torch.Tensor] = {}
         self._rngs: dict[torch.device, torch.Generator] = {}
+        self.layer_lr_multipliers: dict[int, float] = {}
+        self.top_m_active_experts: int | None = None
 
     def _rng(self, dev: torch.device) -> torch.Generator:
         g = self._rngs.get(dev)
@@ -1784,7 +1786,9 @@ class Batched3DExpertApolloOptimizer:
         grad_accum_scale: float | None = None,
     ) -> int:
         eff_clip = float(grad_accum_scale) if (grad_accum_scale is not None and clip_coef == 1.0) else float(clip_coef)
-        if self.lr <= 0.0 or eff_clip <= 0.0:
+        layer_mult = float(self.layer_lr_multipliers.get(int(layer_idx), 1.0))
+        eff_lr = float(self.lr) * layer_mult
+        if eff_lr <= 0.0 or eff_clip <= 0.0:
             return 0
         dev = grad_3d_gpu.device
         is_cuda = dev.type == "cuda"
@@ -1853,6 +1857,17 @@ class Batched3DExpertApolloOptimizer:
         rdim = 1 if proj_side == "left" else 2
         n_blk = cols // NVFP4_BLOCK_SIZE
 
+        # Optional Top-M specialist expert gate (`top_m_active_experts`, e.g. 32/128 in GUARD RSI):
+        # updates ONLY the highest-signal routed experts per layer, keeping dormant generalist experts bit-identical!
+        top_m_mask_all: torch.Tensor | None = None
+        if self.top_m_active_experts is not None and 0 < int(self.top_m_active_experts) < num_e:
+            full_norms = torch.linalg.vector_norm(grad_3d_gpu, dim=(1, 2), dtype=torch.float32)
+            valid_n = torch.where(torch.isfinite(full_norms), full_norms, torch.zeros_like(full_norms))
+            if int((valid_n > 0.0).sum().item()) > int(self.top_m_active_experts):
+                _, top_idx = torch.topk(valid_n, k=int(self.top_m_active_experts), largest=True)
+                top_m_mask_all = torch.zeros((num_e,), dtype=torch.bool, device=dev)
+                top_m_mask_all[top_idx] = True
+
         # In All-HBM mode on >=48GB GPUs (`96GB` RTX PRO 6000 / `80GB` H100), fuse all 128 experts into ONE `torch.bmm`;
         # on 16GB/24GB workstation GPUs, use `chunk_e = 32` + in-place `masked_fill_` (`-5.20 GiB` peak VRAM!).
         chunk_e = num_e if (bank_in_hbm and is_cuda and _get_cuda_arch_profile(dev)[1] >= 48.0) else 32
@@ -1862,6 +1877,8 @@ class Batched3DExpertApolloOptimizer:
             g = grad_3d_gpu[e0:e1].float()
             g_norms = torch.linalg.vector_norm(g, dim=(1, 2))
             active = (g_norms > 0.0) & torch.isfinite(g_norms)
+            if top_m_mask_all is not None:
+                active = active & top_m_mask_all[e0:e1]
             active_i8[e0:e1] = active.to(torch.int8)
             act_m = active.view(ce, 1, 1)
             g.masked_fill_(~act_m, 0.0)
@@ -1919,8 +1936,8 @@ class Batched3DExpertApolloOptimizer:
                 q_out_gpu,
                 s_out_gpu,
                 total_blk,
-                float(self.lr),
-                float(1.0 - self.lr * self.weight_decay),
+                float(eff_lr),
+                float(1.0 - eff_lr * self.weight_decay),
                 int(self.seed + t * 131 + layer_idx * 17),
                 GROUPS_PER_CTA=g_cta,
             )

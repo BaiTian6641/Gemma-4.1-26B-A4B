@@ -721,26 +721,67 @@ def run_guard_rsi_outer_round(
     extra_harvest = [t for t in all_sibling if t["id"] not in excl_ids]
 
     dev = getattr(bundle, "primary_device", torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
-    bundle.set_vision_tower_mode(device="cpu", trainable=False)
     if dev.type == "cuda":
+        bundle.set_vision_tower_mode(trainable=False)
         bundle.enable_gpu_nvfp4_eval_cache()
+    else:
+        bundle.set_vision_tower_mode(device="cpu", trainable=False)
 
     rsi_bs = 12 if (dev.type == "cuda" and torch.cuda.is_available() and (torch.cuda.get_device_properties(dev).total_memory / (1024**3)) >= 65.0) else 6
+    task_by_prompt: dict[str, dict[str, Any]] = {t["prompt"]: t for t in round_tasks}
+    for t_ex in extra_harvest:
+        task_by_prompt.setdefault(t_ex["prompt"], t_ex)
 
     def _model_batch_gen(prompts: list[str], sys_harness: str, temp: float) -> list[str]:
-        return generate_gemma4_replies_batched(
-            bundle,
-            prompts,
-            system_harness=sys_harness,
-            enable_thinking=True,
-            max_new_tokens=1536,
-            guaranteed_answer_tokens=1024,
-            temperature=temp,
-            top_p=0.95,
-            do_sample=(temp > 0.0),
-            batch_size=rsi_bs,
-            offload_kv_to_ddr5=True,
-        )
+        mm_idxs = [i for i, p in enumerate(prompts) if task_by_prompt.get(p, {}).get("image") is not None]
+        if not mm_idxs:
+            return generate_gemma4_replies_batched(
+                bundle,
+                prompts,
+                system_harness=sys_harness,
+                enable_thinking=True,
+                max_new_tokens=1536,
+                guaranteed_answer_tokens=1024,
+                temperature=temp,
+                top_p=0.95,
+                do_sample=(temp > 0.0),
+                batch_size=rsi_bs,
+                offload_kv_to_ddr5=True,
+            )
+        outs = [""] * len(prompts)
+        txt_idxs = [i for i in range(len(prompts)) if i not in set(mm_idxs)]
+        if txt_idxs:
+            t_outs = generate_gemma4_replies_batched(
+                bundle,
+                [prompts[i] for i in txt_idxs],
+                system_harness=sys_harness,
+                enable_thinking=True,
+                max_new_tokens=1536,
+                guaranteed_answer_tokens=1024,
+                temperature=temp,
+                top_p=0.95,
+                do_sample=(temp > 0.0),
+                batch_size=rsi_bs,
+                offload_kv_to_ddr5=True,
+            )
+            for li, oi in enumerate(txt_idxs):
+                outs[oi] = t_outs[li]
+        for oi in mm_idxs:
+            img_obj = task_by_prompt[prompts[oi]]["image"]
+            outs[oi] = generate_gemma4_reply(
+                bundle,
+                prompts[oi],
+                image=img_obj,
+                system_harness=sys_harness,
+                enable_thinking=True,
+                max_new_tokens=768,
+                guaranteed_answer_tokens=384,
+                temperature=temp,
+                top_p=0.95,
+                do_sample=(temp > 0.0),
+                offload_kv_to_ddr5=False,
+            )
+        return outs
 
     active_harness, active_domain_map, audit = execute_guard_rsi_evolution_round(
         round_idx=round_idx,
@@ -756,24 +797,32 @@ def run_guard_rsi_outer_round(
         rollout_temperature=0.7,
         min_verified_distill_samples=min_verified_distill_samples,
     )
+    bundle.set_vision_tower_mode(device="cpu", trainable=False)
 
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger_path, "w", encoding="utf-8") as wfh:
         for row in ledger:
             wfh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    # Load 25% 2026 World Knowledge & SWE replay samples from `WindowedSampleMixer` v2
+    # Load 30% Omni-Domain Replay (`neon_conversational_voice` Gemini-4 lively peer + `hdl_rtl_formal` + `terminal_swe` + `world_knowledge_2026`)
     replay_records: list[dict[str, Any]] = []
     shards_dir = work_root / "rolling_shards"
     cat_path = shards_dir / "CATALOG.json"
     if cat_path.is_file():
         catalog = json.loads(cat_path.read_text(encoding="utf-8"))
         rep_mixer = WindowedSampleMixer(catalog, seed=41026 + 1009 * round_idx, epoch=round_idx, window_shards=4)
-        rep_meta = rep_mixer.issue(f"rsi_replay_r{round_idx}", count=min(48, rep_mixer.remaining()))
+        rep_meta = rep_mixer.issue(f"rsi_replay_r{round_idx}", count=min(96, rep_mixer.remaining()))
         rep_rows = _load_shard_rows(shards_dir, rep_mixer.current_window_shards())
         for m in rep_meta:
             r_item = rep_rows.get((m["shard_id"], int(m["row_index"])))
-            if r_item and m.get("domain") in ("world_knowledge_2026", "terminal_swe", "frontier_stem", "aesthetic_ui_svg_3d"):
+            if r_item and m.get("domain") in (
+                "neon_conversational_voice",
+                "world_knowledge_2026",
+                "terminal_swe",
+                "hdl_rtl_formal",
+                "frontier_stem",
+                "aesthetic_ui_svg_3d",
+            ):
                 replay_records.append(r_item)
 
     bundle.release_gpu_nvfp4_eval_cache()
@@ -781,38 +830,71 @@ def run_guard_rsi_outer_round(
     if len(ledger) >= min_verified_distill_samples and distill_steps > 0:
         bundle.model.train()
         bundle.set_expert_lr(lr)
+        # Surgical partial expert unfreezing during RSI: keep L0..L5 lexical/shell experts frozen (`0` syntax drift),
+        # scale L6..L13 at `0.65x` and L14..L29 deep reasoning/knowledge experts at `1.20x`, updating Top-32/128 active specialists!
+        expert_unfreeze_cfg = bundle.configure_partial_expert_unfreeze(
+            freeze_layers_below=6,
+            mid_layer_cutoff=14,
+            mid_lr_mult=0.65,
+            deep_lr_mult=1.20,
+            top_m_experts_per_layer=32,
+        )
+        audit["partial_expert_unfreeze"] = expert_unfreeze_cfg
         groups = build_gemma4_apollo_param_groups(
-            bundle.model.named_parameters(), backbone_lr=lr, router_lr=lr * 0.3, vision_lr=lr * 0.3, rank=64
+            bundle.model.named_parameters(), backbone_lr=lr * 0.6, router_lr=lr * 0.2, vision_lr=lr * 0.3, rank=64
         )
         opt = ApolloMergedOptimizer(groups, seed=41026 + 1009 * round_idx)
         rng = random.Random(41026 + 1009 * round_idx)
         distill_pool = list(ledger)
         rng.shuffle(distill_pool)
+        d_cursor = 0
+        r_cursor = 0
 
         for s in range(1, distill_steps + 1):
-            if replay_records and s % 4 == 0:
-                rec = replay_records[(s // 4 - 1) % len(replay_records)]
-                enc = encode_multiturn_record(bundle.tokenizer, rec, max_len=distill_max_seq_len)
-            else:
-                rec = distill_pool[(s - 1) % len(distill_pool)]
-                enc = _encode_supervised_pair(
-                    bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=True, max_len=distill_max_seq_len
-                )
-            full_ids = enc["input_ids"]
-            full_lbl = enc["labels"]
+            # Mask-isolated multi-trajectory sequence packing (up to 6 segments <= `distill_max_seq_len` -> `6x` trajectory & voice coverage/step!)
+            packed_ids: list[int] = []
+            packed_lbl: list[int] = []
+            packed_seg: list[int] = []
+            seg_idx = 0
+            target_pack_len = min(distill_max_seq_len, 8192)
+            while seg_idx < 6 and len(packed_ids) < target_pack_len - 256:
+                use_replay = bool(replay_records) and (seg_idx in (2, 5))
+                if use_replay:
+                    rec = replay_records[r_cursor % len(replay_records)]
+                    r_cursor += 1
+                    enc = encode_multiturn_record(bundle.tokenizer, rec, max_len=target_pack_len - len(packed_ids))
+                else:
+                    rec = distill_pool[d_cursor % len(distill_pool)]
+                    d_cursor += 1
+                    enc = _encode_supervised_pair(
+                        bundle.tokenizer, rec["prompt"], rec["answer"], enable_thinking=True, max_len=target_pack_len - len(packed_ids)
+                    )
+                s_ids = enc["input_ids"]
+                s_lbl = enc["labels"]
+                if not s_ids or not any(x != -100 for x in s_lbl):
+                    continue
+                if packed_ids and len(packed_ids) + len(s_ids) > target_pack_len:
+                    break
+                seg_idx += 1
+                packed_ids.extend(s_ids)
+                packed_lbl.extend(s_lbl)
+                packed_seg.extend([seg_idx] * len(s_ids))
+
+            if not packed_ids:
+                continue
             sw_cfg = int(getattr(bundle.model.config.text_config, "sliding_window", 1024) or 1024)
-            d_rungs = [len(full_ids)] + [r for r in (8192, 6144, 4096) if r < len(full_ids)]
+            d_rungs = [len(packed_ids)] + [r for r in (8192, 6144, 4096) if r < len(packed_ids)]
             opt.zero_grad(set_to_none=True)
             bundle.zero_routed_expert_grads()
             for d_i, d_len in enumerate(d_rungs):
                 inp = lbl = raw_d_loss = d_attn = None
                 try:
-                    inp = torch.tensor([full_ids[:d_len]], dtype=torch.long, device=dev)
-                    lbl = torch.tensor([full_lbl[:d_len]], dtype=torch.long, device=dev)
+                    inp = torch.tensor([packed_ids[:d_len]], dtype=torch.long, device=dev)
+                    lbl = torch.tensor([packed_lbl[:d_len]], dtype=torch.long, device=dev)
                     if not (lbl != -100).any():
                         del inp, lbl
                         break
-                    d_attn = build_turbo_packed_attention_mapping([1] * d_len, sliding_window=sw_cfg, device=dev)
+                    d_attn = build_turbo_packed_attention_mapping(packed_seg[:d_len], sliding_window=sw_cfg, device=dev)
                     raw_d_loss = compute_chunked_gemma4_lm_loss(
                         bundle.model, input_ids=inp, attention_mask=d_attn, labels=lbl
                     )
@@ -841,6 +923,7 @@ def run_guard_rsi_outer_round(
 
         opt.zero_grad(set_to_none=True)
         bundle.model.zero_grad(set_to_none=True)
+        bundle.reset_full_expert_unfreeze()
         del opt
         gc.collect()
         if torch.cuda.is_available():
