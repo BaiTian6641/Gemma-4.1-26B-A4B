@@ -433,10 +433,12 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
     if dev.type == "cuda":
         bundle.enable_gpu_nvfp4_eval_cache()
 
+    dev_total_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3) if (dev.type == "cuda" and torch.cuda.is_available()) else 0.0
     onpolicy_pairs: list[dict[str, Any]] = []
     b50_deltas: list[float] = []
     sampled_prompt_ids: list[str] = []
-    chunk_p = 8
+    chunk_p = 16 if dev_total_gib >= 65.0 else 8
+    roll_bs = 16 if dev_total_gib >= 65.0 else 8
     for p0 in range(0, target_rollout_prompts, chunk_p):
         sub_items = prompt_pool[p0 : min(target_rollout_prompts, p0 + chunk_p)]
         expanded_prompts: list[str] = []
@@ -451,7 +453,7 @@ def run_stage2_ftpo_aesthetic_and_neon_voice(
             temperature=rollout_temperature,
             top_p=0.95,
             do_sample=True,
-            batch_size=min(8, len(expanded_prompts)),
+            batch_size=min(roll_bs, len(expanded_prompts)),
             offload_kv_to_ddr5=True,
         )
         g_cnt = max(2, int(rollouts_per_prompt))
@@ -723,6 +725,8 @@ def run_guard_rsi_outer_round(
     if dev.type == "cuda":
         bundle.enable_gpu_nvfp4_eval_cache()
 
+    rsi_bs = 12 if (dev.type == "cuda" and torch.cuda.is_available() and (torch.cuda.get_device_properties(dev).total_memory / (1024**3)) >= 65.0) else 6
+
     def _model_batch_gen(prompts: list[str], sys_harness: str, temp: float) -> list[str]:
         return generate_gemma4_replies_batched(
             bundle,
@@ -734,7 +738,7 @@ def run_guard_rsi_outer_round(
             temperature=temp,
             top_p=0.95,
             do_sample=(temp > 0.0),
-            batch_size=4,
+            batch_size=rsi_bs,
             offload_kv_to_ddr5=True,
         )
 

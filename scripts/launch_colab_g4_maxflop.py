@@ -238,6 +238,7 @@ def main() -> None:
     ap.add_argument("--full-26b-upload-every-steps", type=int, default=200)
     ap.add_argument("--max-wall-hours", type=float, default=22.5)
     ap.add_argument("--ckpt-subfolder", type=str, default="colab_v4_clean_s1")
+    ap.add_argument("--mode", type=str, default="sft", choices=["sft", "s2-guard"], help="sft = Stage-1 24K SFT; s2-guard = Stage-2 FTPO + 4-Round GUARD RSI")
     ap.add_argument("--dry-probe-only", action="store_true")
     ap.add_argument("--keep-vm", action="store_true")
     args = ap.parse_args()
@@ -331,10 +332,10 @@ def main() -> None:
                 "if killed:\n"
                 "    time.sleep(1.5)\n"
                 "ck_root = Path('/content/work/checkpoints')\n"
-                f"keep_slot = 'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}\n"
+                f"keep_slots = {{'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}, 'slot_colab_v4_clean_s1'}}\n"
                 "if ck_root.is_dir():\n"
                 "    for d in ck_root.iterdir():\n"
-                "        if d.is_dir() and d.name != keep_slot:\n"
+                "        if d.is_dir() and d.name not in keep_slots:\n"
                 "            shutil.rmtree(d, ignore_errors=True)\n"
                 "print(f'RECLAIMED_ORPHAN_GPU_PIDS={killed} SELF_HOLDS_GPU={self_holds_gpu}', flush=True)\n"
             )
@@ -371,11 +372,20 @@ def main() -> None:
         if reattached_pid is not None:
             _emit("colab_reattached_live_daemon", session=sess, pid=reattached_pid, log_offset=initial_log_offset)
         else:
+            extra_s2_boot = (
+                "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'resvg_py', 'pillow', 'playwright', 'pytest'], check=True)\n"
+                "subprocess.run([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], check=False)\n"
+                "subprocess.run(['apt-get', 'update', '-qq'], check=False)\n"
+                "subprocess.run(['apt-get', 'install', '-y', '-qq', 'iverilog', 'verilator', 'yosys'], check=False)\n"
+                if args.mode == "s2-guard"
+                else ""
+            )
             bootstrap_py = (
                 "import subprocess, sys\n"
                 "from pathlib import Path\n"
                 "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'huggingface_hub', 'safetensors', 'datasets', 'accelerate', 'triton', 'transformers>=5.5.0'], check=True)\n"
-                "try:\n"
+                + extra_s2_boot
+                + "try:\n"
                 "    from transformers import Gemma4ForConditionalGeneration\n"
                 "except ImportError:\n"
                 "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'git+https://github.com/huggingface/transformers.git'], check=True)\n"
@@ -389,7 +399,7 @@ def main() -> None:
             )
             _run_school_colab(["exec", "-s", sess, "--timeout", "0"], stdin_text=bootstrap_py)
 
-            for rel in (
+            upload_list = [
                 "src/gemma41/common.py",
                 "src/gemma41/apollo_optimizer.py",
                 "src/gemma41/split_moe_trainer.py",
@@ -397,14 +407,27 @@ def main() -> None:
                 "src/gemma41/corpus_builder.py",
                 "src/gemma41/full_gemma4_loader.py",
                 "src/gemma41/turbo_engine.py",
+                "src/gemma41/frontier_eval.py",
+                "src/gemma41/guard_rsi.py",
+                "src/gemma41/intel_b50_coproc.py",
+                "src/gemma41/sandbox_verifiers.py",
                 "scripts/run_colab_300cu_long_sft.py",
+                "scripts/run_campaign_stages.py",
+                "scripts/run_colab_s2_and_guard_rsi.py",
                 "scripts/colab_relay_sync.py",
-            ):
-                _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
+            ]
+            for rel in upload_list:
+                if (REPO_ROOT / rel).is_file():
+                    _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
 
+            target_script = (
+                "/content/Gemma-4.1-26B-A4B/scripts/run_colab_s2_and_guard_rsi.py"
+                if args.mode == "s2-guard"
+                else "/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py"
+            )
             verify_imports_py = (
                 "import subprocess, sys\n"
-                "p = subprocess.run([sys.executable, '/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py', '--help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
+                f"p = subprocess.run([sys.executable, {json.dumps(target_script)}, '--help'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
                 "print(p.stdout[:400], flush=True)\n"
                 "if p.returncode != 0:\n"
                 "    raise RuntimeError(f'Import check failed:\\n{p.stdout}')\n"
@@ -442,12 +465,14 @@ def main() -> None:
                     "    have_local = (",
                     "        Path('/content/work/base/Gemma-4-26B-A4B-NVFP4/model.safetensors.index.json').is_file()",
                     "        and Path('/content/work/rolling_shards/CATALOG.json').is_file()",
-                    "        and Path(f'/content/work/checkpoints/slot_{subf}/COMMITTED.json').is_file()",
-                    "        and Path(f'/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors').is_file()",
                     "    )",
                     "    if not have_local:",
-                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)",
-                    f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)",
+                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)",
+                    (
+                        "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        if args.mode == "s2-guard"
+                        else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every-steps if False else args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                    ),
                     "    rc = 0",
                     "except subprocess.CalledProcessError as exc:",
                     "    rc = exc.returncode or 1",

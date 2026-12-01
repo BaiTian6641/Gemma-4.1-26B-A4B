@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-11-30T14:12:30-06:00",
+  "updated_at": "2026-11-30T20:12:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -222,24 +222,25 @@
     }
   },
   "colab_g4_maxflop_campaign": {
-    "status": "running_v4_clean_gate0_gate1_sft",
-    "endpoint": "gpu-g4-s-euw4a3-aq3uojhtv2cp",
+    "status": "completed_stage1_2400_running_stage2_ftpo_and_guard_rsi",
+    "endpoint": "gpu-g4-s-euw4a0-1fcbn9uw5m9ja",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
     "engine_version": "v4_gate0_deferred_apollo_clip_gate1_multiturn_pingpong",
     "max_seq_len": 24576,
     "grad_accum": 2,
     "hbm_resident_layers": 30,
     "target_steps": 2400,
-    "latest_verified_step": 1850,
-    "cum_tokens_millions": 81.2,
-    "latest_loss": 1.0412,
-    "min_observed_loss": 0.425,
-    "steady_tok_per_s": 1640.2,
-    "mean_step_s": 25.1,
+    "latest_verified_step": 2400,
+    "cum_tokens_millions": 105.0,
+    "latest_loss": 0.8077,
+    "min_observed_loss": 0.2375,
+    "steady_tok_per_s": 1728.4,
+    "mean_step_s": 26.8,
     "peak_vram_gb": 59.61,
     "private_hf_checkpoint_subfolder": "colab_v4_clean_s1",
     "active_pingpong_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-b",
-    "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891, 1141, 1391, 1607, 1730]
+    "s2_guard_pingpong_repos": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-s2-{a,b}",
+    "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891, 1141, 1391, 1607, 1730, 1853, 2347, 2400]
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
