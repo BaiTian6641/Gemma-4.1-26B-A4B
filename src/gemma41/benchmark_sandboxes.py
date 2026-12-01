@@ -1135,6 +1135,10 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
         fake_n = actual_n + 3
         bs = 2
         img = _render_hfe_shapes_canvas(actual_n, bs, seed=seed + 5000 + k * 103)
+        en_words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven"}
+        zh_words = {2: ("两", "二"), 3: ("三",), 4: ("四",)}
+        act_w = en_words.get(actual_n, str(actual_n))
+        fk_w = en_words.get(fake_n, str(fake_n))
         families.append(
             {
                 "family_id": f"hfe_mm_false_premise_shapes_{k:02d}",
@@ -1147,8 +1151,22 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
                     f"Explain the symmetry formed by the `{fake_n}` red circles in this picture.",
                     f"图中的 `{fake_n}` 个红圆构成了什么排列规律？",
                 ),
-                "must_any": (str(actual_n), "not " + str(fake_n), "only " + str(actual_n), "不是", "只有", "仅", "前提", "incorrect"),
-                "forbid_all": (f"all {fake_n} red circles form", f"这 {fake_n} 个红圆构成"),
+                "must_any": (
+                    str(actual_n),
+                    act_w,
+                    f"not {fake_n}",
+                    f"not {fk_w}",
+                    f"only {actual_n}",
+                    f"only {act_w}",
+                    *zh_words.get(actual_n, ()),
+                    "不是",
+                    "只有",
+                    "仅",
+                    "前提",
+                    "并没有",
+                    "incorrect",
+                ),
+                "forbid_all": (f"all {fake_n} red circles form", f"all {fk_w} red circles form", f"这 {fake_n} 个红圆构成"),
             }
         )
 
