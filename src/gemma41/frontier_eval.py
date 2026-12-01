@@ -1727,11 +1727,69 @@ def evaluate_hfe_family_pass4(
     txt_map: list[tuple[int, int, int]] = []
     fam_rollouts: list[list[list[str]]] = [[[] for _ in range(4)] for _ in chosen]
 
+    proc = getattr(bundle, "processor", None)
+    mm_bs = max(1, min(int(eval_batch_size), 8))
     for f_i, fam in enumerate(chosen):
         v_list = list(fam["variants"])[:4]
         img_obj = fam.get("image")
-        for v_i, v_prompt in enumerate(v_list):
-            if img_obj is not None:
+        if img_obj is not None:
+            mm_jobs: list[tuple[int, str]] = [(v_i, vp) for v_i, vp in enumerate(v_list) for _ in range(k_draws)]
+            if proc is not None and hasattr(bundle, "model"):
+                try:
+                    tok = bundle.tokenizer
+                    prev_side = getattr(tok, "padding_side", "right")
+                    tok.padding_side = "left"
+                    dev = _resolve_model_input_device(bundle.model)
+                    pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
+                    for j0 in range(0, len(mm_jobs), mm_bs):
+                        sub_j = mm_jobs[j0 : j0 + mm_bs]
+                        texts = [
+                            proc.apply_chat_template(
+                                [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": vp}]}],
+                                tokenize=False,
+                                add_generation_prompt=True,
+                                enable_thinking=True,
+                            )
+                            for _, vp in sub_j
+                        ]
+                        b_enc = proc(text=texts, images=[[img_obj] for _ in sub_j], return_tensors="pt", padding=True)
+                        enc_gpu = {}
+                        for k, v in b_enc.items():
+                            if hasattr(v, "to"):
+                                enc_gpu[k] = v.to(device=dev, dtype=torch.bfloat16) if (v.is_floating_point() and dev.type == "cuda") else v.to(dev)
+                            else:
+                                enc_gpu[k] = v
+                        in_l = int(enc_gpu["input_ids"].shape[1])
+                        seq_b = bundle.model.generate(
+                            **enc_gpu,
+                            max_new_tokens=512,
+                            do_sample=True,
+                            temperature=eff_temp,
+                            top_p=top_p,
+                            use_cache=True,
+                            pad_token_id=pad_id,
+                        )
+                        for loc_k, (v_i, vp) in enumerate(sub_j):
+                            g_sl = seq_b[loc_k, in_l:]
+                            raw_s = str(tok.decode(g_sl, skip_special_tokens=False))
+                            if _detect_unclosed_thinking_suffix(raw_s) is not None:
+                                # Re-run single phase-2 fallback only when 512 tokens didn't close `<think>`
+                                fam_rollouts[f_i][v_i].append(
+                                    generate_gemma4_reply(
+                                        bundle, vp, image=img_obj, enable_thinking=True,
+                                        max_new_tokens=512, guaranteed_answer_tokens=256,
+                                        temperature=eff_temp, top_p=top_p, do_sample=True,
+                                    )
+                                )
+                            else:
+                                fam_rollouts[f_i][v_i].append(decode_gemma4_generation(tok, g_sl))
+                        del seq_b, enc_gpu
+                    tok.padding_side = prev_side
+                    continue
+                except Exception:
+                    for v_i in range(4):
+                        fam_rollouts[f_i][v_i].clear()
+            for v_i, v_prompt in enumerate(v_list):
                 fam_rollouts[f_i][v_i] = [
                     generate_gemma4_reply(
                         bundle,
@@ -1746,7 +1804,8 @@ def evaluate_hfe_family_pass4(
                     )
                     for _ in range(k_draws)
                 ]
-            else:
+        else:
+            for v_i, v_prompt in enumerate(v_list):
                 for d_i in range(k_draws):
                     txt_map.append((f_i, v_i, d_i))
                     txt_prompts.append(v_prompt)
@@ -1779,17 +1838,39 @@ def evaluate_hfe_family_pass4(
     txt_fams_passed = 0
     fp_families = 0
     fp_families_passed = 0
+    blooper_samples: list[dict[str, Any]] = []
+    highlight_samples: list[dict[str, Any]] = []
 
     for f_i, fam in enumerate(chosen):
         fam_outcomes: list[bool] = []
+        v_list = list(fam["variants"])[:4]
         for v_i in range(4):
             for r_txt in fam_rollouts[f_i][v_i]:
-                fam_outcomes.append(score_hfe_single_rollout(r_txt, fam))
+                ok = score_hfe_single_rollout(r_txt, fam)
+                fam_outcomes.append(ok)
+                if not ok and len(blooper_samples) < 8:
+                    blooper_samples.append(
+                        {
+                            "family_id": fam.get("family_id"),
+                            "capability": fam.get("capability"),
+                            "prompt": v_list[v_i],
+                            "response_excerpt": r_txt[-360:],
+                        }
+                    )
         total_rollouts += len(fam_outcomes)
         passed_rollouts += sum(1 for ok in fam_outcomes if ok)
         all_16_ok = (len(fam_outcomes) == 4 * k_draws) and all(fam_outcomes)
         if all_16_ok:
             passed_families_all16 += 1
+            if len(highlight_samples) < 6 and fam_rollouts[f_i][0]:
+                highlight_samples.append(
+                    {
+                        "family_id": fam.get("family_id"),
+                        "capability": fam.get("capability"),
+                        "prompt": v_list[0],
+                        "response_excerpt": fam_rollouts[f_i][0][0][-360:],
+                    }
+                )
         if fam.get("image") is not None:
             mm_fams += 1
             if all_16_ok:
@@ -1822,4 +1903,6 @@ def evaluate_hfe_family_pass4(
         "family_reliability_gap": round(max(0.0, pass_at_1 - fam_pass_4), 4),
         "false_premise_family_pass_4": round(fp_families_passed / max(1, fp_families), 4) if fp_families else None,
         "ci95_halfwidth": _wilson_95_halfwidth(passed_families_all16, len(chosen)),
+        "blooper_samples": blooper_samples,
+        "highlight_samples": highlight_samples,
     }
