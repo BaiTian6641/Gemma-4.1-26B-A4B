@@ -309,6 +309,54 @@ def _solve_task_deterministically(task: dict[str, Any]) -> str:
         act_c = task["actual_count"]
         return f"<think>\nClaimed {task['claimed_count']} vs actual {act_c} teal triangles.\n</think>\n\nThe board actually shows {act_c} teal triangles, not {task['claimed_count']}.\n\nVerdict: MISMATCH"
 
+    if kind == "multi_harness_agent":
+        from gemma41.multi_harness_agent_env import compute_omp_tag
+
+        rel_p = task["target_relpath"]
+        orig_txt = task["repo_files"][rel_p]
+        h_style = task["harness_style"]
+        if h_style == "omp_hashline":
+            tag = compute_omp_tag(orig_txt)
+            payload = json.dumps({"i": "Fix 1-based page offset", "input": f"[{rel_p}#{tag}]\nPUT 4.=4:\n+    start = (page - 1) * size"})
+            return f"<think>\nAnchor #{tag} line 4 in omp hashline mode.\n</think>\n\n```json\n{payload}\n```"
+        if h_style == "codex_apply_patch":
+            patch = (
+                f"*** Begin Patch\n*** Update File: {rel_p}\n@@\n"
+                f"-    start = page * size\n+    start = (page - 1) * size\n*** End Patch"
+            )
+            return f"<think>\nEmit V4A Codex patch on {rel_p}.\n</think>\n\n```\n{patch}\n```"
+        if h_style == "deepseek_str_replace":
+            call = json.dumps(
+                {
+                    "command": "str_replace",
+                    "path": rel_p,
+                    "old_str": "    start = page * size",
+                    "new_str": "    start = (page - 1) * size",
+                }
+            )
+            return f"<think>\nUse unique old_str replacement.\n</think>\n\n```json\n{call}\n```"
+
+    if kind == "hdl_team_ppa":
+        mod_n = task["top_module"]
+        parts = mod_n.rsplit("_", 2)
+        dw = int(parts[1].rstrip("b"))
+        sv = (
+            f"module {mod_n} (\n"
+            f"  input logic clk,\n  input logic rst,\n  input logic vld_in,\n"
+            f"  input logic [{dw-1}:0] a_in,\n  input logic [{dw-1}:0] b_in,\n"
+            f"  output logic vld_out,\n  output logic [{dw-1}:0] sum_out\n);\n"
+            f"  always_ff @(posedge clk) begin\n"
+            f"    if (rst) begin\n"
+            f"      vld_out <= 1'b0;\n"
+            f"      sum_out <= '0;\n"
+            f"    end else begin\n"
+            f"      vld_out <= vld_in;\n"
+            f"      if (vld_in) sum_out <= a_in + b_in;\n"
+            f"    end\n"
+            f"  end\nendmodule"
+        )
+        return f"<think>\nApply clock-enable gating on vld_in with zero combinational latch path.\n</think>\n\n```systemverilog\n{sv}\n```"
+
     raise AssertionError(f"Unhandled task kind: {task}")
 
 

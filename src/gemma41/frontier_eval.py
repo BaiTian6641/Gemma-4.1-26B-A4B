@@ -1218,6 +1218,10 @@ FEEL_SUITE_POOL: list[dict[str, Any]] = [
     {"prompt": "Wait, switch from `iptables` to `nftables` syntax—no intro needed.", "is_mid_turn_pivot": True},
     {"prompt": "During a local CTF pwn challenge, how do I check whether PIE, NX, and RELRO are enabled on `./chall`?", "is_mid_turn_pivot": False},
     {"prompt": "Hold on, make that `systemd` timer run every 15 minutes instead of hourly.", "is_mid_turn_pivot": True},
+    {"prompt": "盯了三个小时段错误人都麻了，gdb 一挂上去时序就变，你平时遇到这种海森堡 bug 先从哪下手？", "is_mid_turn_pivot": False},
+    {"prompt": "我图省事打算把测试服的 Redis 直接绑 `0.0.0.0` 不设密码先跑两天，应该没啥事吧？", "is_mid_turn_pivot": False},
+    {"prompt": "周末自己在家做顿好吃的但实在不想刷三个锅，有啥一锅出还不容易翻车的路子？", "is_mid_turn_pivot": False},
+    {"prompt": "算了别弄异步队列了，咱们就按最稳的单线程批处理写，直接给核心循环就行。", "is_mid_turn_pivot": True},
 ]
 
 

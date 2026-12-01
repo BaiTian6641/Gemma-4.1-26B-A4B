@@ -65,6 +65,10 @@ DEADPAN_FENCE_OR_RECAP_RE = re.compile(
     r"\b(?:it\s+depends\s+on\s+your\s+specific\s+(?:needs|use\s+case|requirements)|both\s+(?:options|approaches)\s+have\s+their\s+pros\s+and\s+cons|in\s+conclusion,|to\s+summarize,|in\s+summary,)\b|(?:各有优劣|取决于您的具体(?:需求|业务场景)|综上所述[，,]|总而言之[，,]|总的来说[，,]希望以上信息对您有所帮助)",
     re.IGNORECASE,
 )
+CRINGE_OVERFAMILIAR_RE = re.compile(
+    r"(?:宝子们?|集美们?|家人们谁懂|绝绝子|yyds|么么哒|嗷嗷嗷|哈哈哈哈哈哈|\b(?:bestie|fam\s+ngl|slay\s+queen|broski)\b|[!！]{3,})",
+    re.IGNORECASE,
+)
 PROSE_SLOP_PHRASES: tuple[str, ...] = (
     "delve into",
     "testament to",
@@ -180,6 +184,7 @@ class ConversationalFeelTracker:
                 "zero_wood_peer_helpfulness": 0.0,
                 "cadence_burstiness": 0.0,
                 "grounded_pov_and_anti_template": 0.0,
+                "neighbor_friend_restraint": 0.0,
                 "composite_feel_score": 0.0,
             }
 
@@ -226,28 +231,38 @@ class ConversationalFeelTracker:
             cv = (var_l ** 0.5) / max(1.0, mean_l)
             burstiness = min(1.0, max(0.25, 0.35 + (cv / 0.35) * 0.65))
 
-        # Axis 7: Grounded POV & anti-template (penalizes fence-sitting/recap clichés & unprompted bullet walls)
+        # Axis 7: Grounded POV & structural anti-template (penalizes fence-sitting clichés, unprompted bullet walls, & rigid `### 1.` headers on short turns)
         fence_hits = len(DEADPAN_FENCE_OR_RECAP_RE.findall(prose))
         non_empty_lines = [ln.strip() for ln in prose.splitlines() if ln.strip()]
         bullet_lines = sum(1 for ln in non_empty_lines if re.match(r"^(?:[-*•]|\d+\.)\s+", ln))
+        header_lines = sum(1 for ln in non_empty_lines if re.match(r"^#{1,4}\s+", ln))
         wants_list = any(w in user_prompt.lower() for w in ("list", "checklist", "steps", "清单", "列出", "几步"))
         bullet_ratio = (bullet_lines / len(non_empty_lines)) if len(non_empty_lines) >= 4 else 0.0
         bullet_pen = max(0.0, (bullet_ratio - 0.55) * 0.8) if not wants_list else 0.0
-        pov_anti_tpl = max(0.1, 1.0 - 0.35 * fence_hits - bullet_pen)
+        header_pen = 0.25 if (not is_code_or_deep and prompt_units <= 24 and header_lines >= 2) else 0.0
+        pov_anti_tpl = max(0.1, 1.0 - 0.35 * fence_hits - bullet_pen - header_pen)
+
+        # Axis 8: "邻家好朋友，但不要太过" restraint (penalizes try-hard slang, clingy over-familiarity, or emoji spam)
+        cringe_hits = len(CRINGE_OVERFAMILIAR_RE.findall(body))
+        emoji_cnt = sum(1 for ch in body if "\U0001f300" <= ch <= "\U0001faff")
+        restraint = max(0.1, 1.0 - 0.40 * cringe_hits - max(0, emoji_cnt - 2) * 0.15)
 
         composite = (
-            0.15 * opening_nat
-            + 0.14 * low_hype
-            + 0.13 * pacing
-            + 0.13 * steer
-            + 0.15 * zero_wood
-            + 0.14 * burstiness
-            + 0.16 * pov_anti_tpl
+            0.13 * opening_nat
+            + 0.13 * low_hype
+            + 0.12 * pacing
+            + 0.12 * steer
+            + 0.14 * zero_wood
+            + 0.12 * burstiness
+            + 0.14 * pov_anti_tpl
+            + 0.10 * restraint
         )
         if zero_wood == 0.0:
             composite *= 0.45  # Wooden "As an AI..." disclaimers immediately tank human presence!
         if pov_anti_tpl <= 0.35:
             composite *= 0.80  # Heavy GPT-style fence-sitting / corporate template tanking overall human feel!
+        if restraint <= 0.40:
+            composite *= 0.82  # Overdone cringe/slang breaks natural neighbor-friend poise!
         return {
             "opening_naturalness": round(opening_nat, 4),
             "plain_low_hype_clarity": round(low_hype, 4),
@@ -256,6 +271,7 @@ class ConversationalFeelTracker:
             "zero_wood_peer_helpfulness": round(zero_wood, 4),
             "cadence_burstiness": round(burstiness, 4),
             "grounded_pov_and_anti_template": round(pov_anti_tpl, 4),
+            "neighbor_friend_restraint": round(restraint, 4),
             "composite_feel_score": round(composite, 4),
         }
 
@@ -616,10 +632,17 @@ class GuardRSIEngine:
         natural_cues = [cls._naturalize_iff_rule_text(it) for it in activated_checklist_items if it.strip()]
         natural_cues = [c for c in natural_cues if c][:2]
         has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in clean_user_prompt)
-        if natural_cues:
-            lead = ("先盯一眼关键点：" if has_cjk else "Quick sanity check: ") + (
-                "；".join(natural_cues) + "。" if has_cjk else "; ".join(natural_cues) + "."
-            )
+        # Vary internal `<think>` phrasing (including zero-header flow) so distilled `<think>` never calcifies into one template!
+        style_slot = sum(ord(c) for c in sample_id) % 5
+        if natural_cues and style_slot != 4:
+            if has_cjk:
+                zh_openers = ("顺手记一下：", "别漏掉这点：", "先留意：", "")
+                op = zh_openers[style_slot]
+                lead = f"{op}{'；'.join(natural_cues)}。"
+            else:
+                en_openers = ("Note to self: ", "Watch out for: ", "Keep in mind: ", "")
+                op = en_openers[style_slot]
+                lead = f"{op}{'; '.join(natural_cues)}."
             merged_think = f"{lead}\n{think_core}".strip() if think_core else lead
         else:
             merged_think = think_core
@@ -1161,6 +1184,64 @@ def build_guard_verifiable_sibling_pool(
             }
         )
 
+    # 1c. Multi-Harness Live Agent Tool-Calling (`oh-my-pi` `[PATH#TAG]` hashline + `Codex` `*** Begin Patch` + `DeepSeek` `str_replace_editor`)
+    from gemma41.multi_harness_agent_env import format_omp_read_view
+
+    for k in range(24):
+        harness_mode = ("omp_hashline", "codex_apply_patch", "deepseek_str_replace")[k % 3]
+        mod_pkg = f"paginator_v{k}"
+        page_sz = 5 + (k % 6)
+        buggy_pag = (
+            f"def paginate_slice(items: list[int], page: int, size: int = {page_sz}) -> list[int]:\n"
+            f"    if page < 1 or size <= 0:\n"
+            f"        raise ValueError('bad pagination')\n"
+            f"    start = page * size\n"
+            f"    return items[start : start + size]\n"
+        )
+        test_pag = (
+            f"from {mod_pkg}.pager import paginate_slice\n"
+            f"data = list(range(20))\n"
+            f"assert paginate_slice(data, 1, {page_sz}) == data[0:{page_sz}]\n"
+            f"assert paginate_slice(data, 2, {page_sz}) == data[{page_sz}:{page_sz * 2}]\n"
+            f"assert paginate_slice(data, 99, {page_sz}) == []\n"
+        )
+        rel_p = f"{mod_pkg}/pager.py"
+        if harness_mode == "omp_hashline":
+            omp_view = format_omp_read_view(rel_p, buggy_pag)
+            h_prompt = (
+                f"You are operating inside `oh-my-pi` (`omp v18.20`).\n"
+                f"`read({{\"i\": \"Inspect pager\", \"path\": \"{rel_p}\"}})` returned:\n```\n{omp_view}\n```\n"
+                f"`1`-indexed `page=1` currently skips the first page (`start = page * size` instead of `(page - 1) * size`).\n"
+                f"Emit an `omp` `edit` tool JSON object `{{\"i\": \"<concise intent>\", \"input\": \"[{rel_p}#TAG]\\nPUT 4.=4:\\n+    start = (page - 1) * size\"}}`."
+            )
+        elif harness_mode == "codex_apply_patch":
+            h_prompt = (
+                f"You are operating inside the `Codex` CLI harness.\n"
+                f"File `{rel_p}`:\n```python\n{buggy_pag}```\n"
+                f"Fix the 1-based page offset bug (`start = (page - 1) * size`) by outputting a `Codex` `apply_patch` block "
+                f"(`*** Begin Patch` -> `*** Update File: {rel_p}` -> `@@` -> `-`/`+` -> `*** End Patch`)."
+            )
+        else:
+            h_prompt = (
+                f"You are operating inside the `DeepSeek` SWE tool harness.\n"
+                f"File `{rel_p}`:\n```python\n{buggy_pag}```\n"
+                f"Fix the 1-based page offset bug by outputting a `str_replace_editor` JSON tool call "
+                f"(`{{\"command\": \"str_replace\", \"path\": \"{rel_p}\", \"old_str\": ..., \"new_str\": ...}}`)."
+            )
+        tasks.append(
+            {
+                "id": f"swe_multiharness_{harness_mode[:4]}_{k:03d}",
+                "domain": "terminal_swe",
+                "kind": "multi_harness_agent",
+                "subkind": f"harness_{harness_mode}",
+                "harness_style": harness_mode,
+                "prompt": h_prompt,
+                "repo_files": {f"{mod_pkg}/__init__.py": "", rel_p: buggy_pag, "test_pager.py": test_pag},
+                "target_relpath": rel_p,
+                "test_cmd": ["python3", "-B", "test_pager.py"],
+            }
+        )
+
     # 2. `hdl_rtl_formal` (SV-2012 designs incl. parameterized FIFO & latch-free FSM verified via `verify_hdl_rtl_code`)
     for k in range(24):
         dw = 8 + (k % 8) * 4
@@ -1287,6 +1368,60 @@ def build_guard_verifiable_sibling_pool(
                     f"and accept `push` when `!full || pop` and `pop` when `!empty`."
                 ),
                 "testbench_sv": tb_fifo,
+            }
+        )
+
+    # 2c. 4-Role Chip RTL Design-Team Optimization (`SpecLead` + `RtlImplementer` + `PpaOptimizer` + `SimVerifier`)
+    for k in range(16):
+        dw = 16 + (k % 4) * 8
+        mod_n = f"gated_accum_pipe_{dw}b_{k}"
+        unopt_sv = (
+            f"module {mod_n} (\n"
+            f"  input logic clk,\n  input logic rst,\n  input logic vld_in,\n"
+            f"  input logic [{dw-1}:0] a_in,\n  input logic [{dw-1}:0] b_in,\n"
+            f"  output logic vld_out,\n  output logic [{dw-1}:0] sum_out\n);\n"
+            f"  // Unoptimized draft: computes two separate adders and reloads sum_out every cycle without clock-enable gating\n"
+            f"  logic [{dw-1}:0] next_sum;\n"
+            f"  always_comb begin\n"
+            f"    if (vld_in) next_sum = (a_in + b_in);\n"
+            f"    else next_sum = (sum_out + {dw}'d0);\n"
+            f"  end\n"
+            f"  always_ff @(posedge clk) begin\n"
+            f"    if (rst) begin vld_out <= 1'b0; sum_out <= '0; end\n"
+            f"    else begin vld_out <= vld_in; sum_out <= next_sum; end\n"
+            f"  end\nendmodule\n"
+        )
+        tb_ppa = (
+            f"module tb;\n"
+            f"  logic clk = 0, rst = 1, vld_in = 0, vld_out;\n"
+            f"  logic [{dw-1}:0] a_in = '0, b_in = '0, sum_out;\n"
+            f"  always #5 clk = ~clk;\n"
+            f"  {mod_n} dut(.clk(clk), .rst(rst), .vld_in(vld_in), .a_in(a_in), .b_in(b_in), .vld_out(vld_out), .sum_out(sum_out));\n"
+            f"  initial begin\n"
+            f"    @(posedge clk); rst <= 0; vld_in <= 1; a_in <= {dw}'d25; b_in <= {dw}'d17;\n"
+            f"    @(posedge clk); vld_in <= 0; a_in <= {dw}'d99; b_in <= {dw}'d99;\n"
+            f"    #1; if (!vld_out || sum_out !== {dw}'d42) $fatal(1, \"mismatch cycle 1\");\n"
+            f"    @(posedge clk); #1; if (vld_out || sum_out !== {dw}'d42) $fatal(1, \"clock-enable hold failed\");\n"
+            f"    $finish;\n"
+            f"  end\nendmodule\n"
+        )
+        tasks.append(
+            {
+                "id": f"hdl_team_ppa_{dw}b_{k:03d}",
+                "domain": "hdl_rtl_formal",
+                "kind": "hdl_team_ppa",
+                "subkind": "rtl_team_ppa_opt",
+                "top_module": mod_n,
+                "baseline_sv": unopt_sv,
+                "testbench_sv": tb_ppa,
+                "prompt": (
+                    f"[RTL Design-Team Handoff — `oh-my-pi` `task` Subagent: `PpaOptimizer`]\n"
+                    f"- `SpecLead`: Module `{mod_n}` (`{dw}`-bit) must register `vld_out <= vld_in` on `posedge clk` (sync `rst` clears `vld_out` and `sum_out`), "
+                    f"update `sum_out <= a_in + b_in` ONLY when `vld_in` is high (clean clock-enable gating so `sum_out` holds its value when `!vld_in`), "
+                    f"with zero latches and zero width-mismatch warnings.\n"
+                    f"- `Baseline Draft`:\n```systemverilog\n{unopt_sv}```\n"
+                    f"Refactor `{mod_n}` for clean clock-enable FF inference (`if (vld_in) sum_out <= a_in + b_in;`), zero inferred latches, and `<=` non-blocking sequential discipline."
+                ),
             }
         )
 
@@ -1647,6 +1782,24 @@ def verify_guard_rsi_task_response(
         has_true_cnt = (str(act_c) in body.lower()) or (en_w in body.lower())
         ok = (pred == "MISMATCH") and has_true_cnt
         return {"passed": ok, "diagnostics": "" if ok else f"Expected `Verdict: MISMATCH` stating true count `{act_c}`, got verdict={pred!r}"}
+    if kind == "multi_harness_agent":
+        from gemma41.multi_harness_agent_env import verify_multi_harness_agent_patch
+
+        return verify_multi_harness_agent_patch(
+            reply,
+            harness_style=str(task.get("harness_style") or ""),
+            repo_files=dict(task.get("repo_files") or {}),
+            test_cmd=list(task.get("test_cmd") or ["python3", "-B", "test_pager.py"]),
+        )
+    if kind == "hdl_team_ppa":
+        from gemma41.multi_harness_agent_env import verify_rtl_team_optimized_module
+
+        return verify_rtl_team_optimized_module(
+            reply,
+            baseline_sv=str(task.get("baseline_sv") or ""),
+            top_module=str(task.get("top_module") or ""),
+            testbench_sv=str(task.get("testbench_sv") or ""),
+        )
     return {"passed": False, "diagnostics": f"unknown_task_kind:{kind}"}
 
 
