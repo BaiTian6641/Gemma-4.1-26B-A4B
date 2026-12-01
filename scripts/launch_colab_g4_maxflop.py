@@ -465,13 +465,21 @@ def main() -> None:
                     "    have_local = (",
                     "        Path('/content/work/base/Gemma-4-26B-A4B-NVFP4/model.safetensors.index.json').is_file()",
                     "        and Path('/content/work/rolling_shards/CATALOG.json').is_file()",
-                    "    )",
+                    (
+                        "    )"
+                        if args.mode == "s2-guard"
+                        else "        and Path(f'/content/work/checkpoints/slot_{subf}/COMMITTED.json').is_file()\n        and Path(f'/content/work/checkpoints/slot_{subf}/routed_experts_master.safetensors').is_file()\n    )"
+                    ),
                     "    if not have_local:",
-                    "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)",
+                    (
+                        "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)"
+                        if args.mode == "s2-guard"
+                        else "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                    ),
                     (
                         "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
                         if args.mode == "s2-guard"
-                        else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every-steps if False else args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                        else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
                     ),
                     "    rc = 0",
                     "except subprocess.CalledProcessError as exc:",
