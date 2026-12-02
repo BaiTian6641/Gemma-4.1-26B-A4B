@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-02T04:26:30-06:00",
+  "updated_at": "2026-12-02T05:42:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -219,11 +219,11 @@
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "in_progress",
-      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. 4/6 GUARD RSI rounds DONE: Round 4 PROMOTED (+24.37% gain, 20 FAIL->PASS task flips [33/72 -> 48/72 = 66.7%], 11 active rules across all 6 domains, 4 pinned rules, 694 verified trajs distilled at loss 0.6417, full 26B synced to v5-a); Round 5/6 active on detached Colab G4 daemon"
+      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. 5/6 GUARD RSI rounds DONE: Round 5 synced full 26B to v5-b (864 cumulative verified trajectories distilled, 11 active / 4 pinned rules, 0 pinned regressions); FINAL Round 6/6 + 24-step post-RSI polish active on detached Colab G4 daemon"
     }
   },
   "colab_v5_omni_rsi_campaign": {
-    "status": "in_progress_round_5_of_6",
+    "status": "in_progress_final_round_6_and_polish",
     "endpoint": "gpu-g4-s-euw4a4-3ubroqdtpn2gu",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
     "warmstart": "layer_graded_wise_ft_base_plus_v4 (L0..L5=0.0, L6..L13=0.25, L14..L29=0.45)",
@@ -314,9 +314,27 @@
         "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a",
         "uploaded_full_26b": true,
         "verified_files": 5
+      },
+      "guard_rsi_r5": {
+        "cursor_step": 6,
+        "evaluated_tasks": 72,
+        "promoted": false,
+        "gain_rate": 0.180556,
+        "hurt_rate": 0.111111,
+        "soft_hurt_score": -0.129222,
+        "pinned_regressions": 0,
+        "active_rules_count": 11,
+        "pinned_rules_count": 4,
+        "fail_pass_gain_tasks": 16,
+        "distilled_trajectories": 864,
+        "distill_steps": 36,
+        "distill_final_loss": 1.05992,
+        "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-b",
+        "uploaded_full_26b": true,
+        "verified_files": 5
       }
     },
-    "remaining_compute_units": 309.0,
+    "remaining_compute_units": 294.4,
     "burn_cu_per_hr": 11.2
   },
   "colab_g4_maxflop_campaign": {
