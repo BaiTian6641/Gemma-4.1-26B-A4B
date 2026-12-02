@@ -68,8 +68,8 @@ def test_official_2_terminal_bench_2_harbor_container_noop_vs_solve() -> None:
         if turn_counter == 1:
             return "```bash\ngit reflog\n```"
         if turn_counter == 2:
-            # Recover detached HEAD commit right before checkout master (`HEAD@{1}`)
-            return "```bash\ngit merge --no-edit HEAD@{1}\n```"
+            # Recover detached HEAD commit right before checkout master (`HEAD@{1}`) resolving conflict cleanly
+            return "```bash\ngit merge --no-edit -X theirs HEAD@{1}\n```"
         return "TASK_COMPLETE"
 
     solve_res = run_official_terminal_bench_2_episode(

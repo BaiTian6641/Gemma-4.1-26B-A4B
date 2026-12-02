@@ -642,7 +642,7 @@ def _build_swebench_test_command(repo: str, test_patch: str, f2p: Sequence[str],
         return f"/opt/miniconda3/envs/testbed/bin/pytest -rA {joined}"
 
     quoted = " ".join(f"'{t}'" for t in all_tests)
-    return f"/opt/miniconda3/envs/testbed/bin/pytest -rA {quoted}"
+    return f"source /opt/miniconda3/bin/activate && conda activate testbed && pytest -rA -W ignore --tb=short {quoted}"
 
 
 def grade_swebench_verified_patch_in_podman(
@@ -670,8 +670,10 @@ def grade_swebench_verified_patch_in_podman(
             return {"passed": False, "patch_applied": False, "reason": "container_start_failed"}
 
     try:
+        # CRITICAL: Use `git clean -fd` (NEVER `-x`!) so pre-compiled gitignored `.so` C/Cython extensions
+        # (`astropy`, `scikit-learn`, `matplotlib`) built by `/root/setup_repo.sh` stay intact!
         subprocess.run(
-            _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git reset --hard HEAD && git clean -fdx"),
+            _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git checkout -- . && git clean -fd"),
             capture_output=True,
             timeout=30.0,
         )
