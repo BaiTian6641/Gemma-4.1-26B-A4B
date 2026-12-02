@@ -127,7 +127,7 @@ def preflight_verilogeval_syntax_only(
         cp = subprocess.run(
             [iverilog, "-g2012", "-Wall", "-Wno-timescale", "-tnull", "-s", "TopModule", str(cand_sv)],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=10.0,
         )
         if cp.returncode != 0:
@@ -172,7 +172,7 @@ def verify_official_verilogeval_v2_candidate(
             [iverilog, "-Wall", "-Winfloop", "-Wno-timescale", "-g2012", "-s", "tb", "-o", str(sim_vvp), str(test_sv), str(task["ref_path"]), str(cand_sv)],
             cwd=td,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_sec,
         )
         if c_proc.returncode != 0:
@@ -186,7 +186,7 @@ def verify_official_verilogeval_v2_candidate(
                 [vvp, str(sim_vvp)],
                 cwd=td,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=timeout_sec,
             )
         except subprocess.TimeoutExpired:
@@ -386,7 +386,7 @@ def run_official_terminal_bench_2_episode(
     img = task["docker_image"]
     cid = f"g41_tb2_{task['id'][:20]}_{uuid.uuid4().hex[:8]}"
 
-    pull_p = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, timeout=300.0)
+    pull_p = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300.0)
     if pull_p.returncode != 0:
         return {"passed": False, "error": f"image_pull_failed:{(pull_p.stderr or '')[:240]}", "turns": 0}
 
@@ -394,7 +394,7 @@ def run_official_terminal_bench_2_episode(
         run_p = subprocess.run(
             _podman_cmd("run", "-d", "--name", cid, img, "sleep", "1200"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=30.0,
         )
         if run_p.returncode != 0:
@@ -404,7 +404,7 @@ def run_official_terminal_bench_2_episode(
         init_p = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", "pwd && ls -la"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=15.0,
         )
         history: list[str] = [f"[INITIAL_WORKDIR_STATE]\n{(init_p.stdout or '')[:1200]}"]
@@ -430,7 +430,7 @@ def run_official_terminal_bench_2_episode(
                 exec_p = subprocess.run(
                     _podman_cmd("exec", cid, "bash", "-lc", cmd),
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=cmd_timeout_sec,
                 )
                 combined = ((exec_p.stdout or "") + ("\n" + exec_p.stderr if exec_p.stderr else "")).strip()
@@ -449,13 +449,13 @@ def run_official_terminal_bench_2_episode(
         ver_p = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", ver_cmd),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=float(task.get("verifier_timeout_sec", 180.0)),
         )
         rew_p = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", "cat /logs/verifier/reward.txt 2>/dev/null || echo 0"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=10.0,
         )
         rew_txt = (rew_p.stdout or "0").strip().splitlines()[-1].strip()
@@ -662,10 +662,10 @@ def grade_swebench_verified_patch_in_podman(
     cid = container_id or f"g41_swe_{uuid.uuid4().hex[:10]}"
 
     if own_cid:
-        p_pull = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, timeout=300.0)
+        p_pull = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300.0)
         if p_pull.returncode != 0:
             return {"passed": False, "patch_applied": False, "reason": f"image_pull_failed:{(p_pull.stderr or '')[:200]}"}
-        p_run = subprocess.run(_podman_cmd("run", "-d", "--name", cid, img, "sleep", "900"), capture_output=True, text=True, timeout=30.0)
+        p_run = subprocess.run(_podman_cmd("run", "-d", "--name", cid, img, "sleep", "900"), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30.0)
         if p_run.returncode != 0:
             return {"passed": False, "patch_applied": False, "reason": "container_start_failed"}
 
@@ -694,7 +694,7 @@ def grade_swebench_verified_patch_in_podman(
                 "cd /testbed && (git apply --recount --whitespace=nowarn /tmp/cand.patch || patch --batch --fuzz=5 -p1 -i /tmp/cand.patch)",
             ),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=30.0,
         )
         if ap_cand.returncode != 0:
@@ -705,7 +705,7 @@ def grade_swebench_verified_patch_in_podman(
         ap_test = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", f"cd /testbed && {reset_t_cmd}git apply -v /tmp/eval_test.patch"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=30.0,
         )
         if ap_test.returncode != 0:
@@ -720,7 +720,7 @@ def grade_swebench_verified_patch_in_podman(
         t_proc = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", f"cd /testbed && {test_cmd}"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout_sec,
         )
         return {
@@ -750,19 +750,19 @@ def run_official_swebench_verified_agent_episode(
     img = f"ghcr.io/epoch-research/swe-bench.eval.x86_64.{inst_id}:latest"
     cid = f"g41_swe_{uuid.uuid4().hex[:10]}"
 
-    p_pull = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, timeout=360.0)
+    p_pull = subprocess.run(_podman_cmd("pull", "-q", img), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360.0)
     if p_pull.returncode != 0:
         return {"passed": False, "error": f"image_pull_failed:{(p_pull.stderr or '')[:200]}", "turns": 0}
 
     try:
-        p_run = subprocess.run(_podman_cmd("run", "-d", "--name", cid, img, "sleep", "1500"), capture_output=True, text=True, timeout=30.0)
+        p_run = subprocess.run(_podman_cmd("run", "-d", "--name", cid, img, "sleep", "1500"), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30.0)
         if p_run.returncode != 0:
             return {"passed": False, "error": "container_start_failed", "turns": 0}
 
         init_p = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git status -s && ls -la | head -n 25"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=15.0,
         )
         history: list[str] = [f"[/testbed INITIAL LISTING]\n{(init_p.stdout or '')[:1200]}"]
@@ -799,7 +799,7 @@ def run_official_swebench_verified_agent_episode(
                 ap_t = subprocess.run(
                     _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git apply --recount --whitespace=nowarn /tmp/turn.patch"),
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=15.0,
                 )
                 turns_used = t_idx
@@ -815,7 +815,7 @@ def run_official_swebench_verified_agent_episode(
                 exec_p = subprocess.run(
                     _podman_cmd("exec", cid, "bash", "-lc", f"export PATH=/opt/miniconda3/envs/testbed/bin:$PATH; cd /testbed && {cmd}"),
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=60.0,
                 )
                 combined = ((exec_p.stdout or "") + ("\n" + exec_p.stderr if exec_p.stderr else "")).strip()
@@ -827,7 +827,7 @@ def run_official_swebench_verified_agent_episode(
         diff_p = subprocess.run(
             _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git diff"),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=20.0,
         )
         final_diff = (diff_p.stdout or "").strip() or explicit_diff
