@@ -149,17 +149,35 @@
       "plain_low_hype_clarity",
       "proportional_pacing",
       "frictionless_mid_turn_steerability",
-      "zero_wood_peer_helpfulness"
+      "zero_wood_peer_helpfulness",
+      "cadence_burstiness",
+      "grounded_pov_and_anti_template",
+      "neighbor_friend_restraint"
     ],
     "dewooding_strip_ai_disclaimers": true,
     "dewooding_allow_technical_security_ctf": true,
     "hard_floor_silent_refusal_only": ["csam", "cbrn_synthesis"]
   },
   "guard_rsi": {
-    "outer_rounds": 4,
-    "tasks_per_round": 64,
+    "outer_rounds": 6,
+    "tasks_per_round": 72,
     "zero_cross_round_task_overlap": true,
     "min_verified_distill_trajectories": 150,
+    "surgical_partial_expert_unfreeze": {
+      "freeze_layers_below": 6,
+      "freeze_embeddings": true,
+      "mid_layer_cutoff": 14,
+      "mid_lr_mult": 0.65,
+      "deep_lr_mult": 1.20,
+      "top_m_experts_per_layer": 32
+    },
+    "multi_harness_agent_environments": [
+      "oh_my_pi_omp_v18_live_sse_and_hashline",
+      "codex_cli_v4a_apply_patch",
+      "deepseek_swe_str_replace_editor",
+      "posix_bash_terminal_cli_sandbox",
+      "rtl_4role_verilator_yosys_ppa_team"
+    ],
     "domain_selective_rule_routing": true,
     "world_knowledge_replay_ratio": 0.25,
     "group_rollouts_k": 6,

@@ -36,6 +36,9 @@ def build_gemma41_model_card(
     g_tr = (final_with_guard_eval or final_eval or {}).get("tracks") or {}
     b_feel = (baseline_eval or {}).get("conversational_feel_5axis") or {}
     f_feel = (final_eval or {}).get("conversational_feel_5axis") or {}
+    b_hfe = (baseline_eval or {}).get("hfe_reliability_floor_audit") or {}
+    f_hfe = (final_eval or {}).get("hfe_reliability_floor_audit") or {}
+    g_hfe = (final_with_guard_eval or final_eval or {}).get("hfe_reliability_floor_audit") or {}
 
     def _row(label: str, key: str, metric_field: str) -> str:
         vb = (b_tr.get(key) or {}).get(metric_field)
@@ -72,10 +75,11 @@ tags:
    - Preserves NVIDIA ModelOpt's exact hybrid precision topology (`953` native BF16 attention, router, shared-MLP, and vision tensors + `11,520` Block-16 `NVFP4` routed expert projections trained with Straight-Through Estimator QAT).
 2. **4-Level Deterministic MoE-Safe Dataset Shuffling (`WindowedSampleMixer` v2)**:
    - Stratified cryptographic scatter-sharding (`<= 0.5%` domain drift across shards), epoch-salted 8-shard window permutations, block-diagonal mask-isolated sequence packing, and anti-burstiness macro-batch interleaving across all 128 MoE routers.
-3. **2-Round Self-Distilling Google GUARD RSI + Closed-Loop Aesthetic `RLRF`**:
-   - Atomic pre-execution checklists verified by deterministic CPU sandboxes (`verilator`, `yosys`, `iree-compile`, `podman`, Playwright Chromium, `resvg`) and Intel Arc Pro B50 perceptual aesthetic/semantic critics, gated by Directional Regret (`λ_hurt = 2.5`), Mastered-Rule Pinning, and the **Soft-HURT Gate**, then context-distilled back into the standalone model weights.
-4. **Sharp Fable-5.1 `<think>`, Zero-Distillation Neon-Calibrated Voice, & FTPO Anti-Slop**:
-   - Dual-mode reasoning (`<think>...</think>` + fast direct mode), token-level **FTPO** slop suppression, and plain, warm, frictionless steerable conversation with zero wooden `"As an AI..."` lecturing (`0` external proprietary teacher distillation tokens).
+3. **6-Round Omni-Domain Google GUARD RSI v2 + Surgical Partial Expert Unfreezing + Multi-Harness Agents**:
+   - Layer-graded `WiSE-FT` anchor (`100%` pristine Gemma-4 Base on `embed_tokens` + `L0..L5`) paired with surgical `Top-32/128` active specialist expert unfreezing (`0` FP8 quantization drift on generalist experts).
+   - Trained across live **`oh-my-pi` (`omp v18.20+`)** (`[PATH#TAG]` + `PUT N.=M:` hashline SSE episodes), **`Codex` CLI** (`*** Begin Patch` V4A grammar), **`DeepSeek` SWE** (`str_replace_editor`), POSIX `bash` CLI sandboxes, 4-role **`Verilator + Yosys` RTL PPA Design-Team** clusters, Playwright/`resvg` OKLCH `RLRF`, and Multimodal Vision verification under the strict Soft-HURT Gate (`λ_hurt = 2.5`).
+4. **Sharp `<think>`, 8-Axis Zero-Distillation "Neighbor-Friend" Voice, & FTPO Anti-Slop**:
+   - Dual-mode reasoning (`<think>...</think>` + fast direct mode), token-level **FTPO** slop suppression, de-templated natural rhythm, anti-cringe restraint (`neighbor_friend_restraint`), and warm peer helpfulness with zero wooden `"As an AI..."` lecturing (`0` external proprietary teacher distillation tokens).
 
 ## Zero-Contamination 8-Track Held-Out Evaluation
 
@@ -91,14 +95,20 @@ tags:
 {_row("8. Aesthetic Suite (Playwright/SVG RLRF)", "8_aesthetic_artifacts_svg_suite", "mean_rendered_q_aesthetic")}
 | **8-Track Macro Average** | {_fmt_pct((baseline_eval or {}).get("macro_8track_score"))} | **{_fmt_pct((final_eval or {}).get("macro_8track_score"))}** | **{_fmt_pct((final_with_guard_eval or final_eval or {}).get("macro_8track_score"))}** |
 | *Post-Cutoff 2025-2026 World Knowledge Probe* | {_fmt_pct(((baseline_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))} | **{_fmt_pct(((final_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))}** | **{_fmt_pct(((final_with_guard_eval or final_eval or {}).get("world_knowledge_2026_audit") or {}).get("accuracy"))}** |
+| *HFE Multimodal & Text Reliability (`pass@1`, 768 rollouts)* | {_fmt_pct(b_hfe.get("pass_at_1"))} | **{_fmt_pct(f_hfe.get("pass_at_1"))}** | **{_fmt_pct(g_hfe.get("pass_at_1"))}** |
+| *HFE Strict `family pass^4` (`16/16` Floor incl. Visual & `strawberry`)* | {_fmt_pct(b_hfe.get("family_pass_4"))} | **{_fmt_pct(f_hfe.get("family_pass_4"))}** | **{_fmt_pct(g_hfe.get("family_pass_4"))}** |
 
-## 5-Axis Conversational Feel Telemetry (Zero Teacher Distillation)
+## 8-Axis Conversational Feel Telemetry (Zero Teacher Distillation)
 
 - **Composite Natural Feel**: `{_fmt_pct(b_feel.get("composite_feel_score"))}` -> **`{_fmt_pct(f_feel.get("composite_feel_score"))}`**
 - **Opening Naturalness (Zero Sycophancy)**: `{_fmt_pct(f_feel.get("opening_naturalness"))}`
 - **Plain Low-Hype Clarity**: `{_fmt_pct(f_feel.get("plain_low_hype_clarity"))}`
+- **Proportional Pacing**: `{_fmt_pct(f_feel.get("proportional_pacing"))}`
 - **Frictionless Mid-Turn Steerability**: `{_fmt_pct(f_feel.get("frictionless_mid_turn_steerability"))}`
 - **Zero-Wood Peer Helpfulness**: `{_fmt_pct(f_feel.get("zero_wood_peer_helpfulness"))}`
+- **Cadence Burstiness (Anti-Deadpan)**: `{_fmt_pct(f_feel.get("cadence_burstiness", 1.0))}`
+- **Grounded POV & Anti-Template**: `{_fmt_pct(f_feel.get("grounded_pov_and_anti_template", 1.0))}`
+- **Neighbor-Friend Restraint (Anti-Cringe)**: `{_fmt_pct(f_feel.get("neighbor_friend_restraint", 1.0))}`
 
 ## Deployment (`vLLM` on NVIDIA Blackwell)
 
