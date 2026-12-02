@@ -623,7 +623,7 @@ def _build_swebench_test_command(repo: str, test_patch: str, f2p: Sequence[str],
                 if mod_n not in mods:
                     mods.append(mod_n)
         joined = " ".join(mods)
-        return f"/opt/miniconda3/envs/testbed/bin/python ./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1 {joined}"
+        return f"source /opt/miniconda3/bin/activate && conda activate testbed && python ./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1 {joined}"
 
     if repo == "sympy/sympy":
         test_files: list[str] = []
@@ -631,7 +631,7 @@ def _build_swebench_test_command(repo: str, test_patch: str, f2p: Sequence[str],
             if m_f.group(1) not in test_files:
                 test_files.append(m_f.group(1))
         joined = " ".join(test_files)
-        return f"PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' /opt/miniconda3/envs/testbed/bin/bin/test -C --verbose {joined}"
+        return f"source /opt/miniconda3/bin/activate && conda activate testbed && PYTHONWARNINGS='ignore::UserWarning,ignore::SyntaxWarning' ./bin/test -C --verbose {joined}"
 
     if repo == "sphinx-doc/sphinx":
         test_files = []
@@ -639,7 +639,7 @@ def _build_swebench_test_command(repo: str, test_patch: str, f2p: Sequence[str],
             if m_f.group(1) not in test_files:
                 test_files.append(m_f.group(1))
         joined = " ".join(test_files) if test_files else " ".join(f"'{x}'" for x in f2p)
-        return f"/opt/miniconda3/envs/testbed/bin/pytest -rA {joined}"
+        return f"source /opt/miniconda3/bin/activate && conda activate testbed && pytest -rA -W ignore --tb=short {joined}"
 
     quoted = " ".join(f"'{t}'" for t in all_tests)
     return f"source /opt/miniconda3/bin/activate && conda activate testbed && pytest -rA -W ignore --tb=short {quoted}"
@@ -700,8 +700,10 @@ def grade_swebench_verified_patch_in_podman(
         if ap_cand.returncode != 0:
             return {"passed": False, "patch_applied": False, "reason": f"cand_apply_failed:{(ap_cand.stderr or ap_cand.stdout)[:240]}"}
 
+        t_files = list(dict.fromkeys(re.findall(r"diff --git a/([^\s]+) b/", str(row["test_patch"]))))
+        reset_t_cmd = ("git checkout HEAD -- " + " ".join(f"'{tf}'" for tf in t_files) + " 2>/dev/null || true; ") if t_files else ""
         ap_test = subprocess.run(
-            _podman_cmd("exec", cid, "bash", "-lc", "cd /testbed && git apply -v /tmp/eval_test.patch"),
+            _podman_cmd("exec", cid, "bash", "-lc", f"cd /testbed && {reset_t_cmd}git apply -v /tmp/eval_test.patch"),
             capture_output=True,
             text=True,
             timeout=30.0,
