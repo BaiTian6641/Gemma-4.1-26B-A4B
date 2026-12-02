@@ -278,39 +278,48 @@ class OhMyPiLiveBridge:
                 }
                 (Path(agent_dir) / "models.json").write_text(json.dumps(models_cfg), encoding="utf-8")
                 env = {**os.environ, "PI_CODING_AGENT_DIR": agent_dir, "PI_NO_PTY": "1"}
-                cp = subprocess.run(
-                    [
-                        self.omp_bin,
-                        "-p",
-                        "--no-session",
-                        "--no-extensions",
-                        "--no-skills",
-                        "--no-rules",
-                        "--no-context-files",
-                        "--no-lsp",
-                        "--no-title",
-                        "--no-judge",
-                        "--no-spotlight",
-                        "--offline",
-                        "--cwd",
-                        str(workspace_dir),
-                        "--model",
-                        "local-gemma/gemma41",
-                        prompt,
-                    ],
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                )
-                return {
-                    "ran_live_binary": True,
-                    "returncode": cp.returncode,
-                    "turns": len(self.captured_requests),
-                    "stdout": cp.stdout,
-                    "stderr": cp.stderr,
-                }
+                try:
+                    cp = subprocess.run(
+                        [
+                            self.omp_bin,
+                            "-p",
+                            "--no-session",
+                            "--no-extensions",
+                            "--no-skills",
+                            "--no-rules",
+                            "--no-context-files",
+                            "--no-lsp",
+                            "--no-title",
+                            "--no-judge",
+                            "--no-spotlight",
+                            "--offline",
+                            "--cwd",
+                            str(workspace_dir),
+                            "--model",
+                            "local-gemma/gemma41",
+                            prompt,
+                        ],
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                    )
+                    return {
+                        "ran_live_binary": True,
+                        "returncode": cp.returncode,
+                        "turns": len(self.captured_requests),
+                        "stdout": cp.stdout,
+                        "stderr": cp.stderr,
+                    }
+                except subprocess.TimeoutExpired as tex:
+                    return {
+                        "ran_live_binary": True,
+                        "returncode": -9,
+                        "turns": len(self.captured_requests),
+                        "stdout": (tex.stdout or "") if isinstance(tex.stdout, str) else "",
+                        "stderr": f"omp_episode_timeout:{timeout_sec}s",
+                    }
         finally:
             srv.shutdown()
             srv.server_close()
@@ -693,7 +702,7 @@ def run_live_omp_model_episode(
                 return {"role": "assistant", "content": strip_think_block(raw_out)[1] or raw_out}
 
             bridge = OhMyPiLiveBridge(_responder, omp_bin=omp_bin)
-            ep = bridge.run_episode(ws, user_goal, timeout_sec=45.0)
+            ep = bridge.run_episode(ws, user_goal, timeout_sec=180.0)
             ran_live_bin = bool(ep.get("ran_live_binary"))
             if bridge.captured_requests:
                 # Reconstruct interleaved user/assistant/tool messages with tool observations masked on user role

@@ -817,6 +817,11 @@ def run_guard_rsi_outer_round(
         rollout_temperature=0.7,
         min_verified_distill_samples=min_verified_distill_samples,
     )
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger_path, "w", encoding="utf-8") as wfh:
+        for row in ledger:
+            wfh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     # Harvest live multi-turn `oh-my-pi` (`omp`) episodes (`read` -> `[PATH#TAG]` -> `edit PUT` -> `bash`) into verified ledger!
     live_omp_passed = 0
     if dev.type == "cuda":
@@ -826,24 +831,28 @@ def run_guard_rsi_outer_round(
         omp_slice = omp_cands[(round_idx - 1) * 4 : (round_idx - 1) * 4 + 4] or omp_cands[:4]
         seen_shas = {str(x.get("sha256", "")) for x in ledger}
         for omp_t in omp_slice:
-            ep_res = run_live_omp_model_episode(
-                lambda p_s: generate_gemma4_reply(
-                    bundle,
-                    p_s,
-                    enable_thinking=True,
-                    max_new_tokens=768,
-                    guaranteed_answer_tokens=384,
-                    temperature=0.4,
-                    top_p=0.95,
-                    do_sample=True,
-                    offload_kv_to_ddr5=False,
-                ),
-                workspace_files=dict(omp_t["repo_files"]),
-                target_relpath=str(omp_t["target_relpath"]),
-                user_goal=f"Inspect `{omp_t['target_relpath']}` with `read`, fix the 1-based pagination bug via `edit`, and verify `{ ' '.join(omp_t['test_cmd']) }` via `bash`.",
-                test_cmd=list(omp_t["test_cmd"]),
-                max_turns=5,
-            )
+            try:
+                ep_res = run_live_omp_model_episode(
+                    lambda p_s: generate_gemma4_reply(
+                        bundle,
+                        p_s,
+                        enable_thinking=True,
+                        max_new_tokens=512,
+                        guaranteed_answer_tokens=256,
+                        temperature=0.4,
+                        top_p=0.95,
+                        do_sample=True,
+                        offload_kv_to_ddr5=False,
+                    ),
+                    workspace_files=dict(omp_t["repo_files"]),
+                    target_relpath=str(omp_t["target_relpath"]),
+                    user_goal=f"Inspect `{omp_t['target_relpath']}` with `read`, fix the 1-based pagination bug via `edit`, and verify `{ ' '.join(omp_t['test_cmd']) }` via `bash`.",
+                    test_cmd=list(omp_t["test_cmd"]),
+                    max_turns=5,
+                )
+            except Exception as omp_exc:
+                emit_event("live_omp_episode_error", task_id=omp_t["id"], error=f"{type(omp_exc).__name__}:{omp_exc}")
+                continue
             if ep_res.get("passed") and ep_res["sha256"] not in seen_shas:
                 seen_shas.add(ep_res["sha256"])
                 live_omp_passed += 1
@@ -858,7 +867,6 @@ def run_guard_rsi_outer_round(
     audit["live_omp_episodes_passed"] = live_omp_passed
     bundle.set_vision_tower_mode(device="cpu", trainable=False)
 
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger_path, "w", encoding="utf-8") as wfh:
         for row in ledger:
             wfh.write(json.dumps(row, ensure_ascii=False) + "\n")
