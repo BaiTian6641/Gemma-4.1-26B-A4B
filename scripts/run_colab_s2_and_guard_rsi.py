@@ -152,7 +152,7 @@ def main() -> None:
 
     cursor_step = 0
     if not (slot_s2 / "COMMITTED.json").is_file():
-        remote_s2 = s2_pp.find_latest_valid_remote(subf_s2, include_legacy_fallback=False)
+        remote_s2 = s2_pp.find_latest_valid_remote(subf_s2, include_legacy_fallback=False, require_full_26b=True)
         if remote_s2 is not None:
             emit_event("colab_s2_downloading_resumed_slot", repo=remote_s2["repo_id"], step=remote_s2["step"])
             dl_dir = Path(
@@ -350,7 +350,7 @@ def main() -> None:
                     "pinned_rules_count": len(harness.pinned_rules),
                 },
                 extra_files=[s2_report_path, guard_state_path, distill_pool_path],
-                upload_full=(is_last or (r_idx % 2 == 0)),
+                upload_full=True,
             )
             cursor_step = round_cursor
 
