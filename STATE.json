@@ -1,10 +1,11 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-01T14:35:00-06:00",
+  "updated_at": "2026-12-02T00:18:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
+  "capability_north_star": "Approach Thinking Machines Lab Inkling 2 Mini (26.4B total / 3.4B active NVFP4-MXFP8 agentic SWE + MCP/CLI tool-use + multimodal UI-to-code) on Tweaked Gemma 4 (weight-first WiSE-FT + L0..L5 freeze + Top-32/128 specialist unfreeze + multi-harness GUARD RSI before optional middle-layer recurrence; zero external teacher distillation)",
   "target_hf_release_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4",
   "target_hf_checkpoint_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-{a,b}",
   "audit_gates": {
@@ -218,8 +219,44 @@
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "in_progress",
-      "gate": "v4_final n=96 8-Track + HFE completed (MLIR +17.70% to 65.62%, Aesthetic +10.08% to 24.52%, SWE-Pro +9.38%, HFE pass@1 88.02%, Feel 97.52%); launching Long-Horizon v5_omni_rsi (WiSE-FT Base+v4 Anchor + L0..L5 Frozen / Top-32 Partial Unfreeze + Live oh-my-pi/Codex/DeepSeek + 6-Round GUARD RSI) on School Colab G4"
+      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. v4_final n=96 + Base strawberry HFE completed; Long-Horizon v5_omni_rsi running on School Colab G4 (Stage-2 synced to v5-a; Round 1/6 PROMOTED +14.63% gain / 10 FAIL->PASS flips & full 26B synced to v5-b; Round 2/6 active)"
     }
+  },
+  "colab_v5_omni_rsi_campaign": {
+    "status": "in_progress_round_2_of_6",
+    "endpoint": "gpu-g4-s-euw4a4-3ubroqdtpn2gu",
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
+    "warmstart": "layer_graded_wise_ft_base_plus_v4 (L0..L5=0.0, L6..L13=0.25, L14..L29=0.45)",
+    "freeze_policy": "embed_tokens_and_L0_to_L5_frozen_plus_top_32_of_128_partial_expert_unfreeze",
+    "pingpong_repos": [
+      "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a",
+      "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-b"
+    ],
+    "completed_stages": {
+      "stage2_multimodal_neighbor_friend_ftpo": {
+        "cursor_step": 1,
+        "steps": 80,
+        "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a",
+        "uploaded_full_26b": true
+      },
+      "guard_rsi_r1": {
+        "cursor_step": 2,
+        "evaluated_tasks": 72,
+        "promoted": true,
+        "gain_rate": 0.146341,
+        "hurt_rate": 0.04878,
+        "pinned_regressions": 0,
+        "fail_pass_gain_tasks": 10,
+        "distilled_trajectories": 161,
+        "distill_steps": 36,
+        "distill_final_loss": 1.54678,
+        "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-b",
+        "uploaded_full_26b": true,
+        "verified_files": 5
+      }
+    },
+    "remaining_compute_units": 355.01,
+    "burn_cu_per_hr": 11.2
   },
   "colab_g4_maxflop_campaign": {
     "status": "completed_all_stages_s1_2400_s2_96_guard_r4_polish_16_vm_terminated",
@@ -258,7 +295,7 @@
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
-    "workstation_occupied_gb": 181.0,
+    "workstation_occupied_gb": 149.0,
     "local_active_slots": [
       "slot_v2_full_s1_step_260",
       "slot_v2_full_stage2_done",

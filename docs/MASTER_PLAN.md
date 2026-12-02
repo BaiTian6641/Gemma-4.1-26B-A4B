@@ -8,6 +8,8 @@ Upgrade **`nvidia/Gemma-4-26B-A4B-NVFP4`** (`~25.2B` total / `~3.8B` active mult
 - **62 GiB DDR5 System RAM** + **Intel Arrow Lake-S CPU/iGPU**
 - **Strict `<= 350 GB` NVMe SSD Rolling Storage Ceiling** (`~229.5 GB` planned peak)
 
+> **Capability North Star (`Q20`)**: **Approach the capability of Thinking Machines Lab's `Inkling 2 Mini`** (`26.4B` total / `3.4B` active / `5.4B` effective looped MoE, `NVFP4`/`MXFP8`, `SWE-bench Verified ~79.2%`, `DeepSWE ~48.2%`, `MCP Atlas ~82.7%`, multimodal UI-to-code) **built directly on Tweaked Gemma 4 (`25.2B` total / `3.8B` active `NVFP4`)** — prioritizing clean weight-first optimization (`WiSE-FT` `L0..L5` syntax anchor, `Top-32/128` specialist expert unfreezing, 6-round multi-harness `oh-my-pi`/`Codex`/`DeepSeek` GUARD RSI, multi-turn sandbox test/DOM/EDA self-repair, 4-pillar multimodal UI-to-code `RLRF`, 4-role RTL PPA verification, `strawberry` sub-token `HFE` reliability, and 8-axis Neighbor-Friend conversational feel with `0` external teacher distillation) before evaluating whether optional middle-layer recurrence is warranted.
+
 ---
 
 ## 2. Split-Memory NVFP4-QAT + APOLLO + COAT Training Engine
