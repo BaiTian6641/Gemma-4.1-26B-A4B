@@ -69,10 +69,30 @@ def format_omp_read_view(relpath: str, content: str) -> str:
     return f"[{relpath}#{tag}]\n{numbered}"
 
 
-_OMP_HEADER_RE = re.compile(r"^\[(?P<path>[^\]#]+)#(?P<tag>[0-9a-fA-F]{4})\]\s*$")
+_OMP_HEADER_RE = re.compile(r"^\[(?P<path>[^\]#]+)#(?P<tag>[0-9a-zA-Z]{4})\]\s*$")
 _OMP_PUT_RANGE_RE = re.compile(r"^PUT\s+(?P<start>\d+)\.=(?P<end>\d+):\s*$")
 _OMP_PUT_GAP_RE = re.compile(r"^PUT\s+(?P<dir>[<>])(?P<anchor>\d+|\$):\s*$")
 _OMP_CUT_RANGE_RE = re.compile(r"^CUT\s+(?P<start>\d+)\.=(?P<end>\d+)(?:\s+@\w+)?\s*$")
+
+
+def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
+    """Extract top-level JSON dict objects cleanly even when strings or child dicts contain `{...}`."""
+    dec = json.JSONDecoder()
+    out: list[dict[str, Any]] = []
+    idx = 0
+    n = len(text)
+    while idx < n:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            obj, end_idx = dec.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                out.append(obj)
+            idx = max(pos + 1, end_idx)
+        except Exception:
+            idx = pos + 1
+    return out
 
 
 def apply_omp_hashline_edit(workspace_dir: str | Path, edit_input: str, *, strict_tag: bool = True) -> dict[str, Any]:
@@ -449,18 +469,16 @@ def verify_multi_harness_agent_patch(
             fp.write_text(content, encoding="utf-8")
 
         if harness_style == "omp_hashline":
-            # Accept either JSON tool call `{"i": "...", "input": "[path#tag]\nPUT ..."}` or fenced `[path#tag]` block
             edit_payload = ""
-            for m_json in re.finditer(r"\{.*?\}", body, flags=re.DOTALL):
-                try:
-                    obj = json.loads(m_json.group(0))
-                    if isinstance(obj, dict) and "input" in obj and isinstance(obj.get("i"), str) and obj["i"].strip():
-                        edit_payload = str(obj["input"])
-                        break
-                except Exception:
-                    continue
+            for obj in _iter_json_dicts(body):
+                if "input" in obj and isinstance(obj.get("i"), str) and obj["i"].strip():
+                    edit_payload = str(obj["input"])
+                    break
+                if isinstance(obj.get("arguments"), dict) and "input" in obj["arguments"]:
+                    edit_payload = str(obj["arguments"]["input"])
+                    break
             if not edit_payload:
-                m_blk = re.search(r"(\[[^\]#\n]+#[0-9a-fA-F]{4}\]\n(?:PUT|CUT).*?)(?:```|$)", body, flags=re.DOTALL)
+                m_blk = re.search(r"(\[[^\]#\n]+#[0-9a-zA-Z]{4}\]\n(?:PUT|CUT).*?)(?:```|$)", body, flags=re.DOTALL)
                 if m_blk:
                     edit_payload = m_blk.group(1).strip()
             if not edit_payload:
@@ -476,17 +494,14 @@ def verify_multi_harness_agent_patch(
 
         elif harness_style == "deepseek_str_replace":
             applied = False
-            for m_json in re.finditer(r"\{.*?\}", body, flags=re.DOTALL):
-                try:
-                    obj = json.loads(m_json.group(0))
-                    if isinstance(obj, dict) and obj.get("command") in ("str_replace", "create"):
-                        ed_res = apply_deepseek_str_replace_call(ws, obj)
-                        if not ed_res.get("ok"):
-                            return {"passed": False, "diagnostics": str(ed_res.get("error"))}
-                        applied = True
-                        break
-                except Exception:
-                    continue
+            for obj in _iter_json_dicts(body):
+                cand_obj = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else obj
+                if isinstance(cand_obj, dict) and cand_obj.get("command") in ("str_replace", "create"):
+                    ed_res = apply_deepseek_str_replace_call(ws, cand_obj)
+                    if not ed_res.get("ok"):
+                        return {"passed": False, "diagnostics": str(ed_res.get("error"))}
+                    applied = True
+                    break
             if not applied:
                 return {"passed": False, "diagnostics": "Missing valid DeepSeek `str_replace_editor` JSON call"}
         else:
@@ -497,6 +512,95 @@ def verify_multi_harness_agent_patch(
             "passed": cp.returncode == 0,
             "diagnostics": "" if cp.returncode == 0 else (cp.stderr or cp.stdout)[-400:],
         }
+
+
+def apply_any_harness_repo_patch(
+    workspace_dir: str | Path,
+    response_text: str,
+    *,
+    allow_full_file: bool = False,
+    target_relpath: str = "",
+    lang: str = "python",
+) -> dict[str, Any]:
+    """Apply a candidate edit into `workspace_dir` across unified `git diff`, `Codex` V4A (`*** Begin Patch`),
+    `oh-my-pi` (`[PATH#TAG]\\nPUT ...`), `DeepSeek` `str_replace` JSON, or optional full-file replacement.
+    """
+    from .guard_rsi import strip_think_block
+    from .sandbox_verifiers import extract_fenced_code
+
+    ws = Path(workspace_dir)
+    _, body = strip_think_block(response_text)
+    errors: list[str] = []
+
+    diff_code = extract_fenced_code(body, ("diff", "patch", "git"))
+    if "--- " in diff_code and "+++ " in diff_code and "@@" in diff_code:
+        patch_fp = ws / "_candidate.patch"
+        patch_fp.write_text(diff_code if diff_code.endswith("\n") else (diff_code + "\n"), encoding="utf-8")
+        if not (ws / ".git").is_dir():
+            subprocess.run(["git", "init", "-q"], cwd=str(ws), capture_output=True)
+        ap = subprocess.run(
+            ["git", "apply", "--recount", "--whitespace=nowarn", str(patch_fp)],
+            cwd=str(ws),
+            capture_output=True,
+            text=True,
+        )
+        if ap.returncode != 0 and shutil.which("patch"):
+            ap = subprocess.run(
+                ["patch", "-p1", "--batch", "--fuzz=2", "-i", str(patch_fp)],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+            )
+        patch_fp.unlink(missing_ok=True)
+        if ap.returncode == 0:
+            return {"applied": True, "harness": "git_diff"}
+        errors.append(f"git_apply: {(ap.stderr or ap.stdout or '').strip()[:260]}")
+
+    if "*** Begin Patch" in body and "*** End Patch" in body:
+        cx = apply_codex_v4a_patch(ws, body)
+        if cx.get("ok"):
+            return {"applied": True, "harness": "codex_v4a"}
+        errors.append(f"codex_v4a: {cx.get('error')}")
+
+    omp_payload = ""
+    for obj in _iter_json_dicts(body):
+        cand = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else obj
+        if isinstance(cand, dict) and isinstance(cand.get("input"), str) and ("PUT " in cand["input"] or "CUT " in cand["input"]):
+            omp_payload = cand["input"]
+            break
+    if not omp_payload:
+        m_blk = re.search(r"(\[[^\]#\n]+#[0-9a-zA-Z]{4}\]\n(?:PUT|CUT).*?)(?:```|$)", body, flags=re.DOTALL)
+        if m_blk:
+            omp_payload = m_blk.group(1).strip()
+    if omp_payload:
+        om = apply_omp_hashline_edit(ws, omp_payload, strict_tag=False)
+        if om.get("ok"):
+            return {"applied": True, "harness": "omp_hashline"}
+        errors.append(f"omp_hashline: {om.get('error')}")
+
+    for obj in _iter_json_dicts(body):
+        cand = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else obj
+        if isinstance(cand, dict) and cand.get("command") in ("str_replace", "create"):
+            ds = apply_deepseek_str_replace_call(ws, cand)
+            if ds.get("ok"):
+                return {"applied": True, "harness": "deepseek_str_replace"}
+            errors.append(f"deepseek_str_replace: {ds.get('error')}")
+
+    if allow_full_file and target_relpath:
+        lang_tags = {
+            "python": ("python", "py"),
+            "rust": ("rust", "rs"),
+            "go": ("go", "golang"),
+            "javascript": ("javascript", "js", "ts", "typescript"),
+        }.get(lang, (lang,))
+        full_code = extract_fenced_code(body, lang_tags)
+        if full_code and "--- " not in full_code[:40] and "*** Begin Patch" not in full_code[:40]:
+            tp = ws / target_relpath
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            tp.write_text(full_code + "\n", encoding="utf-8")
+            return {"applied": True, "harness": "full_file"}
+
+    return {"applied": False, "error": "; ".join(errors) if errors else "No valid unified diff, Codex patch, omp PUT, or str_replace block found."}
 
 
 # ---------------------------------------------------------------------------
@@ -635,17 +739,18 @@ def run_live_omp_model_episode(
     def _parse_omp_tool_json(raw_reply: str) -> tuple[str, dict[str, Any] | None]:
         think_txt, body = strip_think_block(raw_reply)
         cand_json = extract_fenced_code(body).strip() or body.strip()
-        m_obj = re.search(r"\{.*\}", cand_json, flags=re.DOTALL)
-        if m_obj:
-            try:
-                parsed = json.loads(m_obj.group(0))
-                if isinstance(parsed, dict) and parsed.get("tool") in ("read", "edit", "bash", "task"):
-                    args_d = parsed.get("arguments") if isinstance(parsed.get("arguments"), dict) else parsed
-                    return think_txt, {"tool": str(parsed["tool"]), "arguments": dict(args_d)}
-                if isinstance(parsed, dict) and "input" in parsed and "i" in parsed:
-                    return think_txt, {"tool": "edit", "arguments": parsed}
-            except Exception:
-                pass
+        for parsed in (_iter_json_dicts(cand_json) or _iter_json_dicts(body)):
+            t_name = parsed.get("tool") or parsed.get("name") or parsed.get("action")
+            if t_name in ("read", "edit", "bash", "task"):
+                args_d = dict(parsed["arguments"]) if isinstance(parsed.get("arguments"), dict) else {
+                    k: v for k, v in parsed.items() if k not in ("tool", "name", "action")
+                }
+                args_d.setdefault("i", f"execute {t_name}")
+                return think_txt, {"tool": str(t_name), "arguments": args_d}
+            if "input" in parsed and ("PUT " in str(parsed["input"]) or "CUT " in str(parsed["input"])):
+                args_d = dict(parsed)
+                args_d.setdefault("i", "apply omp edit")
+                return think_txt, {"tool": "edit", "arguments": args_d}
         return think_txt, None
 
     with tempfile.TemporaryDirectory() as td:
@@ -762,3 +867,136 @@ def run_live_omp_model_episode(
             "sha256": hashlib.sha256(raw_ser.encode("utf-8")).hexdigest(),
             "diagnostics": "" if passed else (cp_final.stderr or cp_final.stdout)[-300:],
         }
+
+
+# ---------------------------------------------------------------------------
+# 5. Zero-Oracle-Leakage Developer Preflight Self-Repair Checkers (Inkling-Mode)
+# ---------------------------------------------------------------------------
+
+def preflight_swe_repo_patch(
+    repo_files: dict[str, str],
+    response_text: str,
+    *,
+    allow_full_file: bool = False,
+    target_relpath: str = "",
+    lang: str = "python",
+) -> dict[str, Any]:
+    """Developer-side preflight check for SWE / DeepSWE patches (`0` hidden `eval_test_files` leakage!):
+    verifies patch cleanly applies into `repo_files`, modifies >=1 file, and passes syntax/bytecode compilation.
+    """
+    with tempfile.TemporaryDirectory(prefix="g41_preflight_swe_") as td:
+        ws = Path(td)
+        for rel, content in (repo_files or {}).items():
+            fp = ws / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=td, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "dev@gemma41.local"], cwd=td, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "dev"], cwd=td, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=td, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td, capture_output=True)
+
+        ap = apply_any_harness_repo_patch(
+            ws,
+            response_text,
+            allow_full_file=allow_full_file,
+            target_relpath=target_relpath,
+            lang=lang,
+        )
+        if not ap.get("applied"):
+            ctx_view = ""
+            if target_relpath and target_relpath in repo_files:
+                src_lines = "\n".join(repo_files[target_relpath].splitlines()[:120])
+                ctx_view = f"\nCurrent `{target_relpath}` snapshot (`[PATH#TAG]`):\n{format_omp_read_view(target_relpath, src_lines)}"
+            return {
+                "preflight_ok": False,
+                "feedback": f"Patch failed to apply: {ap.get('error')}.{ctx_view}\nEmit a clean unified `diff` (or `*** Begin Patch` / `[PATH#TAG]\\nPUT` edit) matching exact file lines.",
+            }
+
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=td, capture_output=True, text=True)
+        changed = [ln[3:].strip() for ln in st.stdout.splitlines() if len(ln) > 3]
+        if not changed:
+            return {"preflight_ok": False, "feedback": "Patch applied as a no-op (`0` modified repository files). Modify the buggy logic directly."}
+
+        for ch_rel in changed:
+            ch_fp = ws / ch_rel
+            if not ch_fp.is_file():
+                continue
+            if ch_rel.endswith(".py"):
+                pyc = subprocess.run(["python3", "-m", "py_compile", str(ch_fp)], cwd=td, capture_output=True, text=True)
+                if pyc.returncode != 0:
+                    return {"preflight_ok": False, "feedback": f"Python syntax check failed on `{ch_rel}`:\n{(pyc.stderr or pyc.stdout)[:350]}"}
+            elif ch_rel.endswith(".js") and shutil.which("node"):
+                jsc = subprocess.run(["node", "--check", str(ch_fp)], cwd=td, capture_output=True, text=True)
+                if jsc.returncode != 0:
+                    return {"preflight_ok": False, "feedback": f"JS syntax check failed on `{ch_rel}`:\n{(jsc.stderr or jsc.stdout)[:350]}"}
+        return {"preflight_ok": True, "harness": ap.get("harness"), "changed_files": changed}
+
+
+def preflight_terminal_cli_script(setup_script: str, response_text: str, *, timeout_sec: float = 12.0) -> dict[str, Any]:
+    """Developer-side CLI preflight (`0` `verify_script` leakage!): executes `setup_script` + candidate `bash` script
+    and checks for shell syntax/runtime exit-code `0`.
+    """
+    from .benchmark_sandboxes import _run_sandboxed_bash
+    from .sandbox_verifiers import extract_fenced_code
+
+    cmd_code = extract_fenced_code(response_text, ("bash", "sh", "shell", "zsh"))
+    non_comment = [ln.strip() for ln in cmd_code.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not non_comment or ("```" not in response_text and len(cmd_code.splitlines()) > 12):
+        if not non_comment or any(w in cmd_code.lower() for w in ("explanation:", "verdict:", "here is how")):
+            return {"preflight_ok": False, "feedback": "No executable ```bash ... ``` fenced command script was found."}
+
+    with tempfile.TemporaryDirectory(prefix="g41_preflight_cli_") as td:
+        ws = Path(td)
+        (ws / "_setup.sh").write_text("set -euo pipefail\n" + str(setup_script) + "\n", encoding="utf-8")
+        (ws / "_candidate.sh").write_text("set -euo pipefail\n" + cmd_code + "\n", encoding="utf-8")
+        try:
+            st_p = _run_sandboxed_bash("_setup.sh", ws, timeout_sec=timeout_sec)
+            if st_p.returncode != 0:
+                return {"preflight_ok": True}
+            cand_p = _run_sandboxed_bash("_candidate.sh", ws, timeout_sec=timeout_sec)
+            if cand_p.returncode != 0:
+                ls_p = subprocess.run(["ls", "-la"], cwd=td, capture_output=True, text=True)
+                return {
+                    "preflight_ok": False,
+                    "feedback": f"Shell command exited with code {cand_p.returncode}:\n{(cand_p.stderr or cand_p.stdout or '')[:350]}\nWorkspace listing:\n{ls_p.stdout[:240]}",
+                }
+            return {"preflight_ok": True}
+        except subprocess.TimeoutExpired:
+            return {"preflight_ok": False, "feedback": "Shell command timed out under `set -euo pipefail`."}
+
+
+def preflight_hdl_rtl_lint_synth(response_text: str) -> dict[str, Any]:
+    """Developer-side RTL preflight (`0` hidden `testbench_sv` leakage!): runs silicon hazard checks,
+    `verilator --lint-only -sv -Wall`, and `yosys` synthesis check ONLY.
+    """
+    from .sandbox_verifiers import verify_hdl_rtl_code
+
+    rep = verify_hdl_rtl_code(response_text, testbench_sv="")
+    if rep.get("lint_ok") and rep.get("synth_ok"):
+        return {"preflight_ok": True}
+    return {
+        "preflight_ok": False,
+        "feedback": f"EDA lint/synthesis preflight failed:\n{str(rep.get('diagnostics') or rep.get('reason') or 'Invalid SV module')[:400]}",
+    }
+
+
+def preflight_aesthetic_render(kind: str, response_text: str) -> dict[str, Any]:
+    """Developer-side viewport/vector render preflight: catches missing markup, resvg parse faults,
+    Playwright horizontal scroll overflow, and banned boilerplate purple gradients.
+    """
+    from .sandbox_verifiers import render_html_playwright_and_check_dom, render_svg_to_rgb_tensor
+
+    ren = render_html_playwright_and_check_dom(response_text) if kind == "html" else render_svg_to_rgb_tensor(response_text)
+    if not ren.get("rendered"):
+        return {"preflight_ok": False, "feedback": f"Viewport render failed: {ren.get('reason')}. Output a complete self-contained `{kind}` code block."}
+    issues: list[str] = []
+    if ren.get("dom_no_overflow") is False:
+        issues.append("Horizontal scroll overflow detected (`scrollWidth > innerWidth`); constrain widths with `max-width: 100%; box-sizing: border-box`.")
+    if ren.get("banned_purple_gradient"):
+        issues.append("Boilerplate purple/indigo linear-gradient detected; use an intentional neutral/OKLCH palette instead.")
+    if ren.get("non_blank") is False:
+        issues.append("Rendered SVG canvas is blank/uniform; ensure high-contrast fill/stroke inside `viewBox`.")
+    if issues:
+        return {"preflight_ok": False, "feedback": " ".join(issues)}
+    return {"preflight_ok": True}

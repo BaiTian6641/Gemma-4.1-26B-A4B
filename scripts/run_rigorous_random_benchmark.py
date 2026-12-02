@@ -45,45 +45,72 @@ def _render_markdown_comparison(payload: dict[str, Any]) -> str:
     base = payload["baseline_nvfp4"]
     stand = payload["gemma41_standalone"]
     guard = payload.get("gemma41_with_guard")
+    agentic = payload.get("gemma41_agentic_guard")
+
+    has_ag = agentic is not None
+    hdr = (
+        "| Benchmark Track | `N` | Base `Gemma-4-26B-A4B-NVFP4` | `Gemma-4.1` (Standalone) | `Gemma-4.1` (+ GUARD) | `Gemma-4.1` (+ Agentic) | Net Lift |"
+        if has_ag
+        else "| Benchmark Track | `N` | Base `Gemma-4-26B-A4B-NVFP4` | `Gemma-4.1` (Standalone) | `Gemma-4.1` (+ GUARD) | Net Lift |"
+    )
+    sep = (
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"
+        if has_ag
+        else "| :--- | ---: | ---: | ---: | ---: | ---: |"
+    )
 
     lines = [
         f"# Gemma 4.1 26B-A4B NVFP4 — Rigorous Seeded-Random Benchmark Report (`{payload['campaign_tag']}`)",
         "",
         f"- **Random Seed**: `{payload['sample_seed']}` (repo/category-stratified draw without replacement)",
-        f"- **Target Items / Track**: `{payload['items_per_track']}` (`{stand.get('total_8track_items_evaluated', 0)}` 8-track items + `{stand['world_knowledge_2026_audit']['evaluated']}` 2026 World Knowledge + `8` 5-Axis Conversational Feel turns per model)",
+        f"- **Target Items / Track**: `{payload['items_per_track']}` (`{stand.get('total_8track_items_evaluated', 0)}` 8-track items + `{stand['world_knowledge_2026_audit']['evaluated']}` 2026 World Knowledge + `12` 8-Axis Conversational Feel turns per model)",
         f"- **KV-Cache & Decode Regime**: `{stand.get('kv_cache_mode')}` (62 GiB System DDR5 KV offload + Two-Phase `s1` `<think>` budget forcing)",
         "",
-        "| Benchmark Track | `N` | Base `Gemma-4-26B-A4B-NVFP4` | `Gemma-4.1` (Standalone) | `Gemma-4.1` (+ GUARD) | Net Lift |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        hdr,
+        sep,
     ]
     for t_key in base["tracks"]:
         b_v = _extract_track_primary(base["tracks"][t_key]) * 100.0
         s_v = _extract_track_primary(stand["tracks"][t_key]) * 100.0
         n_cnt = stand["tracks"][t_key].get("evaluated", 0)
+        cands = [s_v]
         if guard is not None and t_key in guard["tracks"]:
             g_v = _extract_track_primary(guard["tracks"][t_key]) * 100.0
-            best_v = max(s_v, g_v)
+            cands.append(g_v)
             g_str = f"`{g_v:.2f}%`"
         else:
-            best_v = s_v
             g_str = "—"
+        if has_ag and t_key in agentic["tracks"]:
+            a_v = _extract_track_primary(agentic["tracks"][t_key]) * 100.0
+            cands.append(a_v)
+            a_str = f"`{a_v:.2f}%`"
+        else:
+            a_str = "—"
+        best_v = max(cands)
         delta = best_v - b_v
         sign = "+" if delta >= 0 else ""
-        lines.append(f"| `{t_key}` | {n_cnt} | `{b_v:.2f}%` | `{s_v:.2f}%` | {g_str} | **`{sign}{delta:.2f}%`** |")
+        if has_ag:
+            lines.append(f"| `{t_key}` | {n_cnt} | `{b_v:.2f}%` | `{s_v:.2f}%` | {g_str} | {a_str} | **`{sign}{delta:.2f}%`** |")
+        else:
+            lines.append(f"| `{t_key}` | {n_cnt} | `{b_v:.2f}%` | `{s_v:.2f}%` | {g_str} | **`{sign}{delta:.2f}%`** |")
 
     b_mac = float(base["macro_8track_score"]) * 100.0
     s_mac = float(stand["macro_8track_score"]) * 100.0
     g_mac = float(guard["macro_8track_score"]) * 100.0 if guard is not None else None
-    best_mac = max(s_mac, g_mac) if g_mac is not None else s_mac
+    a_mac = float(agentic["macro_8track_score"]) * 100.0 if has_ag else None
+    mac_cands = [x for x in (s_mac, g_mac, a_mac) if x is not None]
+    best_mac = max(mac_cands)
     d_mac = best_mac - b_mac
     b_wk = base["world_knowledge_2026_audit"]["accuracy"] * 100.0
     s_wk = stand["world_knowledge_2026_audit"]["accuracy"] * 100.0
     g_wk_str = f"`{guard['world_knowledge_2026_audit']['accuracy']*100:.2f}%`" if guard is not None else "—"
+    a_wk_str = f"`{agentic['world_knowledge_2026_audit']['accuracy']*100:.2f}%`" if has_ag else "—"
     d_wk = s_wk - b_wk
 
     b_fl = base["conversational_feel_5axis"]["composite_feel_score"] * 100.0
     s_fl = stand["conversational_feel_5axis"]["composite_feel_score"] * 100.0
     g_fl_str = f"`{guard['conversational_feel_5axis']['composite_feel_score']*100:.2f}%`" if guard is not None else "—"
+    a_fl_str = f"`{agentic['conversational_feel_5axis']['composite_feel_score']*100:.2f}%`" if has_ag else "—"
     d_fl = s_fl - b_fl
 
     b_hfe = base.get("hfe_reliability_floor_audit") or {}
@@ -101,16 +128,28 @@ def _render_markdown_comparison(payload: dict[str, Any]) -> str:
     d_f4 = (max(s_f4, g_f4) if g_f4 is not None else s_f4) - b_f4
     g_f4_str = f"`{g_f4:.2f}%`" if g_f4 is not None else "—"
 
-    lines.extend(
-        [
-            f"| **8-Track Macro Average** | **{stand.get('total_8track_items_evaluated', 0)}** | **`{b_mac:.2f}%`** | **`{s_mac:.2f}%`** | **{f'`{g_mac:.2f}%`' if g_mac is not None else '—'}** | **`{'+' if d_mac >= 0 else ''}{d_mac:.2f}%`** |",
-            f"| `world_knowledge_2026_audit` | {stand['world_knowledge_2026_audit']['evaluated']} | `{b_wk:.2f}%` | `{s_wk:.2f}%` | {g_wk_str} | `{'+' if d_wk >= 0 else ''}{d_wk:.2f}%` |",
-            f"| `hfe_pass_at_1` (`768` rollouts) | {s_hfe.get('total_rollouts_evaluated', 0)} | `{b_p1:.2f}%` | `{s_p1:.2f}%` | {g_p1_str} | `{'+' if d_p1 >= 0 else ''}{d_p1:.2f}%` |",
-            f"| **`hfe_family_pass_4` (`16/16` floor)** | **{s_hfe.get('families_evaluated', 0)}** | **`{b_f4:.2f}%`** | **`{s_f4:.2f}%`** | **{g_f4_str}** | **`{'+' if d_f4 >= 0 else ''}{d_f4:.2f}%`** |",
-            f"| `conversational_feel_5axis` | 8 | `{b_fl:.2f}%` | `{s_fl:.2f}%` | {g_fl_str} | `{'+' if d_fl >= 0 else ''}{d_fl:.2f}%` |",
-            "",
-        ]
-    )
+    if has_ag:
+        lines.extend(
+            [
+                f"| **8-Track Macro Average** | **{stand.get('total_8track_items_evaluated', 0)}** | **`{b_mac:.2f}%`** | **`{s_mac:.2f}%`** | **{f'`{g_mac:.2f}%`' if g_mac is not None else '—'}** | **`{a_mac:.2f}%`** | **`{'+' if d_mac >= 0 else ''}{d_mac:.2f}%`** |",
+                f"| `world_knowledge_2026_audit` | {stand['world_knowledge_2026_audit']['evaluated']} | `{b_wk:.2f}%` | `{s_wk:.2f}%` | {g_wk_str} | {a_wk_str} | `{'+' if d_wk >= 0 else ''}{d_wk:.2f}%` |",
+                f"| `hfe_pass_at_1` (`768` rollouts) | {s_hfe.get('total_rollouts_evaluated', 0)} | `{b_p1:.2f}%` | `{s_p1:.2f}%` | {g_p1_str} | `{s_p1:.2f}%` | `{'+' if d_p1 >= 0 else ''}{d_p1:.2f}%` |",
+                f"| **`hfe_family_pass_4` (`16/16` floor)** | **{s_hfe.get('families_evaluated', 0)}** | **`{b_f4:.2f}%`** | **`{s_f4:.2f}%`** | **{g_f4_str}** | **`{s_f4:.2f}%`** | **`{'+' if d_f4 >= 0 else ''}{d_f4:.2f}%`** |",
+                f"| `conversational_feel_8axis` | 12 | `{b_fl:.2f}%` | `{s_fl:.2f}%` | {g_fl_str} | {a_fl_str} | `{'+' if d_fl >= 0 else ''}{d_fl:.2f}%` |",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"| **8-Track Macro Average** | **{stand.get('total_8track_items_evaluated', 0)}** | **`{b_mac:.2f}%`** | **`{s_mac:.2f}%`** | **{f'`{g_mac:.2f}%`' if g_mac is not None else '—'}** | **`{'+' if d_mac >= 0 else ''}{d_mac:.2f}%`** |",
+                f"| `world_knowledge_2026_audit` | {stand['world_knowledge_2026_audit']['evaluated']} | `{b_wk:.2f}%` | `{s_wk:.2f}%` | {g_wk_str} | `{'+' if d_wk >= 0 else ''}{d_wk:.2f}%` |",
+                f"| `hfe_pass_at_1` (`768` rollouts) | {s_hfe.get('total_rollouts_evaluated', 0)} | `{b_p1:.2f}%` | `{s_p1:.2f}%` | {g_p1_str} | `{'+' if d_p1 >= 0 else ''}{d_p1:.2f}%` |",
+                f"| **`hfe_family_pass_4` (`16/16` floor)** | **{s_hfe.get('families_evaluated', 0)}** | **`{b_f4:.2f}%`** | **`{s_f4:.2f}%`** | **{g_f4_str}** | **`{'+' if d_f4 >= 0 else ''}{d_f4:.2f}%`** |",
+                f"| `conversational_feel_8axis` | 12 | `{b_fl:.2f}%` | `{s_fl:.2f}%` | {g_fl_str} | `{'+' if d_fl >= 0 else ''}{d_fl:.2f}%` |",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -124,6 +163,12 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=41026)
     ap.add_argument("--base-only", action="store_true", help="Pre-compute official base NVFP4 Gate-3 n>=50/96 scorecard only")
     ap.add_argument("--skip-guard", action="store_true")
+    ap.add_argument(
+        "--agentic-max-turns",
+        type=int,
+        default=3,
+        help="Run Inkling-2-Mini-style zero-leakage developer preflight self-repair pass when > 1 (set 1 to disable)",
+    )
     ap.add_argument("--allow-stdin-token", action="store_true")
     args = ap.parse_args()
 
@@ -192,6 +237,7 @@ def main() -> None:
         )
 
         guard_eval = None
+        domain_prompt_map: dict[str, str] = {}
         guard_state_path = reports_dir / f"GUARD_STATE_{args.campaign_tag}.json"
         if not args.skip_guard and guard_state_path.is_file():
             g_data = json.loads(guard_state_path.read_text(encoding="utf-8"))
@@ -213,7 +259,25 @@ def main() -> None:
                     b50_bridge=b50,
                     enforce_gate3_contract=(args.items_per_track >= 50),
                     partial_cache_path=reports_dir / f"RIGOROUS_N{args.items_per_track}_SEED{args.seed}_{args.campaign_tag}_GUARD.partial.json",
+                    precomputed_hfe=stand_eval.get("hfe_reliability_floor_audit"),
                 )
+
+        agentic_eval = None
+        if args.agentic_max_turns > 1:
+            agentic_eval = evaluate_8track_frontier_and_feel(
+                bundle,
+                stage_label=f"rigorous_{args.campaign_tag}_agentic_t{args.agentic_max_turns}_n{args.items_per_track}",
+                domain_harness_map=(domain_prompt_map or None),
+                items_per_track=args.items_per_track,
+                sample_seed=args.seed,
+                eval_batch_size=args.batch_size,
+                hf_token=hf_token,
+                b50_bridge=b50,
+                enforce_gate3_contract=(args.items_per_track >= 50),
+                partial_cache_path=reports_dir / f"RIGOROUS_N{args.items_per_track}_SEED{args.seed}_{args.campaign_tag}_AGENTIC.partial.json",
+                agentic_max_turns=args.agentic_max_turns,
+                precomputed_hfe=stand_eval.get("hfe_reliability_floor_audit"),
+            )
 
         payload = {
             "campaign_tag": args.campaign_tag,
@@ -221,9 +285,11 @@ def main() -> None:
             "sample_seed": args.seed,
             "items_per_track": args.items_per_track,
             "batch_size": args.batch_size,
+            "agentic_max_turns": args.agentic_max_turns,
             "baseline_nvfp4": base_eval,
             "gemma41_standalone": stand_eval,
             "gemma41_with_guard": guard_eval,
+            "gemma41_agentic_guard": agentic_eval,
         }
         out_json = reports_dir / f"RIGOROUS_RANDOM_SCORECARD_{args.campaign_tag}.json"
         out_md = reports_dir / f"RIGOROUS_RANDOM_SCORECARD_{args.campaign_tag}.md"
@@ -236,6 +302,7 @@ def main() -> None:
             base_macro=base_eval["macro_8track_score"],
             standalone_macro=stand_eval["macro_8track_score"],
             guard_macro=(guard_eval["macro_8track_score"] if guard_eval else None),
+            agentic_macro=(agentic_eval["macro_8track_score"] if agentic_eval else None),
         )
     finally:
         if b50 is not None:

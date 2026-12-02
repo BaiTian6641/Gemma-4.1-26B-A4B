@@ -303,3 +303,73 @@ def test_gate3_3_full_n96_per_track_wilson_ci_and_real_sandbox_scorecard() -> No
         f"tbench_real_50pct_acc={report['tracks']['1_terminal_bench_4_1']['accuracy']:.4f} | "
         f"hfe_rollouts_per_fam={audit['hfe_rollouts_per_family']}"
     )
+
+
+def test_gate3_4_multi_harness_patch_and_zero_leak_agentic_preflight_repair() -> None:
+    """Verify:
+    1. `execute_swe_repo_patch_task` accepts `Codex` V4A (`*** Begin Patch`), `oh-my-pi` (`[PATH#TAG]\\nPUT`),
+       and `DeepSeek` `str_replace` JSON edits (including nested `{}` braces) while STILL scoring `0.0` on bluffs!
+    2. `_run_batched_agentic_preflight_loop` repairs broken patches/scripts via developer-only preflight
+       (`0` exposure of `eval_test_files`, `verify_script`, or `testbench_sv`!).
+    """
+    from gemma41.multi_harness_agent_env import _iter_json_dicts, preflight_swe_repo_patch
+
+    qs_task = next(t for t in build_swebench_verified_exec_pool(min_items=100, seed=41026) if t["id"].startswith("sweb_v_qs_"))
+    qs_rel = qs_task["target_relpath"]
+
+    # 1. Codex V4A patch solving `sweb_v_qs_*`
+    codex_patch = (
+        f"<think>Apply Codex V4A patch on {qs_rel}.</think>\n"
+        f"*** Begin Patch\n*** Update File: {qs_rel}\n@@\n"
+        f"     for k, v in params.items():\n"
+        f"+        if v is None:\n+            continue\n"
+        f"         if isinstance(v, (list, tuple)):\n"
+        f"-            parts.append(encode_pair(k, ','.join(str(x) for x in v)))\n"
+        f"+            for x in v:\n+                if x is not None:\n+                    parts.append(encode_pair(k, x))\n"
+        f"         else:\n*** End Patch\n"
+    )
+    assert execute_swe_repo_patch_task(qs_task, codex_patch)["passed"] is True
+
+    # 2. DeepSeek `str_replace` JSON containing `{}` braces inside Python code (`dict[str, object]`)
+    import json as _json
+
+    ds_call = {
+        "command": "str_replace",
+        "path": qs_rel,
+        "old_str": "def build_query(params: dict[str, object]) -> str:\n    parts: list[str] = []\n    for k, v in params.items():\n        if isinstance(v, (list, tuple)):\n            parts.append(encode_pair(k, ','.join(str(x) for x in v)))",
+        "new_str": "def build_query(params: dict[str, object]) -> str:\n    parts: list[str] = []\n    for k, v in params.items():\n        if v is None:\n            continue\n        if isinstance(v, (list, tuple)):\n            for x in v:\n                if x is not None:\n                    parts.append(encode_pair(k, x))",
+    }
+    ds_reply = f"<think>Fix with str_replace even when dict braces {{}} appear.</think>\n```json\n{_json.dumps(ds_call)}\n```\nDone {{ok}}."
+    assert len(_iter_json_dicts(ds_reply)) == 1
+    assert execute_swe_repo_patch_task(qs_task, ds_reply)["passed"] is True
+
+    # 3. Verify zero-oracle-leakage preflight catches broken context & never leaks `eval_test_files`
+    broken_diff = f"```diff\n--- a/{qs_rel}\n+++ b/{qs_rel}\n@@ -1,3 +1,3 @@\n-nonexistent_line_xyz()\n+fixed()\n```"
+    pf = preflight_swe_repo_patch(qs_task["repo_files"], broken_diff, allow_full_file=False, target_relpath=qs_rel)
+    assert pf["preflight_ok"] is False
+    for eval_t_path, eval_t_src in qs_task["eval_test_files"].items():
+        assert eval_t_path not in pf["feedback"] and eval_t_src[:40] not in pf["feedback"]
+
+    # 4. Verify `_run_batched_agentic_preflight_loop` repairs ONLY failing item in Turn 2
+    batch_calls: list[list[str]] = []
+
+    def _mock_repair_gen(_b: Any, prompts: list[str], **_kw: Any) -> list[str]:
+        batch_calls.append(prompts)
+        assert all("[AGENTIC_WORKSPACE_PREFLIGHT_FEEDBACK]" in p for p in prompts)
+        return [codex_patch for _ in prompts]
+
+    with patch.object(fe_mod, "generate_gemma4_replies_batched", side_effect=_mock_repair_gen):
+        repaired_outs, n_repairs = fe_mod._run_batched_agentic_preflight_loop(
+            object(),
+            [qs_task["prompt"], qs_task["prompt"]],
+            [codex_patch, broken_diff],  # item 0 already preflight-clean -> ONLY item 1 should be re-queried!
+            lambda _idx, ans: preflight_swe_repo_patch(qs_task["repo_files"], ans, allow_full_file=False, target_relpath=qs_rel),
+            max_turns=3,
+            system_harness="",
+            max_new_tokens=512,
+            guaranteed_answer_tokens=256,
+            batch_size=4,
+        )
+    assert n_repairs == 1 and len(batch_calls) == 1 and len(batch_calls[0]) == 1
+    assert all(execute_swe_repo_patch_task(qs_task, r)["passed"] for r in repaired_outs)
+    print("[Gate3-4 PASS] codex_v4a=True | deepseek_nested_braces=True | zero_oracle_leak_preflight_repair=True")

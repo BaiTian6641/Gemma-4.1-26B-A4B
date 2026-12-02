@@ -388,43 +388,17 @@ def verify_deepswe_patch_or_code(
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(content, encoding="utf-8")
 
-        applied = False
-        if has_unified_diff and repo_files:
-            patch_path = root / "candidate.patch"
-            patch_txt = diff_code if diff_code.endswith("\n") else (diff_code + "\n")
-            patch_path.write_text(patch_txt, encoding="utf-8")
-            subprocess.run(["git", "init", "-q"], cwd=td, capture_output=True)
-            ap = subprocess.run(
-                ["git", "apply", "--recount", "--whitespace=nowarn", str(patch_path)],
-                cwd=td,
-                capture_output=True,
-                text=True,
-            )
-            if ap.returncode != 0 and _shutil.which("patch"):
-                ap = subprocess.run(
-                    ["patch", "-p1", "--batch", "--fuzz=2", "-i", str(patch_path)],
-                    cwd=td,
-                    capture_output=True,
-                    text=True,
-                )
-            applied = ap.returncode == 0
+        from .multi_harness_agent_env import apply_any_harness_repo_patch
 
-        if not applied:
-            lang_tags = {
-                "python": ("python", "py"),
-                "rust": ("rust", "rs"),
-                "go": ("go", "golang"),
-                "javascript": ("javascript", "js", "ts", "typescript"),
-            }.get(lang, (lang,))
-            full_code = extract_fenced_code(body, lang_tags)
-            if full_code and "--- " not in full_code[:40]:
-                tp = root / target_relpath
-                tp.parent.mkdir(parents=True, exist_ok=True)
-                tp.write_text(full_code + "\n", encoding="utf-8")
-                applied = True
-
-        if not applied:
-            return {"passed": False, "patch_applied": False, "reason": "patch_or_code_extract_failed"}
+        ap_res = apply_any_harness_repo_patch(
+            root,
+            response_text,
+            allow_full_file=True,
+            target_relpath=target_relpath,
+            lang=lang,
+        )
+        if not ap_res.get("applied"):
+            return {"passed": False, "patch_applied": False, "reason": str(ap_res.get("error") or "patch_or_code_extract_failed")}
 
         cmd = list(test_cmd or ["python3", "-B", target_relpath])
         if not _shutil.which(cmd[0]):

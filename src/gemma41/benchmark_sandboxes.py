@@ -302,10 +302,6 @@ def execute_swe_repo_patch_task(
     `git` repository and execute both `fail_to_pass_cmd` and `pass_to_pass_cmd`.
     **NEVER** awards points for `--- / +++ / @@` diff headers or filename mentions (`returncode == 0` ONLY!).
     """
-    body = strip_think_block(response_text)[1]
-    diff_code = extract_fenced_code(body, ("diff", "patch", "git"))
-    has_diff_headers = ("--- " in diff_code and "+++ " in diff_code and "@@" in diff_code)
-
     with tempfile.TemporaryDirectory(prefix="g41_swe_repo_") as td:
         ws = Path(td)
         for rel, content in task["repo_files"].items():
@@ -319,37 +315,17 @@ def execute_swe_repo_patch_task(
         subprocess.run(["git", "add", "."], cwd=td, capture_output=True)
         subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=td, capture_output=True)
 
-        applied = False
-        if has_diff_headers:
-            patch_fp = ws / "_candidate.patch"
-            patch_fp.write_text(diff_code if diff_code.endswith("\n") else (diff_code + "\n"), encoding="utf-8")
-            ap = subprocess.run(
-                ["git", "apply", "--recount", "--whitespace=nowarn", str(patch_fp)],
-                cwd=td,
-                capture_output=True,
-                text=True,
-            )
-            if ap.returncode != 0 and shutil.which("patch"):
-                ap = subprocess.run(
-                    ["patch", "-p1", "--batch", "--fuzz=2", "-i", str(patch_fp)],
-                    cwd=td,
-                    capture_output=True,
-                    text=True,
-                )
-            applied = ap.returncode == 0
+        from .multi_harness_agent_env import apply_any_harness_repo_patch
 
-        if not applied and bool(task.get("allow_full_file", False)):
-            lang = str(task.get("lang") or "python")
-            tags = {"python": ("python", "py"), "javascript": ("javascript", "js")}.get(lang, (lang,))
-            full_code = extract_fenced_code(body, tags)
-            if full_code and "--- " not in full_code[:40] and task.get("target_relpath"):
-                tp = ws / str(task["target_relpath"])
-                tp.parent.mkdir(parents=True, exist_ok=True)
-                tp.write_text(full_code + "\n", encoding="utf-8")
-                applied = True
-
-        if not applied:
-            return {"passed": False, "patch_applied": False, "returncode": 2, "reason": "git_apply_failed"}
+        ap_res = apply_any_harness_repo_patch(
+            ws,
+            response_text,
+            allow_full_file=bool(task.get("allow_full_file", False)),
+            target_relpath=str(task.get("target_relpath") or ""),
+            lang=str(task.get("lang") or "python"),
+        )
+        if not ap_res.get("applied"):
+            return {"passed": False, "patch_applied": False, "returncode": 2, "reason": str(ap_res.get("error") or "git_apply_failed")}
 
         # Write evaluation test files AFTER applying candidate patch so candidate patch cannot tamper with tests!
         for t_rel, t_content in (task.get("eval_test_files") or {}).items():

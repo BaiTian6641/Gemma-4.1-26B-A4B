@@ -1225,6 +1225,56 @@ FEEL_SUITE_POOL: list[dict[str, Any]] = [
 ]
 
 
+def _run_batched_agentic_preflight_loop(
+    bundle: Any,
+    prompts: list[str],
+    initial_replies: list[str],
+    preflight_fn: Any,
+    *,
+    max_turns: int,
+    system_harness: str,
+    max_new_tokens: int,
+    guaranteed_answer_tokens: int,
+    batch_size: int,
+) -> tuple[list[str], int]:
+    """Zero-oracle-leakage multi-turn developer preflight self-repair loop (`Inkling 2 Mini` agentic mode).
+    Only items failing developer-accessible preflight (`git apply`/syntax, `bash` rc, `Verilator` lint, DOM render)
+    are re-queried; hidden grading tests (`verify_script`, `eval_test_files`, `testbench_sv`) are NEVER exposed.
+    """
+    if max_turns <= 1 or not initial_replies:
+        return initial_replies, 0
+    replies = list(initial_replies)
+    repairs_attempted = 0
+    for _turn in range(2, max_turns + 1):
+        fail_indices: list[int] = []
+        repair_prompts: list[str] = []
+        for idx, ans in enumerate(replies):
+            pf = preflight_fn(idx, ans)
+            if not pf.get("preflight_ok", True):
+                fail_indices.append(idx)
+                fb = str(pf.get("feedback") or "Workspace preflight check failed.").strip()
+                repair_prompts.append(
+                    f"{prompts[idx]}\n\n"
+                    "[AGENTIC_WORKSPACE_PREFLIGHT_FEEDBACK]\n"
+                    f"{fb}\n"
+                    "Fix the defect above cleanly and output the complete corrected patch/script/module."
+                )
+        if not fail_indices:
+            break
+        repairs_attempted += len(fail_indices)
+        repaired = generate_gemma4_replies_batched(
+            bundle,
+            repair_prompts,
+            system_harness=system_harness,
+            max_new_tokens=max_new_tokens,
+            guaranteed_answer_tokens=guaranteed_answer_tokens,
+            batch_size=batch_size,
+        )
+        for loc_i, orig_idx in enumerate(fail_indices):
+            replies[orig_idx] = repaired[loc_i]
+    return replies, repairs_attempted
+
+
 def evaluate_8track_frontier_and_feel(
     bundle: LoadedSplitGemma4Bundle | Any,
     *,
@@ -1238,6 +1288,8 @@ def evaluate_8track_frontier_and_feel(
     b50_bridge: ArcB50ClientBridge | None = None,
     enforce_gate3_contract: bool = False,
     partial_cache_path: Path | None = None,
+    agentic_max_turns: int = 1,
+    precomputed_hfe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Gate-3 Zero-Shortcut 8-Track Held-Out Frontier, Aesthetic, & Multimodal `HFE` (`16/16` `family pass^4`) Evaluator:
     - Every score comes 100% from reproducible container/repo/EDA exit codes (`returncode == 0`), rendered viewport
@@ -1302,6 +1354,8 @@ def evaluate_8track_frontier_and_feel(
             tmp_p.replace(partial_cache_path)
 
     # Run Held-Out HFE (`16/16` `family pass^4`) up-front so reliability floor + bloopers/highlights checkpoint immediately!
+    if cached_hfe is None and precomputed_hfe is not None:
+        cached_hfe = precomputed_hfe
     if cached_hfe is None:
         cached_hfe = evaluate_hfe_family_pass4(
             bundle,
@@ -1325,13 +1379,33 @@ def evaluate_8track_frontier_and_feel(
             return domain_harness_map.get(domain_key, "")
         return system_harness
 
+    from .multi_harness_agent_env import (
+        preflight_hdl_rtl_lint_synth,
+        preflight_swe_repo_patch,
+        preflight_terminal_cli_script,
+    )
+
+    eff_turns = max(1, int(agentic_max_turns))
+
     # Track 1: Terminal-Bench 4.1 (Stateful Podman/POSIX workspace execution — `0` keyword substring matching!)
     if "1_terminal_bench_4_1" not in tracks:
         tb_pool = build_terminal_bench_container_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
         tb_selected = tb_pool[:eff_n]
+        tb_prompts = [t["prompt"] for t in tb_selected]
         tb_replies = generate_gemma4_replies_batched(
             bundle,
-            [t["prompt"] for t in tb_selected],
+            tb_prompts,
+            system_harness=_h_for("terminal_cli"),
+            max_new_tokens=1536,
+            guaranteed_answer_tokens=768,
+            batch_size=eval_batch_size,
+        )
+        tb_replies, tb_repairs = _run_batched_agentic_preflight_loop(
+            bundle,
+            tb_prompts,
+            tb_replies,
+            lambda idx, ans: preflight_terminal_cli_script(tb_selected[idx]["setup_script"], ans),
+            max_turns=eff_turns,
             system_harness=_h_for("terminal_cli"),
             max_new_tokens=1536,
             guaranteed_answer_tokens=768,
@@ -1343,6 +1417,7 @@ def evaluate_8track_frontier_and_feel(
             "evaluated": len(tb_selected),
             "ci95_halfwidth": _wilson_95_halfwidth(tb_pass, len(tb_selected)),
             "scoring_mode": "sandbox_exit_code",
+            "agentic_repairs_attempted": tb_repairs,
         }
         _save_partial()
         emit_event("eval_track_done", stage=stage_label, track="1_terminal_bench_4_1", **tracks["1_terminal_bench_4_1"])
@@ -1441,13 +1516,32 @@ def evaluate_8track_frontier_and_feel(
         if key_name in tracks:
             continue
         swe_tasks = pool_builder(min_items=max(100, eff_n + 4), seed=sample_seed)[:eff_n]
+        swe_prompts = [t["prompt"] for t in swe_tasks]
+        swe_bs = max(1, min(eval_batch_size, 12))
         swe_replies = generate_gemma4_replies_batched(
             bundle,
-            [t["prompt"] for t in swe_tasks],
+            swe_prompts,
             system_harness=_h_for("terminal_swe"),
             max_new_tokens=2560,
             guaranteed_answer_tokens=2048,
-            batch_size=max(1, min(eval_batch_size, 12)),
+            batch_size=swe_bs,
+        )
+        swe_replies, swe_repairs = _run_batched_agentic_preflight_loop(
+            bundle,
+            swe_prompts,
+            swe_replies,
+            lambda idx, ans, _tasks=swe_tasks: preflight_swe_repo_patch(
+                _tasks[idx]["repo_files"],
+                ans,
+                allow_full_file=bool(_tasks[idx].get("allow_full_file", False)),
+                target_relpath=str(_tasks[idx].get("target_relpath") or ""),
+                lang=str(_tasks[idx].get("lang") or "python"),
+            ),
+            max_turns=eff_turns,
+            system_harness=_h_for("terminal_swe"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=swe_bs,
         )
         swe_passed = sum(1 for t, ans in zip(swe_tasks, swe_replies) if execute_swe_repo_patch_task(t, ans)["passed"])
         tracks[key_name] = {
@@ -1455,6 +1549,7 @@ def evaluate_8track_frontier_and_feel(
             "evaluated": len(swe_tasks),
             "ci95_halfwidth": _wilson_95_halfwidth(swe_passed, len(swe_tasks)),
             "scoring_mode": "sandbox_exit_code",
+            "agentic_repairs_attempted": swe_repairs,
         }
         _save_partial()
         emit_event("eval_track_done", stage=stage_label, track=key_name, **tracks[key_name])
@@ -1511,13 +1606,32 @@ def evaluate_8track_frontier_and_feel(
     if "6_deep_swe" not in tracks:
         dswe_pool = build_deepswe_expanded_pool(DEEPSWE_EXEC_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
         dswe_selected = dswe_pool[:eff_n]
+        dswe_prompts = [item["prompt"] for item in dswe_selected]
+        dswe_bs = max(1, min(eval_batch_size, 12))
         dswe_replies = generate_gemma4_replies_batched(
             bundle,
-            [item["prompt"] for item in dswe_selected],
+            dswe_prompts,
             system_harness=_h_for("terminal_swe"),
             max_new_tokens=2560,
             guaranteed_answer_tokens=2048,
-            batch_size=max(1, min(eval_batch_size, 12)),
+            batch_size=dswe_bs,
+        )
+        dswe_replies, dswe_repairs = _run_batched_agentic_preflight_loop(
+            bundle,
+            dswe_prompts,
+            dswe_replies,
+            lambda idx, ans: preflight_swe_repo_patch(
+                dswe_selected[idx]["repo_files"],
+                ans,
+                allow_full_file=True,
+                target_relpath=dswe_selected[idx]["target_relpath"],
+                lang=dswe_selected[idx]["lang"],
+            ),
+            max_turns=eff_turns,
+            system_harness=_h_for("terminal_swe"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=dswe_bs,
         )
         dswe_pass = 0
         for item, ans in zip(dswe_selected, dswe_replies):
@@ -1535,6 +1649,7 @@ def evaluate_8track_frontier_and_feel(
             "evaluated": len(dswe_selected),
             "ci95_halfwidth": _wilson_95_halfwidth(dswe_pass, len(dswe_selected)),
             "scoring_mode": "sandbox_exit_code",
+            "agentic_repairs_attempted": dswe_repairs,
         }
         _save_partial()
         emit_event("eval_track_done", stage=stage_label, track="6_deep_swe", **tracks["6_deep_swe"])
@@ -1543,9 +1658,21 @@ def evaluate_8track_frontier_and_feel(
     if "7_hdl_cvdp_and_verilogeval_v2" not in tracks:
         hdl_pool = build_hdl_eval_suite_pool(min_items=max(100, eff_n + 4), seed=sample_seed)
         hdl_selected = hdl_pool[:eff_n]
+        hdl_prompts = [it["prompt"] for it in hdl_selected]
         hdl_replies = generate_gemma4_replies_batched(
             bundle,
-            [it["prompt"] for it in hdl_selected],
+            hdl_prompts,
+            system_harness=_h_for("hdl_rtl_formal"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=eval_batch_size,
+        )
+        hdl_replies, hdl_repairs = _run_batched_agentic_preflight_loop(
+            bundle,
+            hdl_prompts,
+            hdl_replies,
+            lambda _idx, ans: preflight_hdl_rtl_lint_synth(ans),
+            max_turns=eff_turns,
             system_harness=_h_for("hdl_rtl_formal"),
             max_new_tokens=2560,
             guaranteed_answer_tokens=2048,
@@ -1559,6 +1686,7 @@ def evaluate_8track_frontier_and_feel(
             "evaluated": len(hdl_selected),
             "ci95_halfwidth": _wilson_95_halfwidth(hdl_pass, len(hdl_selected)),
             "scoring_mode": "sandbox_exit_code",
+            "agentic_repairs_attempted": hdl_repairs,
         }
         _save_partial()
         emit_event("eval_track_done", stage=stage_label, track="7_hdl_cvdp_and_verilogeval_v2", **tracks["7_hdl_cvdp_and_verilogeval_v2"])
@@ -1567,9 +1695,36 @@ def evaluate_8track_frontier_and_feel(
     if "8_aesthetic_artifacts_svg_suite" not in tracks:
         aes_pool = build_aesthetic_eval_pool(AESTHETIC_RLRF_POOL, min_items=max(100, eff_n + 4), seed=sample_seed)
         aes_selected = aes_pool[:eff_n]
+        aes_prompts = [ap for _, ap in aes_selected]
         aes_replies = generate_gemma4_replies_batched(
             bundle,
-            [ap for _, ap in aes_selected],
+            aes_prompts,
+            system_harness=_h_for("aesthetic_ui_svg_3d"),
+            max_new_tokens=2560,
+            guaranteed_answer_tokens=2048,
+            batch_size=eval_batch_size,
+        )
+
+        def _aes_preflight(idx: int, ans: str) -> dict[str, Any]:
+            k_i = aes_selected[idx][0]
+            ren_i = render_html_playwright_and_check_dom(ans) if k_i == "html" else render_svg_to_rgb_tensor(ans)
+            if not ren_i.get("rendered"):
+                return {"preflight_ok": False, "feedback": f"Render failed ({ren_i.get('reason')}); emit complete `{k_i}` markup."}
+            errs: list[str] = []
+            if ren_i.get("dom_no_overflow") is False:
+                errs.append("Horizontal scroll overflow detected (`scrollWidth > innerWidth`).")
+            if ren_i.get("banned_purple_gradient"):
+                errs.append("Boilerplate purple/indigo gradient detected; use clean neutral/OKLCH palette.")
+            if ren_i.get("non_blank") is False:
+                errs.append("SVG rendered blank; use high-contrast strokes/fills inside viewBox.")
+            return {"preflight_ok": not errs, "feedback": " ".join(errs)}
+
+        aes_replies, aes_repairs = _run_batched_agentic_preflight_loop(
+            bundle,
+            aes_prompts,
+            aes_replies,
+            _aes_preflight,
+            max_turns=eff_turns,
             system_harness=_h_for("aesthetic_ui_svg_3d"),
             max_new_tokens=2560,
             guaranteed_answer_tokens=2048,
@@ -1592,6 +1747,7 @@ def evaluate_8track_frontier_and_feel(
             "evaluated": len(aes_selected),
             "ci95_halfwidth": _wilson_95_halfwidth(sum(aes_scores), len(aes_selected)),
             "scoring_mode": "rendered_viewport_rlrf",
+            "agentic_repairs_attempted": aes_repairs,
         }
         _save_partial()
         emit_event("eval_track_done", stage=stage_label, track="8_aesthetic_artifacts_svg_suite", **tracks["8_aesthetic_artifacts_svg_suite"])
@@ -1643,6 +1799,7 @@ def evaluate_8track_frontier_and_feel(
     report = {
         "stage": stage_label,
         "sample_seed": sample_seed,
+        "agentic_max_turns": eff_turns,
         "kv_cache_mode": "ddr5_offloaded_s1_two_phase",
         "total_8track_items_evaluated": total_eval_items,
         "macro_8track_score": round(macro, 4),
