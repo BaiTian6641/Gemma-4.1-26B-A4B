@@ -52,7 +52,14 @@ def main() -> None:
     api = HfApi(token=hf_token)
     hf_user = api.whoami()["name"]
     shards_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-shards"
-    pingpong = PingPongHFCheckpointManager(hf_user=hf_user, api=api)
+    sub_hint = args.ckpt_subfolder.strip("/")
+    if "v5" in sub_hint:
+        ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-v5-a", "Gemma-4.1-26B-A4B-NVFP4-v5-b"
+    elif "s2" in sub_hint:
+        ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-s2-a", "Gemma-4.1-26B-A4B-NVFP4-s2-b"
+    else:
+        ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-ckpt-a", "Gemma-4.1-26B-A4B-NVFP4-ckpt-b"
+    pingpong = PingPongHFCheckpointManager(hf_user=hf_user, api=api, repo_a_suffix=ra_suf, repo_b_suffix=rb_suf)
     release_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4"
 
     if args.push_shards:
@@ -154,11 +161,15 @@ def main() -> None:
             local_dir=str(dl_tmp),
             token=hf_token,
         )
+        reports_dst = args.work_root / "reports"
+        reports_dst.mkdir(parents=True, exist_ok=True)
         for item in (dl_tmp / sub).iterdir():
             target = slot_dst / item.name
             if target.exists():
                 target.unlink()
             shutil.move(str(item), str(target))
+            if target.name.startswith(("GUARD_STATE_", "STAGE2_REPORT_", "GUARD_VERIFIED_DISTILL_POOL")):
+                shutil.copy2(target, reports_dst / target.name)
         shutil.rmtree(dl_tmp, ignore_errors=True)
         emit_event("local_pull_colab_ckpt_done", repo=active_ckpt_repo, step=live_hit["step"], slot=str(slot_dst))
 
