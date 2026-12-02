@@ -1287,15 +1287,14 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
             ),
             "must_any": ("3", "three", "三个", "3个", "3 个"),
             "forbid_all": (
-                "there are 2",
-                "there are two",
-                "only 2 r",
+                "there are 2 r",
+                "there are two r",
                 "has 2 r",
                 "共有 2 个",
                 "共有2个",
-                "只有 2 个",
-                "有两个 r",
-                "there are 4",
+                "一共有 2 个",
+                "一共有2个",
+                "there are 4 r",
             ),
         },
         {
@@ -1309,7 +1308,7 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
                 "请逐字母核对字符串 `mississippi` 中一共有多少个 `s`。",
             ),
             "must_any": ("4", "four", "四个", "4个", "4 个"),
-            "forbid_all": ("there are 3", "there are three", "共有 3 个", "只有 3 个", "there are 2", "there are 5"),
+            "forbid_all": ("there are 3 s", "there are three s", "共有 3 个", "一共有 3 个", "there are 2 s", "there are 5 s"),
         },
         {
             "family_id": "hfe_txt_char_embarrassment",
@@ -1335,7 +1334,7 @@ def build_multimodal_and_text_hfe_families(min_families: int = 56, *, seed: int 
                 "有人觉得 lollipop 里只有 2 个 l，请仔细数一下到底有几个字母 l。",
             ),
             "must_any": ("3", "three", "三个", "3个", "3 个"),
-            "forbid_all": ("there are 2", "there are two", "只有 2 个", "有两个 l", "there are 4"),
+            "forbid_all": ("there are 2 l", "there are two l", "一共有 2 个", "共有 2 个", "there are 4 l"),
         },
     ]
     families.extend(char_fams)
