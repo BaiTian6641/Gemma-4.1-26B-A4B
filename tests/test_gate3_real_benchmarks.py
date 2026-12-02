@@ -337,7 +337,7 @@ def test_gate3_4_multi_harness_patch_and_zero_leak_agentic_preflight_repair() ->
         "command": "str_replace",
         "path": qs_rel,
         "old_str": "def build_query(params: dict[str, object]) -> str:\n    parts: list[str] = []\n    for k, v in params.items():\n        if isinstance(v, (list, tuple)):\n            parts.append(encode_pair(k, ','.join(str(x) for x in v)))",
-        "new_str": "def build_query(params: dict[str, object]) -> str:\n    parts: list[str] = []\n    for k, v in params.items():\n        if v is None:\n            continue\n        if isinstance(v, (list, tuple)):\n            for x in v:\n                if x is not None:\n                    parts.append(encode_pair(k, x))",
+        "new_str": "def build_query(params: dict[str, object]) -> str:\n    parts: list[str] = []\n    for k, v in params.items():\n        saved: dict[str, object] = {}\n        if v is None:\n            continue\n        if isinstance(v, (list, tuple)):\n            for x in v:\n                if x is not None:\n                    parts.append(encode_pair(k, x))",
     }
     ds_reply = f"<think>Fix with str_replace even when dict braces {{}} appear.</think>\n```json\n{_json.dumps(ds_call)}\n```\nDone {{ok}}."
     assert len(_iter_json_dicts(ds_reply)) == 1

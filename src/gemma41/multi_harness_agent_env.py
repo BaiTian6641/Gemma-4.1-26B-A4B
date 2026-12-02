@@ -87,7 +87,7 @@ def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
             break
         try:
             obj, end_idx = dec.raw_decode(text, pos)
-            if isinstance(obj, dict):
+            if isinstance(obj, dict) and obj:
                 out.append(obj)
             idx = max(pos + 1, end_idx)
         except Exception:

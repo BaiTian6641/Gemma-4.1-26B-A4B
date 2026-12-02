@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-02T00:18:00-06:00",
+  "updated_at": "2026-12-02T01:15:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -219,11 +219,11 @@
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "in_progress",
-      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. v4_final n=96 + Base strawberry HFE completed; Long-Horizon v5_omni_rsi running on School Colab G4 (Stage-2 synced to v5-a; Round 1/6 PROMOTED +14.63% gain / 10 FAIL->PASS flips & full 26B synced to v5-b; Round 2/6 active)"
+      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. v4_final n=96 + Base strawberry HFE + Multi-Harness/Zero-Leak Agentic Eval Upgrade completed; v5_omni_rsi on Colab G4 completed Stage-2, Round 1/6 (+14.63% gain, 161 trajs), and Round 2/6 (324 trajs distilled, loss 0.3865, Soft-HURT blocked noisy rule); syncing Round 2 to v5-a & entering Round 3/6"
     }
   },
   "colab_v5_omni_rsi_campaign": {
-    "status": "in_progress_round_2_of_6",
+    "status": "in_progress_syncing_r2_entering_round_3_of_6",
     "endpoint": "gpu-g4-s-euw4a4-3ubroqdtpn2gu",
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB GDDR7, 188 SMs, 600W, SM120)",
     "warmstart": "layer_graded_wise_ft_base_plus_v4 (L0..L5=0.0, L6..L13=0.25, L14..L29=0.45)",
@@ -253,9 +253,24 @@
         "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-b",
         "uploaded_full_26b": true,
         "verified_files": 5
+      },
+      "guard_rsi_r2": {
+        "cursor_step": 3,
+        "evaluated_tasks": 72,
+        "promoted": false,
+        "narrowed_iff_scope_applied": true,
+        "gain_rate": 0.130435,
+        "hurt_rate": 0.097826,
+        "soft_hurt_score": -0.13663,
+        "pinned_regressions": 0,
+        "fail_pass_gain_tasks": 9,
+        "distilled_trajectories": 324,
+        "distill_steps": 36,
+        "distill_final_loss": 0.38645,
+        "target_sync_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a"
       }
     },
-    "remaining_compute_units": 355.01,
+    "remaining_compute_units": 342.88,
     "burn_cu_per_hr": 11.2
   },
   "colab_g4_maxflop_campaign": {
