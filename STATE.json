@@ -274,6 +274,35 @@
     },
     "school_colab_cu_preserved": 230.86
   },
+  "v6_1_interdisciplinary_architecture_roadmap": {
+    "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (96-104/128 hot experts, DFlash-DSpark, SpecLoop, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
+    "orthogonal_two_layer_speculation": {
+      "layer1_depth_axis_specloop": "Solves compute-bound multi-pass bottleneck (Prefill + K-pass reasoning + Verify) via LatentDeltaSpeculator + MoRD token-selective pass bypass (75-85% skip + RoPE-commutative KV forwarding) + Sinkhorn mHC Picard parallel verification",
+      "layer2_token_axis_specdecode": "Solves memory-bound BS=1 Decode via 166.9M DFlash + DSpark + FR-Spec (32K hot vocab) 1-step parallel block drafting + 18-layer causal-suffix verify + S_alloc=1041 zero-copy sliding ring rollback",
+      "specs": [
+        "docs/SPECULATIVE_MIDDLE_LOOP_PLAN.md",
+        "docs/IEEE_PAPER_SPECULATIVE_LOOP_TRANSFORMER.md"
+      ]
+    },
+    "external_teacher_decoupling_contract": "OpenCode (DeepSeek Flash) permitted ONLY for sandbox-verified code/tool/speculative-draft action transitions; 100% of external prose/CoT masked and rewritten on-policy by Gemma 4.1 via InterEGRSupervisoryGovernor + orthogonal voice subspace projection",
+    "multimodal_chip_layout_rsi": {
+      "spec": "docs/MULTIMODAL_CHIP_LAYOUT_RSI_PLAN.md",
+      "principle": "Internalize Rent/HPWL/RUDY/Elmore physical & graph-isomorphic laws via 1024x1024 OKLCH 4-panel Vision + TorchPlaceSurrogate (<35ms on 5070 Ti) + /dev/shm OpenROAD/OpenSTA + Top-16/128 static expert isolation (zero rote DEF mimicry)"
+    },
+    "uw_madison_comm_and_ethics_rsi": {
+      "spec": "docs/UWMADISON_COMM_ETHICS_RSI_PLAN.md",
+      "courses": [
+        "ESL 118 (Academic Writing II: multi-source synthesis, Toulmin warrant, zero patchwriting)",
+        "InterEGR 397 (Engineering Communication: quantified Pugh proposals, zero-bullet Assertion-Evidence visual slides, 3-sentence BLUF executive summaries, non-preachy NSPE risk memos)"
+      ],
+      "dual_role": "Generative multi-turn redline RSI + global InterEGRSupervisoryGovernor over all technical/distilled outputs"
+    },
+    "context_and_sibling_repo_link": {
+      "current_gemma41_ceiling": "Native training-free 256K (262,144) p-RoPE + 5:1 sliding_1024 (~3.5-3.64 GiB FP8 total 42-layer KV)",
+      "sibling_repo": "https://github.com/BaiTian6641/Qwen3.6-35B-A3B-Loop60",
+      "sibling_status": "Architecture ablations completed and D-LSA + tiered memory offload confirmed working; stalled only on full-scale training (overall model capability unverified); extraction spec in docs/CROSS_REPO_LOOP60_EXTRACTION.md"
+    }
+  },
   "colab_v5_omni_rsi_campaign": {
     "status": "completed_all_6_rounds_and_24step_polish_synced_v5_a",
     "endpoint": "gpu-g4-s-euw4a4-3ubroqdtpn2gu",
