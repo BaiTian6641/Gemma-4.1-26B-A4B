@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T15:48:00-06:00",
+  "updated_at": "2026-12-03T17:46:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -369,9 +369,28 @@
         }
       },
       "dflash_specloop_distillation_v2": {
-        "status": "running_on_rtx_5070_ti",
+        "status": "completed_2000_cumulative_steps_zero_byte_drift_verified",
         "output_dir": "/home/baitian6641/Gemma-4.1-26B-A4B/work/v61_dflash_specloop_sidecars_v2",
-        "upgrades": "anchor_norm + u_norm + prev_norm + out_norm RMSNorm alignment, gamma_decay=3.0 + 0.30*top1_CE, num_anchors=48 (6x density -> 1.73M anchor tokens over 1200 steps x ga=2, lr=4e-4)"
+        "upgrades": "anchor_norm + u_norm + prev_norm + out_norm RMSNorm alignment, gamma_decay=3.0 + 0.30*top1_CE, 16-shard round-robin streaming, -400MiB scheduled sampling, 800 initial + 1200 round-robin steps (2000 cumulative, 32 anchors/seq, 0 OOM, flat 9.97 GiB VRAM on 5070 Ti)",
+        "frozen_backbone_audit": {
+          "checked_tensors": 4764,
+          "checked_bytes": 10693833316,
+          "byte_diff": 0,
+          "external_teacher_distillation": false
+        },
+        "training_peak_in_dist_slot0_top1_acc": 0.6875,
+        "training_final_step_1180_slot0_top1_acc": 0.640625,
+        "real_26b_step2000_benchmark": {
+          "prefill_mord_80pct_skip": {
+            "seq_1024": {"speedup_x": 1.361, "cosine": 0.99946, "kl_div": 0.0, "top1_match": true},
+            "seq_2048": {"speedup_x": 1.358, "cosine": 0.99413, "kl_div": 0.0, "top1_match": true},
+            "seq_4096": {"speedup_x": 1.359, "cosine": 0.9998, "kl_div": 0.0, "top1_match": true}
+          },
+          "route_a_python_code": {"tok_per_s": 23.41, "speedup_x": 1.212, "accept_rate": 1.0, "bit_exact": true},
+          "dflash_v2_python_code_bit_exact_B12_B16": true,
+          "dflash_v2_sv_rtl_mean_accepted": 0.306,
+          "next_scaling_gate": "Defer full 50K-200K-doc DFlash scale-up (or target-warmstarted drafter) until final Colab G4 v6.1 Stage-2 weights land so drafter distills directly against final weights"
+        }
       },
       "colab_g4_v61_stage2_live": {
         "status": "running_with_fixed_cached_block_mask_and_v61_interdisciplinary_rsi",
