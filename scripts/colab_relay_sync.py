@@ -53,7 +53,9 @@ def main() -> None:
     hf_user = api.whoami()["name"]
     shards_repo = f"{hf_user}/Gemma-4.1-26B-A4B-NVFP4-shards"
     sub_hint = args.ckpt_subfolder.strip("/")
-    if "v5" in sub_hint:
+    if "v6" in sub_hint:
+        ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-v6-a", "Gemma-4.1-26B-A4B-NVFP4-v6-b"
+    elif "v5" in sub_hint:
         ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-v5-a", "Gemma-4.1-26B-A4B-NVFP4-v5-b"
     elif "s2" in sub_hint:
         ra_suf, rb_suf = "Gemma-4.1-26B-A4B-NVFP4-s2-a", "Gemma-4.1-26B-A4B-NVFP4-s2-b"
@@ -168,7 +170,7 @@ def main() -> None:
             if target.exists():
                 target.unlink()
             shutil.move(str(item), str(target))
-            if target.name.startswith(("GUARD_STATE_", "STAGE2_REPORT_", "GUARD_VERIFIED_DISTILL_POOL")):
+            if target.name.startswith(("GUARD_STATE_", "STAGE1_LOOP_REPORT_", "STAGE2_REPORT_", "GUARD_VERIFIED_DISTILL_POOL")):
                 shutil.copy2(target, reports_dst / target.name)
         shutil.rmtree(dl_tmp, ignore_errors=True)
         emit_event("local_pull_colab_ckpt_done", repo=active_ckpt_repo, step=live_hit["step"], slot=str(slot_dst))

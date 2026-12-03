@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-02T07:09:00-06:00",
+  "updated_at": "2026-12-03T00:22:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
-  "capability_north_star": "Approach Thinking Machines Lab Inkling 2 Mini (26.4B total / 3.4B active NVFP4-MXFP8 agentic SWE + MCP/CLI tool-use + multimodal UI-to-code) on Tweaked Gemma 4 (weight-first WiSE-FT + L0..L5 freeze + Top-32/128 specialist unfreeze + multi-harness GUARD RSI before optional middle-layer recurrence; zero external teacher distillation)",
+  "capability_north_star": "Approach Thinking Machines Lab Inkling 2 Mini (26.4B total / 3.4B active / ~5.4B effective looped NVFP4-MXFP8 agentic SWE + CLI/MCP tool-use + multimodal UI-to-code) on Tweaked Gemma 4 (L0..L5 freeze + Top-32/128 specialist unfreeze + zero-shock L12..L23 middle-layer recurrence -> 42 effective layers / ~5.3B active + blind multi-file repo & container GUARD RSI; zero external teacher distillation)",
   "target_hf_release_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4",
   "target_hf_checkpoint_pattern": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-ckpt-{a,b}",
   "audit_gates": {
@@ -219,8 +219,42 @@
     },
     "phase_7_frontier_benchmark_audit_and_hf_nvfp4_release": {
       "status": "in_progress",
-      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. ALL 6 GUARD RSI ROUNDS + 24-STEP POST-RSI POLISH COMPLETED (`v5_omni_rsi_complete` on v5-a, 1,088 verified trajectories distilled, 11 active / 4 pinned rules, 0 pinned regressions); pulling full 26B checkpoint onto 192.168.8.235 for n=96 Gate-3 + Inkling-mode Agentic + strawberry HFE evaluation"
+      "gate": "Target: Approach Inkling 2 Mini on Tweaked Gemma 4. Completed v5_omni_rsi (31.73% -> 35.62% standalone n=96 macro, HFE 88.93%) & real upstream Base calibration (VerilogEval v2 57.05%, Terminal-Bench 2.0 10.00%, SWE-bench Verified 9.09%); launching v6_inkling_loop_rsi (zero-shock L12..L23 loop + blind multi-file repo/container multi-turn RSI) on School Colab G4 (230.86 CU)"
     }
+  },
+  "official_upstream_benchmarks_calibration": {
+    "verified_pytest": "tests/test_official_upstream_benchmarks.py (3/3 passed)",
+    "base_gemma4_26b_a4b_nvfp4": {
+      "verilogeval_v2_spec_to_rtl_n156": 0.5705,
+      "terminal_bench_2_harbor_n30": 0.1,
+      "swebench_verified_podman_sample_n11": 0.0909,
+      "key_diagnostic": "8/11 real SWE-bench Verified failures had patch_applied=false (read-only exploration paralysis), directly targeted by v6 blind multi-file action-commit RSI"
+    }
+  },
+  "colab_v6_inkling_loop_campaign": {
+    "status": "launching_on_school_colab_g4",
+    "warmstart": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a (colab_v5_omni_rsi, step=7, immutable)",
+    "pingpong_repos": [
+      "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
+      "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-b"
+    ],
+    "subfolder": "colab_v6_inkling_loop",
+    "architecture": {
+      "loop_layers": [12, 23],
+      "effective_num_layers": 42,
+      "effective_active_params_billions": 5.3,
+      "step0_forward_max_abs_diff": 0.0,
+      "local_gpu_pytest": "tests/test_v6_inkling_loop.py (2/2 passed on RTX PRO 4000 Blackwell)"
+    },
+    "schedule": {
+      "stage1_loop_and_action_commit_steps": 140,
+      "max_seq_len": 12288,
+      "multimodal_wireframe_orpo_every": 6,
+      "stage2_live_looped_rsi_rounds": 3,
+      "distill_steps_per_round": 36,
+      "post_rsi_polish_steps": 20
+    },
+    "available_compute_units_at_launch": 230.86
   },
   "colab_v5_omni_rsi_campaign": {
     "status": "completed_all_6_rounds_and_24step_polish_synced_v5_a",
@@ -395,11 +429,12 @@
   },
   "checkpoints": {
     "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
-    "workstation_occupied_gb": 149.0,
+    "workstation_occupied_gb": 181.0,
     "local_active_slots": [
       "slot_v2_full_s1_step_260",
       "slot_v2_full_stage2_done",
-      "slot_v4_final_s2_guard"
+      "slot_v4_final_s2_guard",
+      "slot_colab_v5_omni_rsi"
     ]
   },
   "benchmarks": {

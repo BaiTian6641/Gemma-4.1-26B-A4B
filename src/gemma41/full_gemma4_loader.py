@@ -21,7 +21,7 @@ from torch import nn
 from transformers import AutoConfig, AutoTokenizer, Gemma4ForConditionalGeneration
 
 from .coat_gemma import CoatGemmaController, install_gemma4_coat
-from .common import emit_event
+from .common import atomic_write_json, emit_event
 from .nvfp4_qat import Block16FP8MasterMatrix
 from .split_moe_trainer import (
     DDR5ExpertBankOptimizer,
@@ -168,6 +168,29 @@ class LoadedSplitGemma4Bundle:
         self.primary_device = primary_device or next(model.parameters()).device
         self.secondary_device = secondary_device
         self._eval_cache_active = False
+        self.middle_loop_ctrl: Any | None = None
+
+    def enable_middle_layer_loop(
+        self,
+        *,
+        loop_start: int = 12,
+        loop_end: int = 23,
+        beta_init: float = 0.5,
+    ) -> Any:
+        from gemma41.middle_layer_loop import install_gemma4_middle_loop
+
+        self.middle_loop_ctrl = install_gemma4_middle_loop(
+            self.model,
+            loop_start=loop_start,
+            loop_end=loop_end,
+            beta_init=beta_init,
+            device=self.primary_device,
+        )
+        return self.middle_loop_ctrl
+
+    def set_middle_loop_enabled(self, enabled: bool) -> None:
+        if self.middle_loop_ctrl is not None:
+            self.middle_loop_ctrl.enabled = bool(enabled)
 
     def set_expert_lr(self, lr: float) -> None:
         self.expert_opt.lr = float(lr)
@@ -343,9 +366,13 @@ class LoadedSplitGemma4Bundle:
         sdir.mkdir(parents=True, exist_ok=True)
         bb_writer = StreamingSafetensorsWriter(sdir / "active_backbone.safetensors")
         for name, param in self.model.named_parameters():
-            if ".experts." not in name and not param.is_meta:
+            if ".experts." not in name and "middle_loop_adapter" not in name and not param.is_meta:
                 bb_writer.add_tensor(name, param.detach().to(device="cpu", dtype=torch.bfloat16))
         bb_bytes = bb_writer.finalize()
+
+        loop_bytes = 0
+        if self.middle_loop_ctrl is not None:
+            loop_bytes = int(self.middle_loop_ctrl.save_adapter(sdir))
 
         exp_bytes = 0
         if include_experts:
@@ -358,10 +385,13 @@ class LoadedSplitGemma4Bundle:
                     exp_writer.add_tensor(f"{pfx}.scale_f32", master.scale_f32)
                     exp_writer.add_tensor(f"{pfx}.input_scale_f32", master.input_scale_f32)
             exp_bytes = exp_writer.finalize()
-        return {"backbone_bytes": bb_bytes, "experts_bytes": exp_bytes}
+        out_sizes = {"backbone_bytes": bb_bytes, "experts_bytes": exp_bytes}
+        if loop_bytes > 0:
+            out_sizes["middle_loop_adapter_bytes"] = loop_bytes
+        return out_sizes
 
     def load_full_split_state(self, slot_dir: str | Path) -> dict[str, int]:
-        """Stream-restore active BF16 backbone + optional 11,520 DDR5 expert masters via zero-copy mmap."""
+        """Stream-restore active BF16 backbone + optional 11,520 DDR5 expert masters + optional FP32 middle-loop adapter."""
         sdir = Path(slot_dir)
         restored_bb = 0
         restored_exp = 0
@@ -371,6 +401,8 @@ class LoadedSplitGemma4Bundle:
                 keys = set(sf.keys())
                 with torch.no_grad():
                     for n, p in self.model.named_parameters():
+                        if "middle_loop_adapter" in n:
+                            continue
                         if n in keys:
                             p.copy_(sf.get_tensor(n).to(device=p.device, dtype=p.dtype))
                             restored_bb += 1
@@ -392,8 +424,32 @@ class LoadedSplitGemma4Bundle:
                             restored_exp += 1
             if self.prefetcher is not None:
                 self.prefetcher.synchronize_and_invalidate()
-        emit_event("restored_full_split_state", slot=str(sdir), restored_bb=restored_bb, restored_experts=restored_exp)
-        return {"restored_bb": restored_bb, "restored_experts": restored_exp}
+
+        restored_loop = 0
+        loop_path = sdir / "middle_loop_adapter.safetensors"
+        if loop_path.is_file():
+            loop_cfg_p = sdir / "middle_loop_config.json"
+            l_start, l_end = 12, 23
+            if loop_cfg_p.is_file():
+                l_meta = json.loads(loop_cfg_p.read_text(encoding="utf-8"))
+                l_start = int(l_meta.get("loop_start", 12))
+                l_end = int(l_meta.get("loop_end", 23))
+            ctrl = self.enable_middle_layer_loop(loop_start=l_start, loop_end=l_end)
+            telem = ctrl.load_adapter(sdir)
+            restored_loop = 3
+            emit_event("restored_middle_loop_adapter", slot=str(sdir), **telem)
+
+        emit_event(
+            "restored_full_split_state",
+            slot=str(sdir),
+            restored_bb=restored_bb,
+            restored_experts=restored_exp,
+            restored_loop=restored_loop,
+        )
+        out = {"restored_bb": restored_bb, "restored_experts": restored_exp}
+        if restored_loop:
+            out["restored_loop"] = restored_loop
+        return out
 
     def blend_layerwise_wise_ft_from_slot(
         self,
@@ -516,10 +572,10 @@ class LoadedSplitGemma4Bundle:
 
         bf16_state: dict[str, torch.Tensor] = {}
         for name, param in self.model.named_parameters():
-            if ".experts." not in name and not param.is_meta:
+            if ".experts." not in name and "middle_loop_adapter" not in name and not param.is_meta:
                 bf16_state[name] = param.detach().to(device="cpu", dtype=torch.bfloat16)
         for name, buf in self.model.named_buffers():
-            if ".experts." not in name and not buf.is_meta:
+            if ".experts." not in name and "middle_loop_adapter" not in name and not buf.is_meta:
                 bf16_state[name] = buf.detach().cpu()
 
         expert_masters_flat: dict[str, Block16FP8MasterMatrix] = {}
@@ -534,13 +590,19 @@ class LoadedSplitGemma4Bundle:
             self.prefetcher.banks.clear()
         gc.collect()
 
-        return export_modelopt_nvfp4_checkpoint(
+        manifest = export_modelopt_nvfp4_checkpoint(
             base_model_dir=self.base_dir,
             output_dir=output_dir,
             updated_bf16_tensors=bf16_state,
             updated_expert_masters=expert_masters_flat,
             work_root=work_root,
         )
+        if self.middle_loop_ctrl is not None:
+            loop_bytes = int(self.middle_loop_ctrl.save_adapter(output_dir))
+            manifest["middle_loop_adapter_bytes"] = loop_bytes
+            manifest["middle_loop_telemetry"] = self.middle_loop_ctrl.adapter.gate_telemetry()
+            atomic_write_json(Path(output_dir) / "GEMMA41_EXPORT_RECEIPT.json", manifest)
+        return manifest
 
 
 def _set_module_tensor_from_cpu(root: nn.Module, full_key: str, tensor: torch.Tensor, target_device: torch.device) -> bool:

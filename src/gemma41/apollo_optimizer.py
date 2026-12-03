@@ -344,6 +344,7 @@ def build_gemma4_apollo_param_groups(
     backbone_lr: float = 1.0e-5,
     router_lr: float = 3.0e-6,
     vision_lr: float = 4.0e-6,
+    loop_adapter_lr: float = 1.5e-3,
     weight_decay: float = 0.01,
     rank: int = 64,
     min_apollo_dim: int = 256,
@@ -373,18 +374,28 @@ def build_gemma4_apollo_param_groups(
         if not p.requires_grad:
             continue
         seen.add(id(p))
+        is_loop_adapter = "middle_loop_adapter" in lower
         is_router = "router" in lower
         is_vision = "vision_tower" in lower or "embed_vision" in lower
-        base_lr = router_lr if is_router else (vision_lr if is_vision else backbone_lr)
-        if l_idx is not None and not is_vision:
-            depth_mult = float(mid_lr_mult) if l_idx < int(mid_layer_cutoff) else float(deep_lr_mult)
-            lr = round(base_lr * depth_mult, 12)
+        if is_loop_adapter:
+            if "alpha_gate" in lower:
+                lr = float(loop_adapter_lr)
+            elif "norm_weight" in lower:
+                lr = round(float(loop_adapter_lr) * 0.2, 12)
+            else:
+                lr = round(float(loop_adapter_lr) * 0.1, 12)
+            wd = 0.0
+            kind = "adamw"
         else:
-            lr = base_lr
-        no_decay = p.ndim < 2 or any(tok in lower for tok in ("norm", "bias", "scalar", "scale", "router"))
-        wd = 0.0 if no_decay else weight_decay
-
-        kind = "adamw" if is_high_precision_gemma4_param(name, p, min_apollo_dim=min_apollo_dim) else "apollo"
+            base_lr = router_lr if is_router else (vision_lr if is_vision else backbone_lr)
+            if l_idx is not None and not is_vision:
+                depth_mult = float(mid_lr_mult) if l_idx < int(mid_layer_cutoff) else float(deep_lr_mult)
+                lr = round(base_lr * depth_mult, 12)
+            else:
+                lr = base_lr
+            no_decay = p.ndim < 2 or any(tok in lower for tok in ("norm", "bias", "scalar", "scale", "router"))
+            wd = 0.0 if no_decay else weight_decay
+            kind = "adamw" if is_high_precision_gemma4_param(name, p, min_apollo_dim=min_apollo_dim) else "apollo"
         key = (kind, lr, wd)
         buckets.setdefault(key, []).append(p)
         names_map.setdefault(key, []).append(name)

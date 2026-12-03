@@ -242,14 +242,16 @@ def main() -> None:
         "--mode",
         type=str,
         default="sft",
-        choices=["sft", "s2-guard", "v5-omni-rsi"],
-        help="sft = Stage-1 24K SFT; s2-guard = v4 Stage-2+RSI; v5-omni-rsi = Long-Horizon WiSE-FT + Partial-Unfreeze + Multi-Harness omp/Codex/DeepSeek RSI",
+        choices=["sft", "s2-guard", "v5-omni-rsi", "v6-inkling-loop"],
+        help="sft = Stage-1 24K SFT; s2-guard = v4 Stage-2+RSI; v5-omni-rsi = WiSE-FT + Multi-Harness RSI; v6-inkling-loop = L12..L23 Loop + Blind Repo/Container Multi-Turn RSI",
     )
     ap.add_argument("--dry-probe-only", action="store_true")
     ap.add_argument("--keep-vm", action="store_true")
     args = ap.parse_args()
     if args.mode == "v5-omni-rsi" and args.ckpt_subfolder == "colab_v4_clean_s1":
         args.ckpt_subfolder = "colab_v5_omni_rsi"
+    elif args.mode == "v6-inkling-loop" and args.ckpt_subfolder == "colab_v4_clean_s1":
+        args.ckpt_subfolder = "colab_v6_inkling_loop"
 
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if not hf_token:
@@ -340,7 +342,7 @@ def main() -> None:
                 "if killed:\n"
                 "    time.sleep(1.5)\n"
                 "ck_root = Path('/content/work/checkpoints')\n"
-                f"keep_slots = {{'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}, 'slot_colab_v4_clean_s1', 'slot_colab_v4_s2_guard_final'}}\n"
+                f"keep_slots = {{'slot_' + {json.dumps(args.ckpt_subfolder.strip('/'))}, 'slot_colab_v4_clean_s1', 'slot_colab_v4_s2_guard_final', 'slot_colab_v5_omni_rsi'}}\n"
                 "if ck_root.is_dir():\n"
                 "    for d in ck_root.iterdir():\n"
                 "        if d.is_dir() and d.name not in keep_slots:\n"
@@ -380,7 +382,7 @@ def main() -> None:
         if reattached_pid is not None:
             _emit("colab_reattached_live_daemon", session=sess, pid=reattached_pid, log_offset=initial_log_offset)
         else:
-            is_rsi_mode = args.mode in ("s2-guard", "v5-omni-rsi")
+            is_rsi_mode = args.mode in ("s2-guard", "v5-omni-rsi", "v6-inkling-loop")
             extra_s2_boot = (
                 "subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'resvg_py', 'pillow', 'playwright', 'pytest'], check=True)\n"
                 "subprocess.run([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'], check=False)\n"
@@ -422,11 +424,14 @@ def main() -> None:
                 "src/gemma41/benchmark_sandboxes.py",
                 "src/gemma41/guard_rsi.py",
                 "src/gemma41/multi_harness_agent_env.py",
+                "src/gemma41/middle_layer_loop.py",
+                "src/gemma41/inkling_loop_rsi.py",
                 "src/gemma41/intel_b50_coproc.py",
                 "src/gemma41/sandbox_verifiers.py",
                 "scripts/run_colab_300cu_long_sft.py",
                 "scripts/run_campaign_stages.py",
                 "scripts/run_colab_s2_and_guard_rsi.py",
+                "scripts/run_colab_v6_inkling_loop.py",
                 "scripts/colab_relay_sync.py",
             ]
             for rel in upload_list:
@@ -434,9 +439,13 @@ def main() -> None:
                     _run_school_colab(["upload", "-s", sess, str(REPO_ROOT / rel), f"content/Gemma-4.1-26B-A4B/{rel}"])
 
             target_script = (
-                "/content/Gemma-4.1-26B-A4B/scripts/run_colab_s2_and_guard_rsi.py"
-                if is_rsi_mode
-                else "/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py"
+                "/content/Gemma-4.1-26B-A4B/scripts/run_colab_v6_inkling_loop.py"
+                if args.mode == "v6-inkling-loop"
+                else (
+                    "/content/Gemma-4.1-26B-A4B/scripts/run_colab_s2_and_guard_rsi.py"
+                    if is_rsi_mode
+                    else "/content/Gemma-4.1-26B-A4B/scripts/run_colab_300cu_long_sft.py"
+                )
             )
             verify_imports_py = (
                 "import subprocess, sys\n"
@@ -486,7 +495,7 @@ def main() -> None:
                     "    if not have_local:",
                     (
                         "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--no-ckpt', '--work-root', '/content/work'], env=env, check=True)"
-                        if args.mode == "v5-omni-rsi"
+                        if args.mode in ("v5-omni-rsi", "v6-inkling-loop")
                         else (
                             "        subprocess.run([sys.executable, f'{repo}/scripts/colab_relay_sync.py', '--colab-pull-all', '--prefer-official-base', '--work-root', '/content/work', '--ckpt-subfolder', 'colab_v4_clean_s1'], env=env, check=True)"
                             if args.mode == "s2-guard"
@@ -494,12 +503,16 @@ def main() -> None:
                         )
                     ),
                     (
-                        "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--warmstart-mode', 'wise-ft-v4', '--source-v4-subfolder', 'colab_v4_s2_guard_final', '--ckpt-subfolder', raw_subf, '--pingpong-prefix', 'Gemma-4.1-26B-A4B-NVFP4-v5', '--s2-steps', '80', '--rsi-rounds', '6', '--rsi-tasks-per-round', '72', '--rsi-distill-steps', '36'], env=env, check=True)"
-                        if args.mode == "v5-omni-rsi"
+                        "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_v6_inkling_loop.py', '--work-root', '/content/work', '--source-v5-subfolder', 'colab_v5_omni_rsi', '--ckpt-subfolder', raw_subf, '--pingpong-prefix', 'Gemma-4.1-26B-A4B-NVFP4-v6'], env=env, check=True)"
+                        if args.mode == "v6-inkling-loop"
                         else (
-                            "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
-                            if args.mode == "s2-guard"
-                            else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                            "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--warmstart-mode', 'wise-ft-v4', '--source-v4-subfolder', 'colab_v4_s2_guard_final', '--ckpt-subfolder', raw_subf, '--pingpong-prefix', 'Gemma-4.1-26B-A4B-NVFP4-v5', '--s2-steps', '80', '--rsi-rounds', '6', '--rsi-tasks-per-round', '72', '--rsi-distill-steps', '36'], env=env, check=True)"
+                            if args.mode == "v5-omni-rsi"
+                            else (
+                                "    subprocess.run([sys.executable, f'{repo}/scripts/run_colab_s2_and_guard_rsi.py', '--work-root', '/content/work', '--source-s1-subfolder', 'colab_v4_clean_s1', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                                if args.mode == "s2-guard"
+                                else f"    subprocess.run([sys.executable, f'{{repo}}/scripts/run_colab_300cu_long_sft.py', '--work-root', '/content/work', '--target-steps', '{args.target_steps}', '--max-seq-len', '{args.max_seq_len}', '--grad-accum', '{args.grad_accum}', '--save-every-minutes', '{args.save_every_minutes}', '--full-26b-upload-every-steps', '{args.full_26b_upload_every_steps}', '--max-wall-hours', '{args.max_wall_hours}', '--ckpt-subfolder', raw_subf], env=env, check=True)"
+                            )
                         )
                     ),
                     "    rc = 0",
