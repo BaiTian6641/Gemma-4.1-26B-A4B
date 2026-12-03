@@ -466,16 +466,27 @@ def _stream_tokenized_sequences_from_shards(
     seq_len: int = 2048,
     max_records: int = 2000,
 ) -> Iterator[torch.Tensor]:
-    """Stream full prompt+answer tokenized sequences directly from Gate-1 JSONL shards (zero SSD feature dumps)."""
+    """Stream full prompt+answer tokenized sequences round-robin across ALL Gate-1 JSONL shards.
+
+    Round-robin interleaving ensures even a 1,000-step run sees globally stratified code, prose,
+    math, SWE, and HDL distributions instead of staying trapped inside `shard_000.jsonl`.
+    """
     shard_files = sorted(shards_dir.glob("shard_*.jsonl")) or sorted(shards_dir.glob("*.jsonl"))
     if not shard_files:
         raise FileNotFoundError(f"No .jsonl shards found in {shards_dir}")
+    handles = [open(sf, "r", encoding="utf-8", errors="replace") for sf in shard_files]
     yielded = 0
-    for sf in shard_files:
-        with open(sf, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+    try:
+        active = list(handles)
+        while active and yielded < max_records:
+            next_active = []
+            for fh in active:
                 if yielded >= max_records:
-                    return
+                    break
+                line = fh.readline()
+                if not line:
+                    continue
+                next_active.append(fh)
                 line = line.strip()
                 if not line:
                     continue
@@ -491,6 +502,10 @@ def _stream_tokenized_sequences_from_shards(
                     continue
                 yielded += 1
                 yield torch.tensor([ids], dtype=torch.long)
+            active = next_active
+    finally:
+        for fh in handles:
+            fh.close()
 
 
 def _compute_hot_vocab_ids_from_shards(
