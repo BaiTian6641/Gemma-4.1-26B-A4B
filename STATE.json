@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T12:25:00-06:00",
+  "updated_at": "2026-12-03T12:58:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -314,6 +314,20 @@
       "route_a_18l_self_speculative_tok_per_s": 20.8,
       "route_a_18l_accept_rate": 0.9388,
       "route_a_18l_bit_exact_vs_42l_greedy": true
+    },
+    "live_v61_workstation_execution": {
+      "dflash_specloop_distillation": {
+        "status": "running_1000_steps_on_rtx_5070_ti",
+        "pid": 266457,
+        "log_path": "/home/baitian6641/Gemma-4.1-26B-A4B/work/logs/v61_dflash_specloop_train.log",
+        "output_dir": "/home/baitian6641/Gemma-4.1-26B-A4B/work/v61_dflash_specloop_sidecars",
+        "config": "steps=1000, grad_accum=2, seq_len=2048, block_size=16, num_anchors=16, hot_vocab=32768, lr=3e-4 (5% warmup, FP32 master + BF16 autocast)",
+        "preflight_verified": "3/3 steps passed (RTX 5070 Ti 11.15/15.53 GiB with 104/128 experts + 167M DFlash + SpecLoop, PRO 4000 8.26/23.48 GiB, 4764 frozen tensors 10.69 GB byte_diff==0)"
+      },
+      "interdisciplinary_rsi_runner": {
+        "script": "scripts/run_v61_interdisciplinary_rsi.py",
+        "dry_run_and_live_web_verified": "PASSED in 1.70s (contamination_leaks=0, 1024x1024 OKLCH quad-panel rendered, live OpenROAD docs retrieved, web_loop_reward=1.0, InterEGRSupervisoryGovernor code_sha256_preserved=true)"
+      }
     },
     "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (10/12 loop layers HBM in train, 104/128 hot experts in eval, DFlash-DSpark, SpecLoop, ShadowMXFP8LMHead, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
     "orthogonal_two_layer_speculation": {

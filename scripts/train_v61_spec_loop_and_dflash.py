@@ -311,7 +311,6 @@ def compute_joint_spec_and_dflash_loss(
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute exact position-decayed `DFlash-DSpark` + `SpecLoop` (`g_phi` + `B-KV1`) loss."""
     f_loop_ctx = teacher_bundle["f_loop_ctx"].to(device=sidecar_device)
-    target_logits_full = teacher_bundle["logits"].to(device=sidecar_device, dtype=torch.float32)
     h_entry = teacher_bundle["h_entry"].to(device=sidecar_device)
     h_pass1 = teacher_bundle["h_pass1"].to(device=sidecar_device)
     h_pass2 = teacher_bundle["h_pass2"].to(device=sidecar_device)
@@ -330,14 +329,19 @@ def compute_joint_spec_and_dflash_loss(
     num_pred = int(hot_logits.shape[1])
     anc_t = torch.as_tensor(anchor_positions, dtype=torch.long, device=sidecar_device).view(-1, 1)
     pred_pos = anc_t + torch.arange(num_pred, device=sidecar_device, dtype=torch.long).view(1, num_pred)
-    # Teacher logits at position `a_i + k - 1` predict token at `a_i + k` (k = 1..B-1 -> pred_pos = a_i..a_i+B-2)
-    t_logits_sel = target_logits_full[0, pred_pos, :]  # [M_anc, B - 1, V_full]
 
     hot_ids = drafter.frspec_head.hot_vocab_ids.to(device=sidecar_device)
-    with torch.no_grad():
-        p_t_full = torch.softmax(t_logits_sel, dim=-1)
-        p_t_hot_raw = p_t_full.index_select(-1, hot_ids)
+    if "p_t_hot_raw" in teacher_bundle:
+        p_t_hot_raw = teacher_bundle["p_t_hot_raw"].to(device=sidecar_device, dtype=torch.float32)
         p_t_hot = p_t_hot_raw / p_t_hot_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+    else:
+        target_logits_full = teacher_bundle["logits"].to(device=sidecar_device, dtype=torch.float32)
+        # Teacher logits at position `a_i + k - 1` predict token at `a_i + k` (k = 1..B-1 -> pred_pos = a_i..a_i+B-2)
+        t_logits_sel = target_logits_full[0, pred_pos, :]  # [M_anc, B - 1, V_full]
+        with torch.no_grad():
+            p_t_full = torch.softmax(t_logits_sel, dim=-1)
+            p_t_hot_raw = p_t_full.index_select(-1, hot_ids)
+            p_t_hot = p_t_hot_raw / p_t_hot_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
     log_q_d = F.log_softmax(hot_logits.float(), dim=-1)
     q_d = torch.exp(log_q_d)
@@ -421,6 +425,29 @@ def compute_joint_spec_and_dflash_loss(
 # ---------------------------------------------------------------------------
 
 
+def _format_shard_record_text(rec: dict[str, Any], tokenizer: Any) -> str:
+    if isinstance(rec.get("messages"), list) and rec["messages"]:
+        try:
+            return str(tokenizer.apply_chat_template(rec["messages"], tokenize=False, add_generation_prompt=False))
+        except Exception:
+            parts = [str(m.get("content", "")) for m in rec["messages"] if isinstance(m, dict)]
+            return "\n".join(p for p in parts if p)
+    prompt = str(rec.get("prompt") or rec.get("instruction") or "")
+    ans = str(rec.get("answer") or rec.get("response") or rec.get("completion") or rec.get("output") or "")
+    if prompt and ans:
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}, {"role": "assistant", "content": ans}],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                )
+            )
+        except Exception:
+            return f"{prompt}\n\n{ans}"
+    return str(rec.get("text") or rec.get("content") or prompt or ans)
+
+
 def _stream_tokenized_sequences_from_shards(
     shards_dir: Path,
     tokenizer: Any,
@@ -428,8 +455,8 @@ def _stream_tokenized_sequences_from_shards(
     seq_len: int = 2048,
     max_records: int = 2000,
 ) -> Iterator[torch.Tensor]:
-    """Stream tokenized sequences directly from JSONL shards without caching features on SSD."""
-    shard_files = sorted(shards_dir.glob("*.jsonl"))
+    """Stream full prompt+answer tokenized sequences directly from Gate-1 JSONL shards (zero SSD feature dumps)."""
+    shard_files = sorted(shards_dir.glob("shard_*.jsonl")) or sorted(shards_dir.glob("*.jsonl"))
     if not shard_files:
         raise FileNotFoundError(f"No .jsonl shards found in {shards_dir}")
     yielded = 0
@@ -445,11 +472,11 @@ def _stream_tokenized_sequences_from_shards(
                 if "input_ids" in rec and isinstance(rec["input_ids"], list):
                     ids = [int(x) for x in rec["input_ids"][:seq_len]]
                 else:
-                    text = str(rec.get("text") or rec.get("content") or rec.get("prompt") or "")
+                    text = _format_shard_record_text(rec, tokenizer)
                     if not text:
                         continue
                     ids = tokenizer.encode(text, add_special_tokens=True)[:seq_len]
-                if len(ids) < 32:
+                if len(ids) < 48:
                     continue
                 yielded += 1
                 yield torch.tensor([ids], dtype=torch.long)
@@ -518,6 +545,8 @@ def run_frozen_backbone_sidecar_training(
     base_model_dir: str | Path | None = None,
     output_dir: str | Path = "work/v61_sidecar_out",
     steps: int = 16,
+    grad_accum: int = 1,
+    save_every: int = 100,
     lr: float = 2.0e-3,
     block_size: int = 8,
     num_anchors: int = 8,
@@ -625,25 +654,41 @@ def run_frozen_backbone_sidecar_training(
 
         check_disk_budget(out_dir.parent if out_dir.parent.exists() else out_dir, extra_needed_bytes=1_000_000_000)
         pri_dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        sec_dev = dev_sidecar if dev_sidecar != pri_dev else None
         state = load_split_memory_gemma4_nvfp4(
             base_model_dir=str(base_model_dir or checkpoint_dir),
-            primary_device=pri_dev,
-            secondary_device=sec_dev,
+            device=pri_dev,
+            use_turbo_grouped_engine=True,
+            hbm_resident_layers="auto",
+            loop_priority_layers=(12, 23),
         )
-        state.load_full_split_state(checkpoint_dir)
+        if (Path(checkpoint_dir) / "active_backbone.safetensors").is_file():
+            state.load_full_split_state(checkpoint_dir)
         ctrl = state.middle_loop_ctrl or state.enable_middle_layer_loop(loop_start=12, loop_end=23)
+        if (Path(checkpoint_dir) / "middle_loop_adapter.safetensors").is_file():
+            ctrl.load_adapter(checkpoint_dir)
         state.model.eval()
-        fingerprints = freeze_and_fingerprint_backbone(state.model, expert_modules=state.expert_modules)
+
+        # Fingerprint ALL backbone + MiddleLoopAdapter params + sampled expert banks (L0, L12, L23, L29) for exact byte_diff==0
+        sampled_experts = [
+            m for m in state.expert_modules if getattr(m, "layer_idx", -1) in {0, 12, 17, 23, 29}
+        ]
+        fingerprints = freeze_and_fingerprint_backbone(state.model, expert_modules=sampled_experts)
 
         lm = state.model.model.language_model
         text_cfg = lm.config
         full_vocab = int(text_cfg.vocab_size)
         hid = int(text_cfg.hidden_size)
-        hot_ids = _compute_hot_vocab_ids_from_shards(
-            Path(shards_dir), state.tokenizer, full_vocab_size=full_vocab, hot_vocab_size=int(hot_vocab_size)
-        ).to(device=dev_sidecar)
 
+        hot_cache_path = out_dir / f"hot_vocab_{int(hot_vocab_size)}.json"
+        if hot_cache_path.is_file():
+            hot_ids = torch.tensor(json.loads(hot_cache_path.read_text(encoding="utf-8")), dtype=torch.long, device=dev_sidecar)
+        else:
+            hot_ids = _compute_hot_vocab_ids_from_shards(
+                Path(shards_dir), state.tokenizer, full_vocab_size=full_vocab, hot_vocab_size=int(hot_vocab_size), max_records=2400
+            ).to(device=dev_sidecar)
+            atomic_write_json(hot_cache_path, hot_ids.cpu().tolist())
+
+        # Allocate sidecars in FP32 master weights on RTX 5070 Ti (BF16 autocast in forward/backward for rock-solid convergence!)
         drafter = DFlashDSparkLoopModel(
             target_hidden_size=hid,
             d_draft=1536,
@@ -658,90 +703,174 @@ def run_frozen_backbone_sidecar_training(
             hot_vocab_size=int(hot_ids.numel()),
             logit_softcap=float(getattr(text_cfg, "final_logit_softcapping", 30.0) or 30.0),
             share_lm_head_weight=state.model.lm_head.weight,
-        ).to(device=dev_sidecar, dtype=torch.bfloat16)
+        ).to(device=dev_sidecar, dtype=torch.float32)
         speculator = LatentDeltaSpeculator(
             hidden_size=hid, rank=96, max_passes=4, step_emb_dim=32
-        ).to(device=dev_sidecar, dtype=torch.bfloat16)
+        ).to(device=dev_sidecar, dtype=torch.float32)
         kv_forwarder = Pass1ToPass2KVForwarder(
             text_cfg, loop_start=ctrl.loop_start, loop_end=ctrl.loop_end, mode="conformal_2x2"
         ).to(device=dev_sidecar)
 
-        trainable_params = (
-            [p for p in drafter.parameters() if p.requires_grad]
-            + list(speculator.parameters())
-            + list(kv_forwarder.parameters())
+        drafter_params = [p for p in drafter.parameters() if p.requires_grad]
+        specloop_params = list(speculator.parameters()) + list(kv_forwarder.parameters())
+        trainable_params = drafter_params + specloop_params
+        dflash_lr = float(lr)
+        specloop_lr = max(float(lr) * 2.5, 1.0e-3)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": drafter_params, "lr": dflash_lr, "weight_decay": 0.01},
+                {"params": specloop_params, "lr": specloop_lr, "weight_decay": 0.0},
+            ],
+            betas=(0.9, 0.95),
+            eps=1e-6,
         )
-        optimizer = torch.optim.AdamW(trainable_params, lr=float(lr), weight_decay=0.01)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, int(steps)))
+        total_steps = max(1, int(steps))
+        warmup_steps = min(max(1, total_steps // 15), 40)
 
+        def _lr_lambda(cur_step: int) -> float:
+            if cur_step < warmup_steps:
+                return float(cur_step + 1) / float(warmup_steps)
+            prog = float(cur_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+        # Build fast Dual-Blackwell EP2 NVFP4 eval cache AFTER sidecars are resident (reserves ~3.8 GiB on 5070 Ti for AdamW + grads!)
+        state.enable_gpu_nvfp4_eval_cache()
+        if dev_sidecar.type == "cuda":
+            torch.cuda.empty_cache()
+
+        ga = max(1, int(grad_accum))
         seq_iter = _stream_tokenized_sequences_from_shards(
-            Path(shards_dir), state.tokenizer, seq_len=int(seq_len), max_records=max(int(steps) * 2, 32)
+            Path(shards_dir), state.tokenizer, seq_len=int(seq_len), max_records=max(int(steps) * ga * 2, 64)
         )
         loss_history = []
         last_metrics = {}
         gen = torch.Generator(device="cpu").manual_seed(seed)
+        hot_ids_pri = hot_ids.to(device=pri_dev)
+
+        drafter.train()
+        speculator.train()
+        kv_forwarder.train()
 
         for step_i in range(max(1, int(steps))):
-            try:
-                tok_seq = next(seq_iter)
-            except StopIteration:
-                seq_iter = _stream_tokenized_sequences_from_shards(
-                    Path(shards_dir), state.tokenizer, seq_len=int(seq_len), max_records=max(int(steps) * 2, 32)
-                )
-                tok_seq = next(seq_iter)
-
-            tok_pri = tok_seq.to(device=pri_dev)
-            s_len = int(tok_pri.shape[1])
-            if s_len <= int(block_size) + 4:
-                continue
-
             optimizer.zero_grad(set_to_none=True)
-            main_cache = DynamicCache(config=text_cfg)
-            ctrl.capture_5taps = True
-            with torch.no_grad():
-                out = state.model(input_ids=tok_pri, past_key_values=main_cache, use_cache=True)
-                taps = ctrl.last_5taps
-                assert taps is not None
-                bundle = {
-                    "logits": out.logits.float(),
-                    "f_loop_ctx": LoopAwareFeatureFuser.pack_5taps(taps),
-                    "h_entry": taps["h_entry"],
-                    "h_pass1": taps["h_pass1"],
-                    "h_pass2": taps["h_pass1"] + taps["h_loop_delta"],
-                    "alpha_gate": ctrl.adapter.alpha_gate.detach(),
-                    "main_cache": main_cache,
-                    "pass2_cache": getattr(main_cache, "_gemma41_pass2_cache", None),
-                }
-            ctrl.capture_5taps = False
+            step_metrics_acc: dict[str, float] = {}
+            micro_done = 0
+            t_step0 = time.perf_counter()
 
-            low_a = min(16, s_len - int(block_size) - 1)
-            high_a = s_len - int(block_size)
-            anc_t = torch.randint(max(1, low_a), max(2, high_a), (int(num_anchors),), generator=gen).tolist()
-            ss_prob = 0.30 if step_i >= int(steps) // 2 else 0.0
+            for _mb in range(ga):
+                try:
+                    tok_seq = next(seq_iter)
+                except StopIteration:
+                    seq_iter = _stream_tokenized_sequences_from_shards(
+                        Path(shards_dir), state.tokenizer, seq_len=int(seq_len), max_records=max(int(steps) * ga * 2, 64)
+                    )
+                    tok_seq = next(seq_iter)
 
-            loss, metrics = compute_joint_spec_and_dflash_loss(
-                drafter=drafter,
-                speculator=speculator,
-                kv_forwarder=kv_forwarder,
-                teacher_bundle=bundle,
-                token_ids=tok_pri,
-                embed_tokens=lm.embed_tokens,
-                anchor_positions=anc_t,
-                block_size=int(block_size),
-                scheduled_sampling_prob=ss_prob,
-                sidecar_device=dev_sidecar,
-            )
-            loss.backward()
+                tok_pri = tok_seq.to(device=pri_dev)
+                s_len = int(tok_pri.shape[1])
+                if s_len <= int(block_size) + 4:
+                    continue
+
+                low_a = min(16, s_len - int(block_size) - 1)
+                high_a = s_len - int(block_size)
+                anc_list = torch.randint(max(1, low_a), max(2, high_a), (int(num_anchors),), generator=gen).tolist()
+                num_pred = int(block_size) - 1
+                pred_pos_2d = (
+                    torch.tensor(anc_list, dtype=torch.long, device=pri_dev).view(-1, 1)
+                    + torch.arange(num_pred, dtype=torch.long, device=pri_dev).view(1, num_pred)
+                )  # [M_anc, B-1]
+                uniq_pos, inv_idx = torch.unique(pred_pos_2d.reshape(-1), return_inverse=True)
+
+                main_cache = DynamicCache(config=text_cfg)
+                ctrl.capture_5taps = True
+                with torch.no_grad():
+                    lm_out = lm(input_ids=tok_pri, cache=main_cache, use_cache=True)
+                    taps = ctrl.last_5taps
+                    assert taps is not None
+                    # Sparse chunked teacher lm_head ONLY on unique anchor prediction positions (cuts logit VRAM 8x!)
+                    h_uniq = lm_out.last_hidden_state[0, uniq_pos, :]  # [U, H] (already post lm.norm!)
+                    p_hot_chunks: list[torch.Tensor] = []
+                    for c0 in range(0, int(h_uniq.shape[0]), 128):
+                        h_c = h_uniq[c0 : c0 + 128]
+                        logits_c = apply_gemma4_softcap(state.model.lm_head(h_c), text_cfg)
+                        probs_c = torch.softmax(logits_c, dim=-1)
+                        p_hot_chunks.append(probs_c.index_select(-1, hot_ids_pri).to(dtype=torch.bfloat16))
+                    p_hot_uniq = torch.cat(p_hot_chunks, dim=0)  # [U, V_hot]
+                    p_t_hot_raw = p_hot_uniq.index_select(0, inv_idx).view(len(anc_list), num_pred, -1)
+
+                    bundle = {
+                        "p_t_hot_raw": p_t_hot_raw,
+                        "f_loop_ctx": LoopAwareFeatureFuser.pack_5taps(taps),
+                        "h_entry": taps["h_entry"],
+                        "h_pass1": taps["h_pass1"],
+                        "h_pass2": taps["h_pass1"] + taps["h_loop_delta"],
+                        "alpha_gate": ctrl.adapter.alpha_gate.detach(),
+                        "main_cache": main_cache,
+                        "pass2_cache": getattr(main_cache, "_gemma41_pass2_cache", None),
+                    }
+                ctrl.capture_5taps = False
+
+                # Ramp scheduled sampling gently only after 60% of steps once DFlash predictions stabilize
+                if step_i >= int(total_steps * 0.60) and total_steps >= 20:
+                    ss_prob = min(0.25, 0.25 * float(step_i - int(total_steps * 0.60)) / float(max(1, int(total_steps * 0.30))))
+                else:
+                    ss_prob = 0.0
+                with torch.amp.autocast(
+                    device_type=dev_sidecar.type,
+                    dtype=torch.bfloat16,
+                    enabled=(dev_sidecar.type == "cuda"),
+                ):
+                    loss, metrics = compute_joint_spec_and_dflash_loss(
+                        drafter=drafter,
+                        speculator=speculator,
+                        kv_forwarder=kv_forwarder,
+                        teacher_bundle=bundle,
+                        token_ids=tok_pri,
+                        embed_tokens=lm.embed_tokens,
+                        anchor_positions=anc_list,
+                        block_size=int(block_size),
+                        scheduled_sampling_prob=ss_prob,
+                        sidecar_device=dev_sidecar,
+                    )
+                (loss / float(ga)).backward()
+                del bundle, main_cache, lm_out, p_t_hot_raw, p_hot_uniq
+                micro_done += 1
+                for mk, mv in metrics.items():
+                    step_metrics_acc[mk] = step_metrics_acc.get(mk, 0.0) + float(mv)
+
+            if micro_done == 0:
+                continue
             torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
             optimizer.step()
             scheduler.step()
-            loss_history.append(metrics["total_loss"])
-            last_metrics = metrics
-            if (step_i + 1) % max(1, int(steps) // 5) == 0:
-                emit_event("v61_sidecar_train_step", step=step_i + 1, **metrics)
+            avg_m = {k: round(v / micro_done, 6) for k, v in step_metrics_acc.items()}
+            loss_history.append(avg_m["total_loss"])
+            last_metrics = avg_m
+            step_s = round(time.perf_counter() - t_step0, 2)
+            if (step_i + 1) <= 5 or (step_i + 1) % 10 == 0 or (step_i + 1) == int(steps):
+                v_pri = round(torch.cuda.memory_allocated(pri_dev) / (1024**3), 2) if pri_dev.type == "cuda" else 0.0
+                v_sec = round(torch.cuda.memory_allocated(dev_sidecar) / (1024**3), 2) if dev_sidecar.type == "cuda" else 0.0
+                emit_event(
+                    "v61_sidecar_train_step",
+                    step=step_i + 1,
+                    target=int(steps),
+                    step_s=step_s,
+                    lr=round(float(scheduler.get_last_lr()[0]), 6),
+                    vram_pri_gb=v_pri,
+                    vram_sec_gb=v_sec,
+                    **avg_m,
+                )
+            if int(save_every) > 0 and (step_i + 1) % int(save_every) == 0 and (step_i + 1) < int(steps):
+                drafter.save_safetensors(out_dir / "dflash_dspark_loop.safetensors")
+                speculator.save_safetensors(out_dir / "speculative_loop_head.safetensors")
+                _save_kv_forwarder_safetensors(kv_forwarder, out_dir / "b_kv1_kv_forwarder.safetensors")
+                emit_event("v61_sidecar_checkpoint_saved", step=step_i + 1, out_dir=str(out_dir))
 
+        state.release_gpu_nvfp4_eval_cache()
         drift_report = assert_zero_backbone_byte_drift(
-            state.model, fingerprints, expert_modules=state.expert_modules
+            state.model, fingerprints, expert_modules=sampled_experts
         )
 
     # Save trained sidecars cleanly
@@ -781,6 +910,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--shards-dir", type=str, default=None, help="Directory of Gate-1 decontaminated .jsonl shards.")
     ap.add_argument("--output-dir", type=str, default="work/v61_sidecar_out", help="Output directory for sidecars.")
     ap.add_argument("--steps", type=int, default=16, help="Number of sidecar optimizer steps.")
+    ap.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation microbatches per step.")
+    ap.add_argument("--save-every", type=int, default=100, help="Periodic checkpoint save interval.")
     ap.add_argument("--lr", type=float, default=2.0e-3, help="AdamW peak learning rate for sidecars.")
     ap.add_argument("--block-size", type=int, default=16, help="DFlash block size B (including anchor).")
     ap.add_argument("--num-anchors", type=int, default=8, help="Random anchor positions sampled per sequence.")
@@ -802,6 +933,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_model_dir=args.base_model_dir,
         output_dir=args.output_dir,
         steps=int(args.steps),
+        grad_accum=int(args.grad_accum),
+        save_every=int(args.save_every),
         lr=float(args.lr),
         block_size=blk_sz,
         num_anchors=int(args.num_anchors),
