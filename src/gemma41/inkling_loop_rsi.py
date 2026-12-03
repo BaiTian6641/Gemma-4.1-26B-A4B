@@ -1585,20 +1585,22 @@ def materialize_blind_troubleshoot_workspace(ws: Path, idx: int, *, seed: int = 
             "`calc_pkg/engine.py` and `calc_pkg/rules.py`. Fix the package cleanly while preserving `DEFAULT_OFFSET = 5` "
             "exportable from `calc_pkg.engine` and `run_batch` exportable from `calc_pkg`."
         )
-        inspect_cmd = "ls -la calc_pkg && head -n 30 calc_pkg/*.py && python3 -c 'import calc_pkg' || true"
+        inspect_cmd = "ls -la calc_pkg && head -n 30 calc_pkg/*.py && python3 -B -c 'import calc_pkg' || true"
         fix_cmd = (
+            "rm -rf calc_pkg/__pycache__ && "
             "cat <<'PYEOF' > calc_pkg/engine.py\n"
+            "# Break circular import by defining exported constant before importing submodule\n"
             "DEFAULT_OFFSET = 5\n\n"
             "from .rules import scale_val\n\n"
             "def run_batch(nums: list[int]) -> list[int]:\n"
             "    return [scale_val(n) for n in nums]\n"
             "PYEOF\n"
-            "python3 -c 'import calc_pkg; from calc_pkg.engine import DEFAULT_OFFSET; print(DEFAULT_OFFSET, calc_pkg.run_batch([2, 4]))'"
+            "python3 -B -c 'import calc_pkg; from calc_pkg.engine import DEFAULT_OFFSET; print(DEFAULT_OFFSET, calc_pkg.run_batch([2, 4]))'"
         )
 
         def _verify() -> tuple[bool, str]:
             cp = subprocess.run(
-                [sys.executable, "-c", "import calc_pkg; from calc_pkg.engine import DEFAULT_OFFSET; print(calc_pkg.run_batch([2, 4]), DEFAULT_OFFSET)"],
+                [sys.executable, "-B", "-c", "import calc_pkg; from calc_pkg.engine import DEFAULT_OFFSET; print(calc_pkg.run_batch([2, 4]), DEFAULT_OFFSET)"],
                 cwd=str(ws),
                 capture_output=True,
                 text=True,
