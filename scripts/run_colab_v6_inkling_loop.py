@@ -504,7 +504,17 @@ def main() -> None:
     )
 
     vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0.0
-    hbm_layers = 30 if vram_gib >= 65.0 else (18 if vram_gib >= 35.0 else 0)
+    num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if vram_gib >= 65.0:
+        hbm_layers = 30
+    elif vram_gib >= 35.0:
+        hbm_layers = 18
+    elif num_gpus >= 2:
+        # Dual-Blackwell (`24 GB RTX PRO 4000` + `16 GB RTX 5070 Ti`): pin 9 expert banks onto `cuda:1`
+        # while keeping `0` expert banks on `cuda:0` so `cuda:0` has >8.5 GiB headroom for 42-layer loop + Vision!
+        hbm_layers = 9
+    else:
+        hbm_layers = 0
 
     base_dir = args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4"
     bundle = load_split_memory_gemma4_nvfp4(
@@ -599,7 +609,7 @@ def main() -> None:
             **restored,
             **ctrl.adapter.gate_telemetry(),
         )
-        if shutil.disk_usage(args.work_root).free < int(95 * (1024**3)) and slot_v5.is_dir():
+        if str(args.work_root).startswith("/content") and shutil.disk_usage(args.work_root).free < int(95 * (1024**3)) and slot_v5.is_dir():
             shutil.rmtree(slot_v5, ignore_errors=True)
 
     coproc = ArcB50ClientBridge()

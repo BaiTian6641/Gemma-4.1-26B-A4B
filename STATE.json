@@ -232,8 +232,9 @@
     }
   },
   "colab_v6_inkling_loop_campaign": {
-    "status": "launching_on_school_colab_g4",
-    "warmstart": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a (colab_v5_omni_rsi, step=7, immutable)",
+    "status": "running_on_local_dual_blackwell_workstation",
+    "compute_host": "192.168.8.235 (RTX PRO 4000 Blackwell 24GB + RTX 5070 Ti 16GB Dual-Blackwell)",
+    "warmstart": "slot_colab_v5_omni_rsi (TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a, step=7, immutable)",
     "pingpong_repos": [
       "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
       "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-b"
@@ -244,17 +245,18 @@
       "effective_num_layers": 42,
       "effective_active_params_billions": 5.3,
       "step0_forward_max_abs_diff": 0.0,
-      "local_gpu_pytest": "tests/test_v6_inkling_loop.py (2/2 passed on RTX PRO 4000 Blackwell)"
+      "local_gpu_pytest": "tests/test_v6_inkling_loop.py (2/2 passed on RTX PRO 4000 Blackwell)",
+      "real_26b_preflight": "2/2 steps passed (text peak_vram=14.01GB, multimodal wireframe ORPO peak_vram=15.63GB, alpha_abs_max=0.0036)"
     },
     "schedule": {
-      "stage1_loop_and_action_commit_steps": 140,
-      "max_seq_len": 12288,
+      "stage1_loop_and_action_commit_steps": 100,
+      "max_seq_len": 8192,
       "multimodal_wireframe_orpo_every": 6,
       "stage2_live_looped_rsi_rounds": 3,
-      "distill_steps_per_round": 36,
+      "distill_steps_per_round": 32,
       "post_rsi_polish_steps": 20
     },
-    "available_compute_units_at_launch": 230.86
+    "school_colab_cu_preserved": 230.86
   },
   "colab_v5_omni_rsi_campaign": {
     "status": "completed_all_6_rounds_and_24step_polish_synced_v5_a",

@@ -719,6 +719,9 @@ def load_split_memory_gemma4_nvfp4(
                 num_hbm = 0
         else:
             num_hbm = max(0, min(num_layers, int(hbm_resident_layers)))
+            if sec_dev is not None and sec_dev.type == "cuda" and num_hbm > 0:
+                sec_total_gib = torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
+                sec_hbm_layers = min(num_hbm, min(9, max(0, int((sec_total_gib - 6.8) // 0.90))))
 
         emit_event(
             "allocating_3d_turbo_expert_banks",
