@@ -244,21 +244,34 @@ def run_v6_stage1_loop_and_action_commit(
                 for k, v in n_enc.items()
                 if k not in ("input_ids", "attention_mask") and hasattr(v, "to")
             }
+            with torch.no_grad():
+                lp_neg_det, _, _ = _chunked_softcapped_seq_logprob(
+                    bundle.model, n_ids, n_enc["attention_mask"].to(dev), n_lbl, extra_forward_kwargs=extra_n, chunk_size=128
+                )
             lp_pos, sft_nll, _ = _chunked_softcapped_seq_logprob(
-                bundle.model, p_ids, p_enc["attention_mask"].to(dev), p_lbl, extra_forward_kwargs=extra_p
+                bundle.model, p_ids, p_enc["attention_mask"].to(dev), p_lbl, extra_forward_kwargs=extra_p, chunk_size=128
             )
+            u_leaf = lp_pos.detach().clone().requires_grad_(True)
+            v_leaf = lp_neg_det.detach().clone().requires_grad_(True)
+            u_c = u_leaf.clamp(max=-1e-6)
+            v_c = v_leaf.clamp(max=-1e-6)
+            lo_leaf = (u_c - torch.log1p(-torch.exp(u_c))) - (v_c - torch.log1p(-torch.exp(v_c)))
+            pref_term = 0.25 * (-F.logsigmoid(lo_leaf).mean())
+            pref_term.backward()
+            w_pos = u_leaf.grad.detach()
+            w_neg = v_leaf.grad.detach()
+            step_loss = float((sft_nll.detach() + pref_term.detach()).item())
+
+            (sft_nll + (lp_pos * w_pos).sum()).backward()
+            del lp_pos, sft_nll
+
             lp_neg, _, _ = _chunked_softcapped_seq_logprob(
-                bundle.model, n_ids, n_enc["attention_mask"].to(dev), n_lbl, extra_forward_kwargs=extra_n
+                bundle.model, n_ids, n_enc["attention_mask"].to(dev), n_lbl, extra_forward_kwargs=extra_n, chunk_size=128
             )
-            lp_p_c = lp_pos.clamp(max=-1e-6)
-            lp_n_c = lp_neg.clamp(max=-1e-6)
-            log_odds = (lp_p_c - torch.log1p(-torch.exp(lp_p_c))) - (lp_n_c - torch.log1p(-torch.exp(lp_n_c)))
-            mm_loss = sft_nll + 0.25 * (-F.logsigmoid(log_odds).mean())
-            mm_loss.backward()
-            step_loss = float(mm_loss.detach().item())
+            ((lp_neg * w_neg).sum()).backward()
             mm_orpo_losses.append(round(step_loss, 5))
             mm_steps_run += 1
-            del mm_loss, lp_pos, lp_neg, sft_nll, p_ids, n_ids, p_lbl, n_lbl, extra_p, extra_n
+            del lp_neg, lp_neg_det, u_leaf, v_leaf, pref_term, p_ids, n_ids, p_lbl, n_lbl, extra_p, extra_n
         else:
             if a_cursor > 0 and a_cursor % len(action_pool) == 0:
                 rng.shuffle(action_pool)
