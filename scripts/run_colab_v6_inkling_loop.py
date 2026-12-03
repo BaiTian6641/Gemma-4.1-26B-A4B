@@ -164,9 +164,15 @@ def run_v6_stage1_loop_and_action_commit(
                 replay_pool.append(r)
 
     proc = getattr(bundle, "processor", None)
+    dev_vram_gib = (
+        torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+        if (dev.type == "cuda" and torch.cuda.is_available())
+        else 0.0
+    )
     moved_vision = bundle.set_vision_tower_mode(device=dev, trainable=(proc is not None))
     bundle.model.train()
-    enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=12)
+    if dev_vram_gib >= 65.0:
+        enable_selective_gemma4_checkpointing(bundle.model, uncheckpointed_sliding_layers=8)
     bundle.set_expert_lr(lr)
     unfreeze_info = bundle.configure_partial_expert_unfreeze(
         freeze_layers_below=6,
@@ -289,7 +295,7 @@ def run_v6_stage1_loop_and_action_commit(
                 cur_lbl = b["labels"]
                 cur_pos = b["position_ids"]
                 cur_seg = b["segment_ids"]
-                rungs = [len(cur_ids)] + [r for r in (10240, 8192, 6144, 4096) if r < len(cur_ids)]
+                rungs = [len(cur_ids)] + [r for r in (10240, 8192, 6144, 4096, 2048) if r < len(cur_ids)]
                 for r_i, try_len in enumerate(rungs):
                     inp = lbl = pos = attn = raw_l = None
                     try:
