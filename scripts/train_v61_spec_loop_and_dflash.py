@@ -305,7 +305,7 @@ def compute_joint_spec_and_dflash_loss(
     embed_tokens: nn.Module,
     anchor_positions: Sequence[int],
     block_size: int = 16,
-    gamma_decay: float = 7.0,
+    gamma_decay: float = 3.0,
     scheduled_sampling_prob: float = 0.0,
     sidecar_device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -353,8 +353,10 @@ def compute_joint_spec_and_dflash_loss(
         w_k = torch.exp(-k_idx / float(gamma_decay))
         w_k = w_k / w_k.sum().clamp_min(1e-8)  # Normalized across slots
 
-        # KL(p_t || q_d)
+        # KL(p_t || q_d) + sharpened top-1 greedy CE on hot vocab
         kl_slot = (p_t_hot * (torch.log(p_t_hot.clamp_min(1e-8)) - log_q_d)).sum(dim=-1)  # [M_anc, B - 1]
+        top1_hot = p_t_hot.argmax(dim=-1)  # [M_anc, B - 1]
+        ce_top1_slot = -log_q_d.gather(-1, top1_hot.unsqueeze(-1)).squeeze(-1)  # [M_anc, B - 1]
         # TV acceptance surrogate: ||p_t - q_d||_1
         tv_slot = (p_t_hot - q_d).abs().sum(dim=-1)  # [M_anc, B - 1]
         # Expected theoretical acceptance indicator I_acc = sg(sum_{v in V_hot} min(p_t_raw(v), q_d(v)))
@@ -362,7 +364,7 @@ def compute_joint_spec_and_dflash_loss(
             i_acc_target = torch.minimum(p_t_hot_raw, q_d.detach()).sum(dim=-1).clamp(0.0, 1.0)
         bce_surv_slot = F.binary_cross_entropy(surv_probs.float().clamp(1e-6, 1.0 - 1e-6), i_acc_target, reduction="none")
 
-        loss_dflash_per_slot = (kl_slot + 0.5 * tv_slot + 0.3 * bce_surv_slot).mean(dim=0)  # [B - 1]
+        loss_dflash_per_slot = (kl_slot + 0.30 * ce_top1_slot + 0.5 * tv_slot + 0.3 * bce_surv_slot).mean(dim=0)  # [B - 1]
         loss_dflash = (loss_dflash_per_slot * w_k).sum()
 
         # 2. Layer 1: SpecLoop `LatentDeltaSpeculator` (`g_phi`) loss
@@ -410,10 +412,16 @@ def compute_joint_spec_and_dflash_loss(
 
         loss_spec_loop = 2.0 * loss_latent + 0.5 * loss_risk_bce + 0.25 * loss_bkv1
         total_loss = loss_dflash + loss_spec_loop
+    with torch.no_grad():
+        pred_top1_hot = hot_logits.detach().argmax(dim=-1)  # [M_anc, B - 1]
+        slot0_top1_acc = float((pred_top1_hot[:, 0] == top1_hot[:, 0]).float().mean().item())
+        slot0_kl = float(kl_slot[:, 0].detach().mean().item())
     metrics = {
         "total_loss": float(total_loss.detach().item()),
         "dflash_loss": float(loss_dflash.detach().item()),
         "kl_mean": float(kl_slot.detach().mean().item()),
+        "slot0_kl": slot0_kl,
+        "slot0_top1_acc": slot0_top1_acc,
         "tv_mean": float(tv_slot.detach().mean().item()),
         "surv_bce": float(bce_surv_slot.detach().mean().item()),
         "spec_loop_loss": float(loss_spec_loop.detach().item()),

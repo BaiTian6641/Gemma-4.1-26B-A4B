@@ -513,7 +513,6 @@ def _collect_v61_interdisciplinary_live_episodes(
 
     won_records: list[dict[str, Any]] = []
     governor = InterEGRSupervisoryGovernor()
-    judge = InterEGRRedlineJudge()
     surr = TorchPlaceSurrogate(device=bundle.primary_device, grid_size=64)
     renderer = LayoutDiagnosticCanvasRenderer()
 
@@ -624,68 +623,73 @@ def _collect_v61_interdisciplinary_live_episodes(
     uw_tasks = uw_gen.generate_suite(n_per_kind=1)[:3]
     uw_passed = 0
     for ut in uw_tasks:
-        res_loop = run_two_turn_redline_revision_loop(
-            task=ut,
-            generate_fn=lambda p: _gen_chat([{"role": "user", "content": p}], temp=0.25, max_tok=576),
-            judge=judge,
-        )
-        final_reply = str(res_loop.get("final_response") or "")
-        if res_loop.get("final_passed") and final_reply:
-            sha = hashlib.sha256(f"{ut.get('prompt', '')}\n{final_reply}".encode("utf-8")).hexdigest()
-            if sha not in seen_shas:
-                seen_shas.add(sha)
-                uw_passed += 1
-                won_records.append(
-                    {
-                        "sample_id": f"v61_uw_r{round_idx}_{ut.get('id', 'uw')}",
-                        "domain": "uw_comm_ethics",
-                        "messages": [
-                            {"role": "user", "content": str(ut.get("prompt", ""))},
-                            {"role": "assistant", "content": final_reply},
-                        ],
-                        "sha256": sha,
-                    }
-                )
+        try:
+            res_loop = run_two_turn_redline_revision_loop(
+                task=ut,
+                draft_fn=lambda p: _gen_chat([{"role": "user", "content": p}], temp=0.25, max_tok=576),
+                revise_fn=lambda p: _gen_chat([{"role": "user", "content": p}], temp=0.20, max_tok=576),
+            )
+            final_reply = str(res_loop.get("turn2_revision") or res_loop.get("turn1_draft") or "")
+            if res_loop.get("final_passed") and final_reply:
+                sha = hashlib.sha256(f"{ut.get('prompt', '')}\n{final_reply}".encode("utf-8")).hexdigest()
+                if sha not in seen_shas:
+                    seen_shas.add(sha)
+                    uw_passed += 1
+                    won_records.append(
+                        {
+                            "sample_id": f"v61_uw_r{round_idx}_{ut.get('id', 'uw')}",
+                            "domain": "uw_comm_ethics",
+                            "messages": [
+                                {"role": "user", "content": str(ut.get("prompt", ""))},
+                                {"role": "assistant", "content": final_reply},
+                            ],
+                            "sha256": sha,
+                        }
+                    )
+        except Exception as exc:
+            emit_event("v61_uw_task_error", round=round_idx, task_id=str(ut.get("id", "uw")), error=f"{type(exc).__name__}: {exc}")
 
     # 3. First-Principles Chip Layout + Cross-Domain Isomorphism RSI (2 tasks/round)
     chip_gen = ParametricChipLayoutTaskGenerator(seed=46026 + round_idx * 53)
     chip_tasks = chip_gen.generate_all_circuit_families(variants_per_family=1)[:2]
     chip_passed = 0
     for ct in chip_tasks:
-        snap, fields = surr.evaluate_single_detailed(ct["netlist_hypergraph"], ct["baseline_floorplan"])
-        quad_img = renderer.render_quad_panel(
-            {"floorplan": ct["baseline_floorplan"], "fields": fields, "pdk": ct["pdk"]}, snap
-        )
-        reply = _gen_chat(
-            [{"role": "user", "content": str(ct["prompt"])}],
-            temp=0.25,
-            max_tok=576,
-            image=quad_img if is_large_gpu else None,
-        )
-        vres = verify_chip_layout_task(ct, reply)
-        if vres.get("passed"):
-            gov_chip, gov_rec = governor.govern_record(
-                record_id=str(ct.get("id", "chip")),
-                user_prompt=str(ct["prompt"]),
-                raw_response=reply,
-                source_origin="gemma41_native",
+        try:
+            snap, fields = surr.evaluate_single_detailed(ct["netlist_hypergraph"], ct["baseline_floorplan"])
+            canvas_state = {**ct["baseline_floorplan"], **fields, "pdk": ct.get("pdk", "sky130hd")}
+            quad_img = renderer.render_quad_panel(canvas_state, snap)
+            reply = _gen_chat(
+                [{"role": "user", "content": str(ct["prompt"])}],
+                temp=0.25,
+                max_tok=576,
+                image=quad_img if is_large_gpu else None,
             )
-            if gov_rec.admitted_to_distill_ledger:
-                sha = hashlib.sha256(f"{ct['prompt']}\n{gov_chip}".encode("utf-8")).hexdigest()
-                if sha not in seen_shas:
-                    seen_shas.add(sha)
-                    chip_passed += 1
-                    won_records.append(
-                        {
-                            "sample_id": f"v61_chip_r{round_idx}_{ct.get('id', 'chip')}",
-                            "domain": "chip_layout_physical",
-                            "messages": [
-                                {"role": "user", "content": str(ct["prompt"])},
-                                {"role": "assistant", "content": gov_chip},
-                            ],
-                            "sha256": sha,
-                        }
-                    )
+            vres = verify_chip_layout_task(ct, reply)
+            if vres.get("passed"):
+                gov_chip, gov_rec = governor.govern_record(
+                    record_id=str(ct.get("id", "chip")),
+                    user_prompt=str(ct["prompt"]),
+                    raw_response=reply,
+                    source_origin="gemma41_native",
+                )
+                if gov_rec.admitted_to_distill_ledger:
+                    sha = hashlib.sha256(f"{ct['prompt']}\n{gov_chip}".encode("utf-8")).hexdigest()
+                    if sha not in seen_shas:
+                        seen_shas.add(sha)
+                        chip_passed += 1
+                        won_records.append(
+                            {
+                                "sample_id": f"v61_chip_r{round_idx}_{ct.get('id', 'chip')}",
+                                "domain": "chip_layout_physical",
+                                "messages": [
+                                    {"role": "user", "content": str(ct["prompt"])},
+                                    {"role": "assistant", "content": gov_chip},
+                                ],
+                                "sha256": sha,
+                            }
+                        )
+        except Exception as exc:
+            emit_event("v61_chip_task_error", round=round_idx, task_id=str(ct.get("id", "chip")), error=f"{type(exc).__name__}: {exc}")
 
     stats = {
         "v61_web_disinfo_passed": web_passed,

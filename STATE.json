@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T14:18:00-06:00",
+  "updated_at": "2026-12-03T15:48:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -316,27 +316,68 @@
       "route_a_18l_bit_exact_vs_42l_greedy": true
     },
     "live_v61_workstation_execution": {
-      "dflash_specloop_distillation": {
-        "status": "resumed_step400_to_1000_zero_vram_leak_verified",
-        "pid": 267613,
-        "log_path": "/home/baitian6641/Gemma-4.1-26B-A4B/work/logs/v61_dflash_specloop_resume_400_1000.log",
+      "dflash_specloop_distillation_v1": {
+        "status": "completed_1000_steps_zero_byte_drift_verified",
         "output_dir": "/home/baitian6641/Gemma-4.1-26B-A4B/work/v61_dflash_specloop_sidecars",
-        "config": "resumed from step 400 -> 1000 (600 steps), grad_accum=2, seq_len=2048, block_size=16, num_anchors=16, hot_vocab=32768, lr=2e-4, sec_reserve_gib=6.8 (76/52 EP2 split), zero-cycle weakref cache proxy",
+        "total_steps": 1000,
+        "frozen_backbone_audit": {
+          "checked_tensors": 4764,
+          "checked_bytes": 10693833316,
+          "byte_diff": 0,
+          "external_teacher_distillation": false
+        },
         "step1_to_490_milestone": {
           "total_loss_drop": [12.0179, 3.5581],
           "kl_mean_drop": [9.8607, 2.282],
-          "spec_loop_loss_drop": [0.8753, 0.4569],
-          "saved_checkpoint_step": 400
+          "spec_loop_loss_drop": [0.8753, 0.4569]
         },
-        "live_telemetry_step440": {
-          "vram_pri_gb_flat_over_40_steps": [9.54, 9.46],
-          "vram_sec_gb_flat_over_40_steps": [9.97, 9.97],
-          "mean_step_s": 2.9,
-          "eta_min": 27,
-          "gpu0_pro4000": "70.0W / 97% util / 13.17 GiB",
-          "gpu1_5070ti": "141.0W / 70% util / 13.70 GiB"
+        "resume_step401_to_1000_receipt": {
+          "elapsed_sec": 1795.276,
+          "vram_pri_gb_flat": [9.33, 9.59],
+          "vram_sec_gb_flat": 9.97,
+          "final_latent_loss": 0.152674,
+          "final_bkv1_loss": 0.111706,
+          "artifacts_bytes": {
+            "dflash_dspark_loop": 1041218276,
+            "speculative_loop_head": 5480324,
+            "b_kv1_kv_forwarder": 183088
+          }
+        }
+      },
+      "real_26b_trained_specloop_and_dflash_v1_benchmark": {
+        "verified_at": "2026-12-03T15:41:13-06:00",
+        "script": "scripts/bench_v61_trained_dflash_and_specloop.py",
+        "critical_transformers5_bug_fixed": "Gemma4Model.forward passes attention_mask as dict {'full_attention': None, 'sliding_attention': None}; fixed _looped_gemma4_text_forward to build explicit bottom-right 4D causal+sliding masks whenever past_seen_tokens > 0 and q_len > 1, plus synced DynamicSlidingWindowLayer cumulative_length in Pass1ToPass2KVForwarder",
+        "hardware_ep2": "104/128 NVFP4 experts + 726MB ShadowMXFP8LMHead + 520MB BF16 DFlash on RTX 5070 Ti (10.92/15.53 GiB); 24/128 experts + backbone on RTX PRO 4000 (6.81/23.89 GiB)",
+        "prefill_mord_80pct_skip_with_trained_g_phi_and_bkv1": {
+          "seq_1024": {"speedup_x": 1.36, "full_tok_s": 248.1, "mord_tok_s": 337.3, "skip_rate": 0.8008, "zero_kv_holes_len": 1024, "top1_match": true, "cosine": 0.99644, "kl_div": 0.00001},
+          "seq_2048": {"speedup_x": 1.359, "full_tok_s": 249.0, "mord_tok_s": 338.3, "skip_rate": 0.8008, "zero_kv_holes_len": 2048, "top1_match": true, "cosine": 0.99645, "kl_div": 0.0},
+          "seq_4096": {"speedup_x": 1.357, "full_tok_s": 247.9, "mord_tok_s": 336.5, "skip_rate": 0.8008, "zero_kv_holes_len": 4096, "top1_match": true, "cosine": 0.99979, "kl_div": 0.0}
         },
-        "preflight_verified": "3/3 steps passed (4764 frozen tensors 10.69 GB byte_diff==0)"
+        "route_a_18l_cached_stem_decode": {
+          "vlsi_prose_trained_g_phi": {"tok_per_s": 21.9, "speedup_x": 1.183, "accept_rate": 1.0},
+          "python_code_zero_train": {"tok_per_s": 22.58, "speedup_x": 1.211, "accept_rate": 0.9841},
+          "python_code_trained_g_phi_bit_exact": true
+        },
+        "dflash_v1_hardware_latency_profile": {
+          "draft_ms_per_round_5070ti_bf16": {"B8": 4.74, "B12": 6.1, "B16": 7.28},
+          "verify_42l_ms_per_round_B16": 85.06,
+          "tri_cache_sync_ms": 1.32,
+          "python_code_bit_exact_verified": true,
+          "v1_mean_accepted_drafts": 0.212,
+          "root_cause_for_v2": "v1 trained on only 0.24M anchor tokens (num_anchors=8) without anchor/prev/out RMSNorm alignment and with flat gamma_decay=7.0"
+        }
+      },
+      "dflash_specloop_distillation_v2": {
+        "status": "running_on_rtx_5070_ti",
+        "output_dir": "/home/baitian6641/Gemma-4.1-26B-A4B/work/v61_dflash_specloop_sidecars_v2",
+        "upgrades": "anchor_norm + u_norm + prev_norm + out_norm RMSNorm alignment, gamma_decay=3.0 + 0.30*top1_CE, num_anchors=48 (6x density -> 1.73M anchor tokens over 1200 steps x ga=2, lr=4e-4)"
+      },
+      "colab_g4_v61_stage2_live": {
+        "status": "running_with_fixed_cached_block_mask_and_v61_interdisciplinary_rsi",
+        "endpoint": "gpu-g4-s-use5c0-22y9pj9hg2iwo",
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell 96 GB (128/128 experts, GDDR7 KV, 184.87 CU balance)",
+        "rounds": "3 rounds x (blind repo/container + live web research + UW-Madison two-turn redline + multimodal 1024x1024 OKLCH chip layout + GUARD + distill) + 20-step polish -> ping-pong sync to v6-a/v6-b"
       },
       "interdisciplinary_rsi_runner": {
         "script": "scripts/run_v61_interdisciplinary_rsi.py",

@@ -352,7 +352,8 @@ class DFlashBlockDiffusionBackbone(nn.Module):
         self.rms_norm_eps = float(rms_norm_eps)
 
         self.embed_down = nn.Linear(self.target_hidden_size, self.d_draft, bias=False)
-        self.mask_embeddings = nn.Parameter(torch.randn(self.max_block_size, self.d_draft) * 0.02)
+        self.anchor_norm = nn.Parameter(torch.ones(self.d_draft, dtype=torch.float32))
+        self.mask_embeddings = nn.Parameter(torch.randn(self.max_block_size, self.d_draft) * 0.20)
         self.layers = nn.ModuleList(
             [
                 _DFlashDiffusionLayer(
@@ -423,7 +424,9 @@ class DFlashBlockDiffusionBackbone(nn.Module):
             anc = anc.unsqueeze(1)  # [B, 1, target_hidden]
         bsz = anc.shape[0]
 
-        slot0 = self.embed_down(anc) + self.mask_embeddings[0].view(1, 1, self.d_draft).to(dtype=param_dt)
+        slot0 = _rmsnorm_f32(self.embed_down(anc), self.anchor_norm, eps=self.rms_norm_eps) + self.mask_embeddings[
+            0
+        ].view(1, 1, self.d_draft).to(dtype=param_dt)
         mask_slots = (
             self.mask_embeddings[1:blk_len]
             .unsqueeze(0)
@@ -492,10 +495,13 @@ class DSparkMarkovConfidenceHead(nn.Module):
         self.target_hidden_size = int(target_hidden_size)
         self.rank = int(rank)
 
+        self.u_norm = nn.Parameter(torch.ones(self.d_draft, dtype=torch.float32))
+        self.prev_norm = nn.Parameter(torch.ones(self.target_hidden_size, dtype=torch.float32))
         self.w_u = nn.Linear(self.d_draft, self.rank * 2, bias=False)
         self.w_prev = nn.Linear(self.target_hidden_size, self.rank * 2, bias=False)
         self.w_up_d = nn.Linear(self.d_draft, self.target_hidden_size, bias=False)
         self.w_markov = nn.Linear(self.rank, self.target_hidden_size, bias=False)
+        self.out_norm = nn.Parameter(torch.ones(self.target_hidden_size, dtype=torch.float32))
         self.conf_mlp = nn.Sequential(
             nn.Linear(self.d_draft + self.rank, self.rank, bias=True),
             nn.SiLU(),
@@ -510,13 +516,13 @@ class DSparkMarkovConfidenceHead(nn.Module):
         """Single Markov slot update returning `(h_draft_k, surv_prob_k, z_k)`."""
         param_dev = self.w_u.weight.device
         param_dt = self.w_u.weight.dtype
-        u_t = u_k.to(device=param_dev, dtype=param_dt)
-        p_t = prev_embed.to(device=param_dev, dtype=param_dt)
+        u_t = _rmsnorm_f32(u_k.to(device=param_dev, dtype=param_dt), self.u_norm)
+        p_t = _rmsnorm_f32(prev_embed.to(device=param_dev, dtype=param_dt), self.prev_norm)
 
         pre = self.w_u(u_t) + self.w_prev(p_t)
         g, v = pre.chunk(2, dim=-1)
         z_k = F.gelu(g, approximate="tanh") * v
-        h_draft_k = self.w_up_d(u_t) + self.w_markov(z_k)
+        h_draft_k = _rmsnorm_f32(self.w_up_d(u_t) + self.w_markov(z_k), self.out_norm)
         c_k = torch.sigmoid(self.conf_mlp(torch.cat([u_t, z_k], dim=-1)).float()).squeeze(-1)
         return h_draft_k, c_k, z_k
 
@@ -1143,17 +1149,25 @@ class TriCacheDFlashCoordinator:
             per_layer_inputs = lm.get_per_layer_inputs(cand_ids, inputs_embeds)
             per_layer_inputs = lm.project_per_layer_inputs(inputs_embeds, per_layer_inputs)
 
+        from .middle_layer_loop import _build_cached_block_causal_mask
+
         pos_ids = (torch.arange(m, device=dev, dtype=torch.long) + int(base_len_T)).unsqueeze(0)
-        mask_kw = {
-            "config": lm.config,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": None,
-            "cache": main_cache,
-            "position_ids": pos_ids,
-        }
+        sw_cfg = getattr(lm.config, "sliding_window", None)
         masks = {
-            "full_attention": mg.create_causal_mask(**mask_kw),
-            "sliding_attention": mg.create_sliding_window_causal_mask(**mask_kw),
+            "full_attention": _build_cached_block_causal_mask(
+                pos_ids,
+                past_seen_tokens=int(base_len_T),
+                q_len=m,
+                sliding_window=None,
+                dtype=inputs_embeds.dtype,
+            ),
+            "sliding_attention": _build_cached_block_causal_mask(
+                pos_ids,
+                past_seen_tokens=int(base_len_T),
+                q_len=m,
+                sliding_window=int(sw_cfg) if sw_cfg is not None else None,
+                dtype=inputs_embeds.dtype,
+            ),
         }
         pos_emb = {lt: lm.rotary_emb(inputs_embeds, pos_ids, lt) for lt in lm.unique_layer_types}
         shared_kv = mg.KVSharingDict()
@@ -1217,21 +1231,25 @@ class TriCacheDFlashCoordinator:
         from .middle_layer_loop import _sync_or_create_pass2_cache
         from .speculative_middle_loop import _LoopMaskProxyCache
 
-        pass2_cache = _sync_or_create_pass2_cache(main_cache, lm.config, loop_start=l_start, loop_end=l_end)
-        pos_eff = (torch.arange(eff_m, device=dev, dtype=torch.long) + int(base_len_T)).unsqueeze(0)
-        proxy_cache = _LoopMaskProxyCache(
-            pass2_cache, lm.config, base_len_T=base_len_T, loop_start=l_start, loop_end=l_end
+        pass2_cache = getattr(main_cache, "_gemma41_pass2_cache", None) or _sync_or_create_pass2_cache(
+            main_cache, lm.config, loop_start=l_start, loop_end=l_end
         )
-        m_kw_eff = {
-            "config": lm.config,
-            "inputs_embeds": h_entry,
-            "attention_mask": None,
-            "cache": proxy_cache,
-            "position_ids": pos_eff,
-        }
+        pos_eff = (torch.arange(eff_m, device=dev, dtype=torch.long) + int(base_len_T)).unsqueeze(0)
         masks_eff = {
-            "full_attention": mg.create_causal_mask(**m_kw_eff),
-            "sliding_attention": mg.create_sliding_window_causal_mask(**m_kw_eff),
+            "full_attention": _build_cached_block_causal_mask(
+                pos_eff,
+                past_seen_tokens=int(base_len_T),
+                q_len=eff_m,
+                sliding_window=None,
+                dtype=h_entry.dtype,
+            ),
+            "sliding_attention": _build_cached_block_causal_mask(
+                pos_eff,
+                past_seen_tokens=int(base_len_T),
+                q_len=eff_m,
+                sliding_window=int(sw_cfg) if sw_cfg is not None else None,
+                dtype=h_entry.dtype,
+            ),
         }
         pos_emb_eff = {lt: lm.rotary_emb(h_entry, pos_eff, lt) for lt in lm.unique_layer_types}
 

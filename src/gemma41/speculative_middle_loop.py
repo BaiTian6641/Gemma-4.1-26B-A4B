@@ -525,6 +525,15 @@ class Pass1ToPass2KVForwarder(nn.Module):
             v_p1 = src_v[..., -take_n:, :]
             k_fwd, v_fwd = self.forward_kv(k_p1, v_p1, li)
             pass2_cache.update(k_fwd, v_fwd, li)
+            # In transformers 5.x, DynamicSlidingWindowLayer caps physical keys at
+            # `sliding_window - 1` (e.g. 1023) while tracking logical `cumulative_length` (e.g. 1024+).
+            # Sync pass2_cache's logical sequence length to match main_cache exactly.
+            main_cum = int(main_cache.get_seq_length(li))
+            dst_lyr = pass2_cache.layers[li]
+            if hasattr(dst_lyr, "cumulative_length") and int(dst_lyr.cumulative_length) < main_cum:
+                dst_lyr.cumulative_length = main_cum
+            if hasattr(dst_lyr, "_seen_tokens") and int(dst_lyr._seen_tokens) < main_cum:
+                dst_lyr._seen_tokens = main_cum
 
     def prefill_scatter_pass2_kv(
         self,
@@ -1618,6 +1627,12 @@ def _build_compacted_causal_mask(
     allowed = diff >= 0
     if sliding_window is not None and int(sliding_window) > 0:
         allowed = allowed & (diff < int(sliding_window))
+    # Prevent all-False rows (NaN softmax) if a single-shot prefill exceeds sliding_window - 1
+    empty_rows = ~allowed.any(dim=-1, keepdim=True)
+    if bool(empty_rows.any().item()) and int(phys_kv_len) > 0:
+        fallback = torch.zeros_like(allowed)
+        fallback[..., 0] = True
+        allowed = torch.where(empty_rows, fallback, allowed)
     min_val = torch.finfo(dtype).min
     mask = torch.zeros(allowed.shape, device=dev, dtype=dtype)
     mask = mask.masked_fill(~allowed, min_val)

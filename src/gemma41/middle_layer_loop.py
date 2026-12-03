@@ -319,6 +319,42 @@ def _install_pass2_cache_proxy(main_cache: Any) -> None:
     setattr(main_cache, "_gemma41_pass2_proxy_installed", True)
 
 
+def _build_cached_block_causal_mask(
+    position_ids: torch.Tensor,
+    *,
+    past_seen_tokens: int,
+    q_len: int,
+    sliding_window: int | None,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build exact bottom-right `[B, 1, q_len, attn_kv_len]` additive causal (+ sliding) mask.
+
+    Workaround for `transformers 5.x` `create_causal_mask` returning `None` when `q_len > 1`
+    and `past_seen_tokens > 0` (which otherwise triggers PyTorch SDPA's top-left `is_causal=True`
+    alignment and corrupts cached block verification / chunked prefill / `s1` continuation!).
+    """
+    dev = position_ids.device
+    past_n = int(past_seen_tokens)
+    q_n = int(q_len)
+    if sliding_window is not None and int(sliding_window) > 0:
+        sw = int(sliding_window)
+        prev_phys = min(past_n, max(0, sw - 1))
+        k_start = past_n - prev_phys
+    else:
+        sw = None
+        k_start = 0
+    k_pos = torch.arange(k_start, past_n + q_n, device=dev, dtype=torch.long)  # [attn_kv_len]
+    # position_ids: [B, q_len]
+    diff = position_ids.unsqueeze(-1) - k_pos.view(1, 1, -1)  # [B, q_len, attn_kv_len]
+    allowed = diff >= 0
+    if sw is not None:
+        allowed = allowed & (diff < sw)
+    min_val = torch.finfo(dtype).min
+    mask = torch.zeros(allowed.shape, device=dev, dtype=dtype)
+    mask = mask.masked_fill(~allowed, min_val)
+    return mask.unsqueeze(1)
+
+
 def _sync_or_create_pass2_cache(
     main_cache: Any,
     text_config: Any,
@@ -589,6 +625,8 @@ class TweakedGemma4MiddleLoopController:
                     position_ids = torch.arange(q_len, device=inputs_embeds.device) + past_seen_tokens
                     position_ids = position_ids.unsqueeze(0)
 
+            past_seen_tokens_for_mask = int(cache.get_seq_length()) if cache is not None else 0
+            q_len_for_mask = int(inputs_embeds.shape[1])
             if not isinstance(causal_mask_mapping := attention_mask, dict):
                 mask_kwargs = {
                     "config": self_lm.config,
@@ -601,6 +639,26 @@ class TweakedGemma4MiddleLoopController:
                     "full_attention": mg.create_causal_mask(**mask_kwargs),
                     "sliding_attention": mg.create_sliding_window_causal_mask(**mask_kwargs),
                 }
+            else:
+                causal_mask_mapping = dict(causal_mask_mapping)
+            if cache is not None and past_seen_tokens_for_mask > 0 and q_len_for_mask > 1:
+                sw_cfg = getattr(self_lm.config, "sliding_window", None)
+                if causal_mask_mapping.get("full_attention") is None:
+                    causal_mask_mapping["full_attention"] = _build_cached_block_causal_mask(
+                        position_ids,
+                        past_seen_tokens=past_seen_tokens_for_mask,
+                        q_len=q_len_for_mask,
+                        sliding_window=None,
+                        dtype=inputs_embeds.dtype,
+                    )
+                if causal_mask_mapping.get("sliding_attention") is None:
+                    causal_mask_mapping["sliding_attention"] = _build_cached_block_causal_mask(
+                        position_ids,
+                        past_seen_tokens=past_seen_tokens_for_mask,
+                        q_len=q_len_for_mask,
+                        sliding_window=int(sw_cfg) if sw_cfg is not None else None,
+                        dtype=inputs_embeds.dtype,
+                    )
 
             hidden_states = inputs_embeds
             position_embeddings = {}
