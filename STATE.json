@@ -232,7 +232,7 @@
     }
   },
   "colab_v6_inkling_loop_campaign": {
-    "status": "running_on_local_dual_blackwell_workstation",
+    "status": "stage1_synced_running_stage2_rsi_round1_ep2",
     "compute_host": "192.168.8.235 (RTX PRO 4000 Blackwell 24GB + RTX 5070 Ti 16GB Dual-Blackwell)",
     "warmstart": "slot_colab_v5_omni_rsi (TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a, step=7, immutable)",
     "pingpong_repos": [
@@ -247,6 +247,22 @@
       "step0_forward_max_abs_diff": 0.0,
       "local_gpu_pytest": "tests/test_v6_inkling_loop.py (2/2 passed on RTX PRO 4000 Blackwell)",
       "real_26b_preflight": "2/2 steps passed (text peak_vram=14.01GB, multimodal wireframe ORPO peak_vram=15.63GB, alpha_abs_max=0.0036)"
+    },
+    "completed_stages": {
+      "v6_stage1_loop_action_commit_done": {
+        "cursor_step": 1,
+        "steps": 100,
+        "min_observed_text_loss": 0.5755,
+        "final_multimodal_orpo_loss": 0.6702,
+        "peak_vram_gb": 18.87,
+        "loop_alpha_abs_mean": 0.070064,
+        "loop_alpha_abs_max": 0.165716,
+        "loop_tanh_gate_rms": 0.080364,
+        "loop_beta_inject": 0.516968,
+        "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
+        "uploaded_full_26b": true,
+        "verified_files": 6
+      }
     },
     "schedule": {
       "stage1_loop_and_action_commit_steps": 100,
