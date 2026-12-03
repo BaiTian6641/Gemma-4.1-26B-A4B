@@ -724,18 +724,23 @@ def run_frozen_backbone_sidecar_training(
             if dflash_sf.is_file():
                 from safetensors.torch import load_file as _st_load
 
-                sd_d = _st_load(str(dflash_sf), device=str(dev_sidecar))
+                sd_d = _st_load(str(dflash_sf), device="cpu")
                 drafter.load_state_dict(sd_d, strict=False)
+                del sd_d
                 drafter.to(device=dev_sidecar, dtype=torch.float32)
             if spec_sf.is_file():
                 from safetensors.torch import load_file as _st_load
 
-                speculator.load_state_dict(_st_load(str(spec_sf), device=str(dev_sidecar)), strict=False)
+                sd_s = _st_load(str(spec_sf), device="cpu")
+                speculator.load_state_dict(sd_s, strict=False)
+                del sd_s
                 speculator.to(device=dev_sidecar, dtype=torch.float32)
             if bkv1_sf.is_file():
                 from safetensors.torch import load_file as _st_load
 
-                kv_forwarder.load_state_dict(_st_load(str(bkv1_sf), device=str(dev_sidecar)), strict=False)
+                sd_k = _st_load(str(bkv1_sf), device="cpu")
+                kv_forwarder.load_state_dict(sd_k, strict=False)
+                del sd_k
             emit_event("v61_sidecar_resumed_from_dir", resume_dir=str(rdir), start_step=int(start_step))
 
         drafter_params = [p for p in drafter.parameters() if p.requires_grad]
@@ -762,13 +767,9 @@ def run_frozen_backbone_sidecar_training(
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
-        # Reserve 4.6 GiB extra headroom on RTX 5070 Ti (~64/64 frozen teacher split -> 9.5 GiB open for FP32 DFlash + AdamW + 2048 backward!)
-        _headroom_guard = None
-        if dev_sidecar.type == "cuda" and dev_sidecar != pri_dev:
-            _headroom_guard = torch.empty((int(4.6 * (1024**3)),), dtype=torch.uint8, device=dev_sidecar)
-        state.enable_gpu_nvfp4_eval_cache()
-        if _headroom_guard is not None:
-            del _headroom_guard
+        # Reserve 6.8 GiB cleanly on RTX 5070 Ti via native `sec_reserve_gib` (zero dummy allocation!)
+        state.enable_gpu_nvfp4_eval_cache(sec_reserve_gib=6.8)
+        if dev_sidecar.type == "cuda":
             torch.cuda.empty_cache()
 
         ga = max(1, int(grad_accum))

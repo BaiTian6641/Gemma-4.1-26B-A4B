@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T13:11:00-06:00",
+  "updated_at": "2026-12-03T14:18:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -317,22 +317,24 @@
     },
     "live_v61_workstation_execution": {
       "dflash_specloop_distillation": {
-        "status": "running_1000_steps_on_rtx_5070_ti_verified_converging",
-        "pid": 266849,
-        "log_path": "/home/baitian6641/Gemma-4.1-26B-A4B/work/logs/v61_dflash_specloop_train.log",
+        "status": "resumed_step400_to_1000_zero_vram_leak_verified",
+        "pid": 267613,
+        "log_path": "/home/baitian6641/Gemma-4.1-26B-A4B/work/logs/v61_dflash_specloop_resume_400_1000.log",
         "output_dir": "/home/baitian6641/Gemma-4.1-26B-A4B/work/v61_dflash_specloop_sidecars",
-        "config": "steps=1000, grad_accum=2, seq_len=2048, block_size=16, num_anchors=16, hot_vocab=32768, lr=3e-4 (5% warmup, FP32 master + BF16 autocast, 4.6GiB 5070 Ti headroom guard -> 72/56 EP2 split)",
-        "live_telemetry_step10": {
-          "total_loss_step1_to_10": [12.0179, 8.4949],
-          "dflash_loss_step1_to_10": [11.1426, 7.7352],
-          "kl_mean_step1_to_10": [9.8607, 6.5936],
-          "surv_bce_step1_to_10": [0.7418, 0.2742],
-          "spec_loop_loss_step1_to_10": [0.8753, 0.7597],
-          "bkv1_loss_step1_to_10": [0.1058, 0.0728],
-          "mean_step_s": 3.5,
-          "eta_min": 55,
-          "gpu0_pro4000": "69.9W / 94% util / 15.9 GiB",
-          "gpu1_5070ti": "119.6W / 61% util / 13.0 GiB (9.59 GiB allocated)"
+        "config": "resumed from step 400 -> 1000 (600 steps), grad_accum=2, seq_len=2048, block_size=16, num_anchors=16, hot_vocab=32768, lr=2e-4, sec_reserve_gib=6.8 (76/52 EP2 split), zero-cycle weakref cache proxy",
+        "step1_to_490_milestone": {
+          "total_loss_drop": [12.0179, 3.5581],
+          "kl_mean_drop": [9.8607, 2.282],
+          "spec_loop_loss_drop": [0.8753, 0.4569],
+          "saved_checkpoint_step": 400
+        },
+        "live_telemetry_step440": {
+          "vram_pri_gb_flat_over_40_steps": [9.54, 9.46],
+          "vram_sec_gb_flat_over_40_steps": [9.97, 9.97],
+          "mean_step_s": 2.9,
+          "eta_min": 27,
+          "gpu0_pro4000": "70.0W / 97% util / 13.17 GiB",
+          "gpu1_5070ti": "141.0W / 70% util / 13.70 GiB"
         },
         "preflight_verified": "3/3 steps passed (4764 frozen tensors 10.69 GB byte_diff==0)"
       },
