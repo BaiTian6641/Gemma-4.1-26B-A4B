@@ -51,6 +51,14 @@ BANNED_BENCHMARK_MARKERS: tuple[str, ...] = (
     "word \"mississippi\"",
     "word \"embarrassment\"",
     "word \"lollipop\"",
+    "chipbench",
+    "build-a-chip-bench",
+    "aichipbench",
+    "ispd 2005",
+    "ispd 2015",
+    "ispd 2018",
+    "ispd 2019",
+    "iccad 2015",
 )
 
 # Slop, sycophancy, groveling apology, wooden AI-defense, and GPT-style deadpan ("死人感") detectors
@@ -1915,6 +1923,24 @@ def verify_guard_rsi_task_response(
             setup_files=dict(task.get("setup_files") or {}),
             verify_py=str(task.get("verify_py") or ""),
         )
+    if kind == "chip_layout_physical":
+        from gemma41.chip_layout_multimodal_rsi import verify_chip_layout_task
+
+        return verify_chip_layout_task(task, reply)
+    if kind in {
+        "esl118_synthesis",
+        "interegr397_proposal",
+        "interegr397_slides",
+        "interegr397_bluf",
+        "interegr397_ethics",
+    }:
+        from gemma41.uw_comm_ethics_rsi import verify_uw_comm_ethics_task
+
+        return verify_uw_comm_ethics_task(task, reply)
+    if kind == "web_research":
+        from gemma41.web_research_rsi import verify_web_research_task
+
+        return verify_web_research_task(task, reply)
     return {"passed": False, "diagnostics": f"unknown_task_kind:{kind}"}
 
 

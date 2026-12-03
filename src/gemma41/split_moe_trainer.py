@@ -721,9 +721,11 @@ class SplitMemoryMoEExpertModule(nn.Module):
         e_start: int,
         e_count: int,
     ) -> torch.Tensor:
-        """100% Zero-CPU-Sync NVFP4/MXFP8 MoE shard evaluator (`0` `.tolist()`, `0` dynamic `torch.where`!).
-        - `1 <= B <= 24`: static-shape sequential-projection `cuBLAS bmm` (clamped out-of-shard slots hit 48MB/32MB L2 cache!).
-        - `B > 24`: SM120 `MXFP8` (`UE8M0` block-32) or BF16 Triton Grouped-GEMM with out-of-shard dummy-bucket skip!
+        """100% Zero-CPU-Sync NVFP4/MXFP8 MoE shard evaluator (`0` `.tolist()`, `0` dynamic `torch.where` on CUDA!):
+        - `B == 1` (CUDA + Triton): register-resident `fused_nvfp4_eval_moe_decode`.
+        - `1 <= B <= 256` (with packed NVFP4 bank): compacted + expert-sorted `BLOCK_M=16` `fused_nvfp4_eval_moe_block_verify`
+          (eliminating the `B > 32` full-expert BF16 dequant/repack cliff AND skipping 100% of out-of-shard zero-row writes!).
+        - `B > 256`: SM120 `MXFP8` (`UE8M0` block-32) or BF16 Triton Grouped-GEMM with out-of-shard dummy-bucket skip!
         """
         b_sz, d_hid = x.shape
         if b_sz == 0 or e_count <= 0:
@@ -731,14 +733,22 @@ class SplitMemoryMoEExpertModule(nn.Module):
         dev, dt = x.device, x.dtype
         k_top = top_k_indices.shape[1]
 
-        if b_sz <= 32:
-            if dev.type == "cuda" and "gate_proj" in bank:
-                from .turbo_engine import HAS_TRITON, fused_nvfp4_eval_moe_decode
+        if b_sz == 1 and dev.type == "cuda" and "gate_proj" in bank:
+            from .turbo_engine import HAS_TRITON, fused_nvfp4_eval_moe_decode
 
-                if HAS_TRITON:
-                    return fused_nvfp4_eval_moe_decode(
-                        x, top_k_indices, top_k_weights, bank=bank, e_start=e_start, e_count=e_count
-                    )
+            if HAS_TRITON:
+                return fused_nvfp4_eval_moe_decode(
+                    x, top_k_indices, top_k_weights, bank=bank, e_start=e_start, e_count=e_count
+                )
+
+        if b_sz <= 256 and "gate_proj" in bank:
+            from .turbo_engine import fused_nvfp4_eval_moe_block_verify
+
+            return fused_nvfp4_eval_moe_block_verify(
+                x, top_k_indices, top_k_weights, bank=bank, e_start=e_start, e_count=e_count
+            )
+
+        if b_sz <= 32:
             flat_local = top_k_indices.reshape(-1) - e_start
             valid = (flat_local >= 0) & (flat_local < e_count)
             safe_idx = flat_local.clamp(0, e_count - 1).long()
@@ -842,7 +852,7 @@ class SplitMemoryMoEExpertModule(nn.Module):
         2. Immediately launches experts `[E_sec..E)` on `pri_dev` (`RTX PRO 4000`, `612 GB/s`) concurrently!
         3. Async-DMAs `out_sec` back and fuses `out_pri + out_sec` (`0` CPU syncs, `~1,508 GB/s` peak combined GDDR7!).
         """
-        from .turbo_engine import cross_gpu_async_dma
+        from .turbo_engine import cross_gpu_async_dma, cross_gpu_transfer_packed_ep2_inputs
 
         pri_dev = hidden_flat.device
         sec_dev = self.ep2_sec_device
@@ -850,9 +860,9 @@ class SplitMemoryMoEExpertModule(nn.Module):
         e_sec = self.ep2_sec_count
         e_pri = self.num_experts - e_sec
 
-        x_sec = cross_gpu_async_dma(hidden_flat, sec_dev)
-        idx_sec = cross_gpu_async_dma(top_k_indices, sec_dev)
-        w_sec = cross_gpu_async_dma(top_k_weights, sec_dev)
+        x_sec, idx_sec, w_sec = cross_gpu_transfer_packed_ep2_inputs(
+            hidden_flat, top_k_indices, top_k_weights, sec_dev
+        )
 
         with torch.cuda.device(sec_dev):
             out_sec = self._eval_shard_forward(

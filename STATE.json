@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T00:22:00-06:00",
+  "updated_at": "2026-12-03T12:25:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -232,8 +232,8 @@
     }
   },
   "colab_v6_inkling_loop_campaign": {
-    "status": "stage1_synced_running_stage2_rsi_round1_ep2",
-    "compute_host": "192.168.8.235 (RTX PRO 4000 Blackwell 24GB + RTX 5070 Ti 16GB Dual-Blackwell)",
+    "status": "stage1_synced_running_stage2_on_colab_g4_96gb",
+    "compute_host": "School Colab G4 RTX PRO 6000 Blackwell 96GB (endpoint gpu-g4-s-use5c0-22y9pj9hg2iwo, 100% HBM 30/30 layers, 600W); Stage 1 completed on 192.168.8.235 Dual-Blackwell",
     "warmstart": "slot_colab_v5_omni_rsi (TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a, step=7, immutable)",
     "pingpong_repos": [
       "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
@@ -275,10 +275,50 @@
     "school_colab_cu_preserved": 230.86
   },
   "v6_1_interdisciplinary_architecture_roadmap": {
-    "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (96-104/128 hot experts, DFlash-DSpark, SpecLoop, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
+    "status": "implemented_and_dual_blackwell_gpu_verified_46_of_46",
+    "gpu_pytest_verification": {
+      "verified_at": "2026-12-03T12:19:21-06:00",
+      "host": "192.168.8.235 (RTX PRO 4000 Blackwell SFF 24GB + RTX 5070 Ti 16GB)",
+      "total_passed": 46,
+      "total_failed": 0,
+      "elapsed_s": 20.26,
+      "suites": {
+        "test_sm120_5070ti_kernels": "5/5 passed",
+        "test_speculative_middle_loop": "10/10 passed",
+        "test_v6_inkling_loop": "2/2 passed",
+        "test_chip_layout_rsi": "9/9 passed",
+        "test_uw_comm_ethics_rsi": "10/10 passed",
+        "test_web_research_rsi": "10/10 passed"
+      }
+    },
+    "real_26b_rtx_5070_ti_primary_benchmark": {
+      "verified_at": "2026-12-03T12:23:56-06:00",
+      "checkpoint": "slot_colab_v6_inkling_loop (42 effective layers, Stage 1)",
+      "train_5070ti_hbm_layers": [12, 13, 14, 15, 16, 17, 18, 19, 20, 22],
+      "train_pro4000_hbm_layers": [21, 23, 24, 26, 28],
+      "eval_stashed_hbm_banks": 15,
+      "eval_ep2_5070ti_experts": 104,
+      "eval_ep2_pro4000_experts": 24,
+      "eval_vram_pro4000_gb": 6.84,
+      "eval_vram_5070ti_gb": 9.72,
+      "restored_hbm_banks_on_release": 15,
+      "split_kv32_2x256_5070ti_kv8192_7layers_ms": {"sdpa": 8.226, "split_kv32": 0.724, "speedup_x": 11.36},
+      "split_kv32_2x256_5070ti_kv16384_7layers_ms": {"sdpa": 16.013, "split_kv32": 1.56, "speedup_x": 10.27},
+      "split_kv32_2x256_pro4000_kv8192_7layers_ms": {"sdpa": 8.105, "split_kv32": 1.212, "speedup_x": 6.69},
+      "torch_place_surrogate_5070ti_ms_per_candidate": 7.12,
+      "shadow_mxfp8_lm_head_mb": 726.0,
+      "shadow_mxfp8_lm_head_exact_greedy_match": true,
+      "bs1_42l_bf16_lm_head_tok_per_s": 18.82,
+      "bs1_42l_shadow_mxfp8_tok_per_s": 19.6,
+      "bs4_42l_agg_tok_per_s": 49.78,
+      "route_a_18l_self_speculative_tok_per_s": 20.8,
+      "route_a_18l_accept_rate": 0.9388,
+      "route_a_18l_bit_exact_vs_42l_greedy": true
+    },
+    "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (10/12 loop layers HBM in train, 104/128 hot experts in eval, DFlash-DSpark, SpecLoop, ShadowMXFP8LMHead, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
     "orthogonal_two_layer_speculation": {
-      "layer1_depth_axis_specloop": "Solves compute-bound multi-pass bottleneck (Prefill + K-pass reasoning + Verify) via LatentDeltaSpeculator + MoRD token-selective pass bypass (75-85% skip + RoPE-commutative KV forwarding) + Sinkhorn mHC Picard parallel verification",
-      "layer2_token_axis_specdecode": "Solves memory-bound BS=1 Decode via 166.9M DFlash + DSpark + FR-Spec (32K hot vocab) 1-step parallel block drafting + 18-layer causal-suffix verify + S_alloc=1041 zero-copy sliding ring rollback",
+      "layer1_depth_axis_specloop": "Implemented in src/gemma41/speculative_middle_loop.py + middle_layer_loop.py (LatentDeltaSpeculator, MoRD, SO(D) RoPE-commutative Pass1ToPass2KVForwarder, S_alloc=1041 OverprovisionedSlidingRingBuffer, SinkhornMHCPicardMixer, Pass2RouterAdapter, verify_18_layers_from_cached_stem)",
+      "layer2_token_axis_specdecode": "Implemented in src/gemma41/dflash_loop_drafter.py + scripts/train_v61_spec_loop_and_dflash.py (166.9M DFlash + DSpark Markov/survival + FR-Spec 32K lossless Leviathan rejection + TriCacheDFlashCoordinator)",
       "specs": [
         "docs/SPECULATIVE_MIDDLE_LOOP_PLAN.md",
         "docs/IEEE_PAPER_SPECULATIVE_LOOP_TRANSFORMER.md"
@@ -286,16 +326,27 @@
     },
     "external_teacher_decoupling_contract": "OpenCode (DeepSeek Flash) permitted ONLY for sandbox-verified code/tool/speculative-draft action transitions; 100% of external prose/CoT masked and rewritten on-policy by Gemma 4.1 via InterEGRSupervisoryGovernor + orthogonal voice subspace projection",
     "multimodal_chip_layout_rsi": {
+      "module": "src/gemma41/chip_layout_multimodal_rsi.py",
       "spec": "docs/MULTIMODAL_CHIP_LAYOUT_RSI_PLAN.md",
-      "principle": "Internalize Rent/HPWL/RUDY/Elmore physical & graph-isomorphic laws via 1024x1024 OKLCH 4-panel Vision + TorchPlaceSurrogate (<35ms on 5070 Ti) + /dev/shm OpenROAD/OpenSTA + Top-16/128 static expert isolation (zero rote DEF mimicry)"
+      "principle": "Internalize Rent/HPWL/RUDY/Elmore physical & graph-isomorphic laws via 1024x1024 OKLCH 4-panel Vision + TorchPlaceSurrogate (7.12ms/cand on 5070 Ti) + /dev/shm OpenROAD/OpenSTA + Top-16/128 static expert isolation (zero rote DEF mimicry)"
     },
     "uw_madison_comm_and_ethics_rsi": {
+      "module": "src/gemma41/uw_comm_ethics_rsi.py",
       "spec": "docs/UWMADISON_COMM_ETHICS_RSI_PLAN.md",
       "courses": [
         "ESL 118 (Academic Writing II: multi-source synthesis, Toulmin warrant, zero patchwriting)",
         "InterEGR 397 (Engineering Communication: quantified Pugh proposals, zero-bullet Assertion-Evidence visual slides, 3-sentence BLUF executive summaries, non-preachy NSPE risk memos)"
       ],
       "dual_role": "Generative multi-turn redline RSI + global InterEGRSupervisoryGovernor over all technical/distilled outputs"
+    },
+    "live_web_research_and_disinformation_rsi": {
+      "module": "src/gemma41/web_research_rsi.py",
+      "spec": "docs/WEB_RESEARCH_RSI_PLAN.md",
+      "capabilities": [
+        "Live multi-backend web_search & web_fetch + deterministic adversarial disinformation corpus",
+        "BenchmarkContaminationFirewall + SSRF private-network blocker + WebPromptInjectionSanitizer",
+        "EvidenceLedger 100% grounded citations (hard-fails hallucinated URLs) + 5 adversarial research failure modes"
+      ]
     },
     "context_and_sibling_repo_link": {
       "current_gemma41_ceiling": "Native training-free 256K (262,144) p-RoPE + 5:1 sliding_1024 (~3.5-3.64 GiB FP8 total 42-layer KV)",

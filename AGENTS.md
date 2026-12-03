@@ -10,8 +10,9 @@
 4. **[docs/SPECULATIVE_MIDDLE_LOOP_PLAN.md](docs/SPECULATIVE_MIDDLE_LOOP_PLAN.md)** & **[docs/IEEE_PAPER_SPECULATIVE_LOOP_TRANSFORMER.md](docs/IEEE_PAPER_SPECULATIVE_LOOP_TRANSFORMER.md)** — Strict two-layer orthogonal acceleration (`Layer 1: Depth-Axis SpecLoop` for multi-pass prefill/verify compute $\otimes$ `Layer 2: Token-Axis DFlash+DSpark+FR-Spec` for decode bandwidth) + IEEE mathematical proofs & `SM120` kernel cliff fixes.
 5. **[docs/MULTIMODAL_CHIP_LAYOUT_RSI_PLAN.md](docs/MULTIMODAL_CHIP_LAYOUT_RSI_PLAN.md)** — First-principles scientific/physical chip layout multimodal RSI (`TorchPlaceSurrogate` on `RTX 5070 Ti` + `OpenROAD/OpenSTA` + `Top-16/128` expert isolation, zero rote coordinate mimicry).
 6. **[docs/UWMADISON_COMM_ETHICS_RSI_PLAN.md](docs/UWMADISON_COMM_ETHICS_RSI_PLAN.md)** — UW-Madison `ESL 118` + `InterEGR 397` generative torture-test & global supervisory `"监管 RSI"` (`InterEGRSupervisoryGovernor`).
-7. **[docs/CROSS_REPO_LOOP60_EXTRACTION.md](docs/CROSS_REPO_LOOP60_EXTRACTION.md)** — Cross-pollination with sibling repo `https://github.com/BaiTian6641/Qwen3.6-35B-A3B-Loop60` (architecture ablations completed & `D-LSA` confirmed working; stalled only on full training).
-8. **[docs/DATASET_CATALOG.md](docs/DATASET_CATALOG.md)** & **[configs/campaign_workstation_blackwell_b50_nvfp4.json](configs/campaign_workstation_blackwell_b50_nvfp4.json)** — Corpus IDs, decontamination gates, and workstation config.
+7. **[docs/WEB_RESEARCH_RSI_PLAN.md](docs/WEB_RESEARCH_RSI_PLAN.md)** — Live web search, multi-source triangulation, disinformation/prompt-injection defense, and `BenchmarkContaminationFirewall` (`src/gemma41/web_research_rsi.py`).
+8. **[docs/CROSS_REPO_LOOP60_EXTRACTION.md](docs/CROSS_REPO_LOOP60_EXTRACTION.md)** — Cross-pollination with sibling repo `https://github.com/BaiTian6641/Qwen3.6-35B-A3B-Loop60` (architecture ablations completed & `D-LSA` confirmed working; stalled only on full training).
+9. **[docs/DATASET_CATALOG.md](docs/DATASET_CATALOG.md)** & **[configs/campaign_workstation_blackwell_b50_nvfp4.json](configs/campaign_workstation_blackwell_b50_nvfp4.json)** — Corpus IDs, decontamination gates, and workstation config.
 
 ## 2. Non-Negotiable Project Invariants
 

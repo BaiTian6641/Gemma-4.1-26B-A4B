@@ -15,10 +15,20 @@ import os
 from pathlib import Path
 from typing import Any
 
-from safetensors import safe_open
+try:
+    from safetensors import safe_open
+except Exception:  # pragma: no cover - optional in lightweight torch-only unit test envs
+    safe_open = None  # type: ignore[assignment]
+
 import torch
 from torch import nn
-from transformers import AutoConfig, AutoTokenizer, Gemma4ForConditionalGeneration
+
+try:
+    from transformers import AutoConfig, AutoTokenizer, Gemma4ForConditionalGeneration
+except Exception:  # pragma: no cover - optional in lightweight torch-only unit test envs
+    AutoConfig = None  # type: ignore[assignment]
+    AutoTokenizer = None  # type: ignore[assignment]
+    Gemma4ForConditionalGeneration = Any  # type: ignore[misc, assignment]
 
 from .coat_gemma import CoatGemmaController, install_gemma4_coat
 from .common import atomic_write_json, emit_event
@@ -34,6 +44,9 @@ from .turbo_engine import (
     Batched3DExpertApolloOptimizer,
     ContiguousLayerExpertBank,
     DoubleBufferedPCIePrefetcher,
+    cross_gpu_async_dma,
+    fused_quantize_mxfp8_2d,
+    mxfp8_linear_nt,
     register_gemma41_turbo_attention,
 )
 
@@ -140,6 +153,180 @@ def detect_workstation_cuda_topology(requested_device: str | torch.device = "cud
     return torch.device(requested_device), None
 
 
+def plan_dual_blackwell_hbm_layer_placement(
+    num_layers: int,
+    *,
+    has_secondary_gpu: bool,
+    primary_vram_gib: float,
+    secondary_vram_gib: float = 0.0,
+    hbm_resident_layers: int | str = "auto",
+    loop_priority_layers: tuple[int, int] | None = (12, 23),
+) -> tuple[set[int], set[int]]:
+    """Compute TDP-aware Dual-Blackwell HBM layer placement `(sec_set, pri_set)`.
+    - When Dual-Blackwell (`RTX 5070 Ti` 350W + `RTX PRO 4000` 70W) is active and `num_hbm < num_layers`:
+      prioritizes the double-executed middle loop layers (`loop_priority_layers`, default `L12..L23`)
+      onto `sec_dev` FIRST (up to 10 layers when `secondary_vram_gib >= 15.0`), then places remaining
+      loop layers + deep layers (`> loop_end`) onto `pri_dev` before early lexical layers (`L0..L11`).
+    - When single-GPU (`has_secondary_gpu=False`, e.g., G4 96GB / H100 80GB / A100 40GB / single 24GB):
+      preserves 100% identical legacy placement (`sec_set=set()`, `pri_set=set(range(num_hbm))`).
+    """
+    sec_hbm_layers = 0
+    if has_secondary_gpu:
+        if secondary_vram_gib >= 15.0:
+            sec_cap = min(10, max(0, int((secondary_vram_gib - 5.8) // 0.90)))
+        else:
+            sec_cap = min(9, max(0, int((secondary_vram_gib - 6.8) // 0.90)))
+    else:
+        sec_cap = 0
+
+    if hbm_resident_layers == "auto":
+        if has_secondary_gpu:
+            sec_hbm_layers = min(num_layers, sec_cap)
+            pri_hbm_layers = min(num_layers - sec_hbm_layers, max(0, int((primary_vram_gib - 18.5) // 0.90)))
+            num_hbm = sec_hbm_layers + pri_hbm_layers
+        elif primary_vram_gib >= 65.0:
+            num_hbm = num_layers  # G4 96GB / H100 80GB / A100 80GB: 100% HBM residency (0 PCIe traffic!)
+        elif primary_vram_gib >= 36.0:
+            num_hbm = min(num_layers, 18)  # A100 40GB: 18/30 layers in HBM + 12 double-buffered in RAM
+        else:
+            num_hbm = 0  # Single 16GB/24GB GPU or CPU: 0 permanent HBM expert banks
+    else:
+        num_hbm = max(0, min(num_layers, int(hbm_resident_layers)))
+        if has_secondary_gpu and num_hbm > 0:
+            sec_hbm_layers = min(num_hbm, sec_cap)
+
+    if has_secondary_gpu and sec_hbm_layers > 0 and num_hbm < num_layers:
+        def _even_then_odd(indices: list[int]) -> list[int]:
+            return [i for i in indices if i % 2 == 0] + [i for i in indices if i % 2 == 1]
+
+        if loop_priority_layers is not None:
+            lo = max(0, int(loop_priority_layers[0]))
+            hi = min(num_layers - 1, int(loop_priority_layers[1]))
+            if lo <= hi:
+                loop_range = list(range(lo, hi + 1))
+                deep_range = list(range(hi + 1, num_layers))
+                early_range = list(range(0, lo))
+                ordered_slots = _even_then_odd(loop_range) + _even_then_odd(deep_range) + _even_then_odd(early_range)
+            else:
+                ordered_slots = _even_then_odd(list(range(num_layers)))
+        else:
+            ordered_slots = _even_then_odd(list(range(num_layers)))
+        sec_set = set(ordered_slots[:sec_hbm_layers])
+        pri_set = set(ordered_slots[sec_hbm_layers:num_hbm])
+        return sec_set, pri_set
+
+    sec_set = set(range(sec_hbm_layers)) if has_secondary_gpu else set()
+    pri_set = set(range(sec_hbm_layers, num_hbm))
+    return sec_set, pri_set
+
+
+class ShadowMXFP8LMHead(nn.Module):
+    """Opt-in MXFP8 (`E4M3` + `UE8M0` block-32, `~761 MB` vs `1.48 GB` BF16) shadow `lm_head` executed on
+    high-bandwidth `RTX 5070 Ti` (`896 GB/s`, `344.7 TFLOPS`) with rowwise FP8 fallback when `H % 32 != 0`.
+    Never mutates tied `embed_tokens.weight`; cleanly drops back to original BF16 `lm_head` when disabled.
+    """
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        *,
+        target_device: torch.device | str | None = None,
+        bias: torch.Tensor | None = None,
+        chunk_rows: int = 32768,
+    ) -> None:
+        super().__init__()
+        if weight.ndim != 2:
+            raise ValueError(f"Expected 2D lm_head weight [V, H], got {tuple(weight.shape)}")
+        self.out_features, self.in_features = int(weight.shape[0]), int(weight.shape[1])
+        self.target_device = torch.device(target_device) if target_device is not None else weight.device
+        self.chunk_rows = max(1, int(chunk_rows))
+        self.use_mxfp8_block32 = (self.in_features % 32 == 0)
+
+        with torch.no_grad():
+            if self.use_mxfp8_block32:
+                w_mx = torch.empty((self.out_features, self.in_features), dtype=torch.float8_e4m3fn, device=self.target_device)
+                ws_mx = torch.empty((self.out_features, self.in_features // 32), dtype=torch.uint8, device=self.target_device)
+                for r0 in range(0, self.out_features, self.chunk_rows):
+                    r1 = min(self.out_features, r0 + self.chunk_rows)
+                    chunk_src = weight[r0:r1].detach().to(device=self.target_device)
+                    qc, sc = fused_quantize_mxfp8_2d(chunk_src)
+                    w_mx[r0:r1].copy_(qc)
+                    ws_mx[r0:r1].copy_(sc)
+                    del chunk_src, qc, sc
+                self.register_buffer("w_mx", w_mx, persistent=False)
+                self.register_buffer("ws_mx", ws_mx, persistent=False)
+                self.register_buffer("row_scale", None, persistent=False)
+            else:
+                w_fp8 = torch.empty((self.out_features, self.in_features), dtype=torch.float8_e4m3fn, device=self.target_device)
+                row_sc = torch.empty((self.out_features,), dtype=torch.float32, device=self.target_device)
+                for r0 in range(0, self.out_features, self.chunk_rows):
+                    r1 = min(self.out_features, r0 + self.chunk_rows)
+                    chunk_f = weight[r0:r1].detach().to(device=self.target_device, dtype=torch.float32)
+                    amax = chunk_f.abs().amax(dim=-1)
+                    sc = (amax / 448.0).clamp_min(1e-30)
+                    w_fp8[r0:r1].copy_((chunk_f / sc.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+                    row_sc[r0:r1].copy_(sc)
+                    del chunk_f, amax, sc
+                self.register_buffer("w_mx", w_fp8, persistent=False)
+                self.register_buffer("ws_mx", None, persistent=False)
+                self.register_buffer("row_scale", row_sc, persistent=False)
+
+            if bias is not None:
+                self.register_buffer("bias_buf", bias.detach().to(device=self.target_device).contiguous(), persistent=False)
+            else:
+                self.register_buffer("bias_buf", None, persistent=False)
+
+    @property
+    def nbytes(self) -> int:
+        total = self.w_mx.numel() * self.w_mx.element_size()
+        if self.ws_mx is not None:
+            total += self.ws_mx.numel() * self.ws_mx.element_size()
+        if self.row_scale is not None:
+            total += self.row_scale.numel() * self.row_scale.element_size()
+        if self.bias_buf is not None:
+            total += self.bias_buf.numel() * self.bias_buf.element_size()
+        return total
+
+    @torch.no_grad()
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        orig_shape = hidden_states.shape
+        orig_dev = hidden_states.device
+        orig_dt = hidden_states.dtype
+        x_2d = hidden_states.reshape(-1, self.in_features)
+
+        if orig_dev.type == "cuda" and self.target_device.type == "cuda" and orig_dev != self.target_device:
+            x_tgt = cross_gpu_async_dma(x_2d, self.target_device)
+        elif orig_dev != self.target_device:
+            x_tgt = x_2d.to(device=self.target_device, non_blocking=True)
+        else:
+            x_tgt = x_2d
+
+        ctx = torch.cuda.device(self.target_device) if self.target_device.type == "cuda" else torch.no_grad()
+        with ctx:
+            if self.use_mxfp8_block32 and self.ws_mx is not None:
+                logits_tgt = mxfp8_linear_nt(
+                    x_tgt, self.w_mx, self.ws_mx, out_dtype=orig_dt, chunk_rows=self.chunk_rows
+                )
+            else:
+                x_f = x_tgt.float()
+                logits_tgt = torch.empty((x_tgt.shape[0], self.out_features), dtype=orig_dt, device=self.target_device)
+                assert self.row_scale is not None
+                for r0 in range(0, self.out_features, self.chunk_rows):
+                    r1 = min(self.out_features, r0 + self.chunk_rows)
+                    w_deq = self.w_mx[r0:r1].to(torch.float32) * self.row_scale[r0:r1].unsqueeze(-1)
+                    logits_tgt[:, r0:r1] = torch.nn.functional.linear(x_f, w_deq).to(orig_dt)
+            if self.bias_buf is not None:
+                logits_tgt = logits_tgt + self.bias_buf.to(dtype=orig_dt)
+
+        if orig_dev.type == "cuda" and self.target_device.type == "cuda" and orig_dev != self.target_device:
+            logits_out = cross_gpu_async_dma(logits_tgt, orig_dev)
+        elif orig_dev != self.target_device:
+            logits_out = logits_tgt.to(device=orig_dev, non_blocking=True)
+        else:
+            logits_out = logits_tgt
+        return logits_out.reshape(*orig_shape[:-1], self.out_features)
+
+
 class LoadedSplitGemma4Bundle:
     def __init__(
         self,
@@ -168,6 +355,9 @@ class LoadedSplitGemma4Bundle:
         self.primary_device = primary_device or next(model.parameters()).device
         self.secondary_device = secondary_device
         self._eval_cache_active = False
+        self._stashed_hbm_banks: list[tuple[Any, torch.device]] = []
+        self._orig_lm_head: nn.Module | None = None
+        self._shadow_lm_head: ShadowMXFP8LMHead | None = None
         self.middle_loop_ctrl: Any | None = None
 
     def enable_middle_layer_loop(
@@ -256,31 +446,83 @@ class LoadedSplitGemma4Bundle:
             torch.cuda.empty_cache()
         return moved_params
 
-    def enable_gpu_nvfp4_eval_cache(self, device: torch.device | str | None = None, *, max_layers: int = 30) -> float:
+    def _estimate_eval_bytes_per_expert(self, n_cache_layers: int) -> int:
+        """Exact NVFP4 eval bytes per expert across `n_cache_layers` (with 2% allocator overhead)."""
+        if self.expert_modules:
+            m0 = self.expert_modules[0]
+            bank0 = getattr(m0, "contiguous_bank", None)
+            if bank0 is not None:
+                inter_dim = int(bank0.gu_q_fp8.shape[1]) // 2
+                hid_dim = int(bank0.gu_q_fp8.shape[2])
+                per_layer = (3 * inter_dim * hid_dim * 9) // 16 + 12
+                return max(1, int(per_layer * max(1, n_cache_layers) * 1.02))
+        return max(1, int(0.0955 * (1024**3) * (max(1, n_cache_layers) / 30.0)))
+
+    def enable_gpu_nvfp4_eval_cache(
+        self,
+        device: torch.device | str | None = None,
+        *,
+        max_layers: int = 30,
+        target_sec_experts: int | None = None,
+        sec_reserve_gib: float = 2.4,
+        stash_primary_hbm_banks: bool = True,
+    ) -> float:
         if self._eval_cache_active:
             return 0.0
         if self.prefetcher is not None:
             self.prefetcher.release_vram_buffers()
         self.model.zero_grad(set_to_none=True)
+
+        pri_dev = self.primary_device if device is None else torch.device(device)
+        sec_dev = self.secondary_device if (self.secondary_device is not None and self.secondary_device != pri_dev) else None
+
+        # Root-cause fix: temporarily stash permanent FP8 training `ContiguousLayerExpertBank`s resident
+        # on `sec_dev` (and on `pri_dev` when Dual-Blackwell or tight VRAM) into pinned DDR5 BEFORE
+        # probing `sec_free_b`, unlocking `96-104 / 128` NVFP4 eval experts on `RTX 5070 Ti` (350W)!
+        self._stashed_hbm_banks.clear()
+        pri_needs_stash = False
+        if stash_primary_hbm_banks:
+            if sec_dev is not None:
+                pri_needs_stash = True
+            elif pri_dev.type == "cuda" and torch.cuda.is_available():
+                pri_needs_stash = torch.cuda.mem_get_info(pri_dev)[0] < int(16.0 * (1024**3))
+
+        for m in self.expert_modules:
+            bank = getattr(m, "contiguous_bank", None)
+            if bank is None:
+                continue
+            b_dev = bank.resident_device
+            should_stash = (sec_dev is not None and b_dev == sec_dev) or (pri_needs_stash and b_dev == pri_dev)
+            if should_stash:
+                orig_dev = bank.offload_to_cpu_pinned(pin_memory=True)
+                self._stashed_hbm_banks.append((bank, orig_dev))
+                m.masters = bank.to_master_dict_views()
+
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        pri_dev = self.primary_device if device is None else torch.device(device)
-        sec_dev = self.secondary_device if (self.secondary_device is not None and self.secondary_device != pri_dev) else None
+
         total_b = 0
         cached_pri = 0
         cached_sec = 0
         ep2_sec_experts = 0
+        cache_mods = self.expert_modules[:max_layers]
 
-        if sec_dev is not None and sec_dev.type == "cuda" and pri_dev.type == "cuda":
-            num_e = self.expert_modules[0].num_experts if self.expert_modules else 128
+        if sec_dev is not None and sec_dev.type == "cuda" and pri_dev.type == "cuda" and cache_mods:
+            num_e = cache_mods[0].num_experts
             sec_free_b = torch.cuda.mem_get_info(sec_dev)[0]
-            usable_sec_b = max(0, sec_free_b - int(2.2 * (1024**3)))
-            # ~0.095 GiB across 30 layers per expert in ModelOpt NVFP4; target 96/128 (75%) on RTX 5070 Ti to balance GPU0 Attention+MLP!
-            max_sec_e = (int(usable_sec_b // int(0.096 * (1024**3))) // 4) * 4
-            ep2_sec_experts = max(0, min((num_e * 96) // 128, max_sec_e))
+            # Reserve ~2.4 GiB headroom for `DFlash-DSpark` + `ShadowMXFP8LMHead` + activations/graphs.
+            usable_sec_b = max(0, sec_free_b - int(float(sec_reserve_gib) * (1024**3)))
+            per_exp_b = self._estimate_eval_bytes_per_expert(len(cache_mods))
+            max_sec_e = (int(usable_sec_b // per_exp_b) // 4) * 4
+            # Target `96-104 / 128` (`75%-81.25%`) on `RTX 5070 Ti` (350W, 896 GB/s)!
+            default_cap = (((num_e * 104) // 128) // 4) * 4
+            if default_cap <= 0:
+                default_cap = max(0, (num_e * 3) // 4)
+            target_cap = default_cap if target_sec_experts is None else max(0, min(num_e, int(target_sec_experts)))
+            ep2_sec_experts = max(0, min(target_cap, max_sec_e))
 
-        for m in self.expert_modules[:max_layers]:
+        for m in cache_mods:
             if ep2_sec_experts >= 16 and sec_dev is not None:
                 pb, sb = m.build_gpu_nvfp4_eval_cache_ep2(pri_dev, sec_dev, sec_experts=ep2_sec_experts)
                 total_b += pb + sb
@@ -299,7 +541,8 @@ class LoadedSplitGemma4Bundle:
             "gpu_nvfp4_eval_cache_built",
             mode="asymmetric_ep2" if ep2_sec_experts >= 16 else "single_gpu",
             cached_layers=cached_pri,
-            ep2_primary_experts=(self.expert_modules[0].num_experts - ep2_sec_experts) if ep2_sec_experts >= 16 else (self.expert_modules[0].num_experts if self.expert_modules else 0),
+            stashed_hbm_banks=len(self._stashed_hbm_banks),
+            ep2_primary_experts=(cache_mods[0].num_experts - ep2_sec_experts) if (ep2_sec_experts >= 16 and cache_mods) else (cache_mods[0].num_experts if cache_mods else 0),
             ep2_secondary_experts=ep2_sec_experts,
             cached_gb=gb,
             vram_primary_gb=round(torch.cuda.memory_allocated(pri_dev) / (1024**3), 2) if pri_dev.type == "cuda" else 0.0,
@@ -317,7 +560,69 @@ class LoadedSplitGemma4Bundle:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        emit_event("gpu_nvfp4_eval_cache_released")
+
+        restored_banks = 0
+        if self._stashed_hbm_banks:
+            stashed_ids: set[int] = set()
+            for bank, orig_dev in self._stashed_hbm_banks:
+                bank.restore_to_device(orig_dev)
+                stashed_ids.add(id(bank))
+                restored_banks += 1
+            for m in self.expert_modules:
+                bank = getattr(m, "contiguous_bank", None)
+                if bank is not None and id(bank) in stashed_ids:
+                    m.masters = bank.to_master_dict_views()
+            self._stashed_hbm_banks.clear()
+        if self.prefetcher is not None:
+            if hasattr(self.prefetcher, "_cpu_slot_map"):
+                delattr(self.prefetcher, "_cpu_slot_map")
+            self.prefetcher.synchronize_and_invalidate()
+        emit_event("gpu_nvfp4_eval_cache_released", restored_hbm_banks=restored_banks)
+
+    def enable_shadow_mxfp8_lm_head(
+        self,
+        device: torch.device | str | None = None,
+        *,
+        chunk_rows: int = 32768,
+    ) -> ShadowMXFP8LMHead:
+        """Install opt-in `ShadowMXFP8LMHead` on `device` (defaults to `secondary_device` / `RTX 5070 Ti`)
+        without mutating tied `embed_tokens.weight`. Returns the active `ShadowMXFP8LMHead` module.
+        """
+        if self._shadow_lm_head is not None:
+            return self._shadow_lm_head
+        orig_head = self.model.lm_head
+        tgt_dev = torch.device(device) if device is not None else (self.secondary_device or self.primary_device)
+        bias_t = getattr(orig_head, "bias", None)
+        shadow = ShadowMXFP8LMHead(
+            orig_head.weight.detach(),
+            target_device=tgt_dev,
+            bias=(bias_t.detach() if bias_t is not None else None),
+            chunk_rows=chunk_rows,
+        )
+        self._orig_lm_head = orig_head
+        self._shadow_lm_head = shadow
+        self.model.lm_head = shadow
+        emit_event(
+            "shadow_mxfp8_lm_head_enabled",
+            target_device=str(tgt_dev),
+            vocab_size=shadow.out_features,
+            hidden_size=shadow.in_features,
+            mxfp8_block32=shadow.use_mxfp8_block32,
+            size_mb=round(shadow.nbytes / (1024**2), 2),
+        )
+        return shadow
+
+    def disable_shadow_mxfp8_lm_head(self) -> None:
+        """Restore the original BF16 `lm_head` and free shadow MXFP8 VRAM cleanly."""
+        if self._orig_lm_head is None:
+            return
+        self.model.lm_head = self._orig_lm_head
+        self._orig_lm_head = None
+        self._shadow_lm_head = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        emit_event("shadow_mxfp8_lm_head_disabled")
 
     def zero_routed_expert_grads(self) -> None:
         for mod in self.expert_modules:
@@ -605,6 +910,9 @@ class LoadedSplitGemma4Bundle:
         return manifest
 
 
+SplitMemoryGemma4Runtime = LoadedSplitGemma4Bundle
+
+
 def _set_module_tensor_from_cpu(root: nn.Module, full_key: str, tensor: torch.Tensor, target_device: torch.device) -> bool:
     parts = full_key.split(".")
     curr: Any = root
@@ -637,10 +945,13 @@ def load_split_memory_gemma4_nvfp4(
     gradient_checkpointing: bool = True,
     use_turbo_grouped_engine: bool = True,
     hbm_resident_layers: int | str = "auto",
+    loop_priority_layers: tuple[int, int] | None = (12, 23),
 ) -> LoadedSplitGemma4Bundle:
     """Load all 26B parameters of `nvidia/Gemma-4-26B-A4B-NVFP4` into Split-Memory (`~5.5 GB` Blackwell VRAM
     + `~28.55 GB` DDR5 `Block16FP8MasterMatrix` expert bank) with zero dense 50 GB BF16 allocation spike!
     """
+    if safe_open is None or AutoConfig is None or AutoTokenizer is None:
+        raise ImportError("`load_split_memory_gemma4_nvfp4` requires `safetensors` and `transformers` (Gemma 4).")
     bdir = Path(base_model_dir)
     dev, sec_dev = detect_workstation_cuda_topology(device)
     emit_event(
@@ -697,31 +1008,27 @@ def load_split_memory_gemma4_nvfp4(
     contiguous_banks: list[ContiguousLayerExpertBank] = []
     layer_train_devices: list[torch.device] = [dev for _ in range(num_layers)]
     if use_turbo_grouped_engine:
-        sec_hbm_layers = 0
-        if hbm_resident_layers == "auto":
-            if dev.type == "cuda" and torch.cuda.is_available():
-                total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
-                if sec_dev is not None and sec_dev.type == "cuda":
-                    # Option A Dual-Blackwell (`24 GB RTX PRO 4000` + `16 GB RTX 5070 Ti` = `40 GB` SM120 GDDR7):
-                    # Host ~9 permanent FP8 expert banks (`8.0 GiB`) on the fast `896 GB/s` 5070 Ti (leaving ~7.5 GiB backward workspace)
-                    # + ~6 banks (`5.3 GiB`) on the 24 GB card!
-                    sec_total_gib = torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
-                    sec_hbm_layers = min(9, max(0, int((sec_total_gib - 6.8) // 0.90)))
-                    pri_hbm_layers = min(num_layers - sec_hbm_layers, max(0, int((total_vram_gib - 18.5) // 0.90)))
-                    num_hbm = sec_hbm_layers + pri_hbm_layers
-                elif total_vram_gib >= 65.0:
-                    num_hbm = num_layers  # G4 96GB / H100 80GB / A100 80GB: 100% HBM residency (0 PCIe traffic!)
-                elif total_vram_gib >= 36.0:
-                    num_hbm = min(num_layers, 18)  # A100 40GB: 18/30 layers in HBM + 12 double-buffered in RAM
-                else:
-                    num_hbm = 0  # Single 16GB/24GB GPU: 0 permanent HBM expert banks, 30 pinned DDR5 banks
-            else:
-                num_hbm = 0
-        else:
-            num_hbm = max(0, min(num_layers, int(hbm_resident_layers)))
-            if sec_dev is not None and sec_dev.type == "cuda" and num_hbm > 0:
-                sec_total_gib = torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
-                sec_hbm_layers = min(num_hbm, min(9, max(0, int((sec_total_gib - 6.8) // 0.90))))
+        has_sec_cuda = bool(sec_dev is not None and sec_dev.type == "cuda" and torch.cuda.is_available())
+        pri_vram_gib = (
+            torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+            if (dev.type == "cuda" and torch.cuda.is_available())
+            else 0.0
+        )
+        sec_vram_gib = (
+            torch.cuda.get_device_properties(sec_dev).total_memory / (1024**3)
+            if has_sec_cuda and sec_dev is not None
+            else 0.0
+        )
+        sec_set, pri_set = plan_dual_blackwell_hbm_layer_placement(
+            num_layers,
+            has_secondary_gpu=has_sec_cuda,
+            primary_vram_gib=pri_vram_gib,
+            secondary_vram_gib=sec_vram_gib,
+            hbm_resident_layers=hbm_resident_layers,
+            loop_priority_layers=loop_priority_layers,
+        )
+        sec_hbm_layers = len(sec_set)
+        num_hbm = len(sec_set) + len(pri_set)
 
         emit_event(
             "allocating_3d_turbo_expert_banks",
@@ -729,20 +1036,10 @@ def load_split_memory_gemma4_nvfp4(
             experts_per_layer=num_experts,
             hbm_resident_layers=num_hbm,
             secondary_gpu_resident_layers=sec_hbm_layers,
+            secondary_layers=sorted(sec_set),
+            primary_layers=sorted(pri_set),
+            loop_priority_layers=(list(loop_priority_layers) if loop_priority_layers is not None else None),
         )
-        # Interleave GDDR7-resident layers (`even` indices) with DDR5-streamed layers (`odd` indices) when Dual-Blackwell
-        # is active so `cuda:1` (`RTX 5070 Ti`) compute continuously overlaps `cuda:0` PCIe 5.0 H2D prefetch!
-        sec_set: set[int] = set()
-        pri_set: set[int] = set()
-        if sec_dev is not None and sec_hbm_layers > 0 and num_hbm < num_layers:
-            even_layers = [i for i in range(0, num_layers, 2)]
-            odd_layers = [i for i in range(1, num_layers, 2)]
-            ordered_slots = even_layers + odd_layers
-            sec_set = set(ordered_slots[:sec_hbm_layers])
-            pri_set = set(ordered_slots[sec_hbm_layers:num_hbm])
-        else:
-            sec_set = set(range(sec_hbm_layers)) if sec_dev is not None else set()
-            pri_set = set(range(sec_hbm_layers, num_hbm))
 
         for l_idx in range(num_layers):
             if sec_dev is not None and l_idx in sec_set:
