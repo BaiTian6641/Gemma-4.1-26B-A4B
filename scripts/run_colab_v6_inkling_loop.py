@@ -404,15 +404,20 @@ def _collect_live_looped_repo_and_container_episodes(
     cont_passed = 0
     base_idx = 200 + round_idx * 64
 
+    is_large_gpu = bool(
+        torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3)) >= 65.0
+    )
+
     def _make_gen(temp: float):
         def _gen(prompt: str) -> str:
             return generate_gemma4_reply(
                 bundle,
                 prompt,
                 enable_thinking=True,
-                max_new_tokens=960,
-                guaranteed_answer_tokens=512,
+                max_new_tokens=768,
+                guaranteed_answer_tokens=384,
                 temperature=temp,
+                offload_kv_to_ddr5=(not is_large_gpu),
             )
 
         return _gen
@@ -462,6 +467,236 @@ def _collect_live_looped_repo_and_container_episodes(
         "live_container_total": container_episodes,
     }
     emit_event("v6_live_looped_episodes_done", round=round_idx, **stats)
+    return won_records, stats
+
+
+def _collect_v61_interdisciplinary_live_episodes(
+    bundle: Any,
+    *,
+    round_idx: int,
+    seen_shas: set[str],
+    allow_live_web: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Collect verified `v6.1` interdisciplinary on-policy trajectories on G4:
+    1. Web Research & Disinformation-Verification RSI (live + adversarial `BenchmarkContaminationFirewall`),
+    2. UW-Madison `ESL 118` + `InterEGR 397` Two-Turn Instructor Redline RSI + `InterEGRSupervisoryGovernor`,
+    3. First-Principles Multimodal Chip Layout RSI (`TorchPlaceSurrogate` + `DeterministicOpenRoadSandbox`).
+    """
+    import hashlib
+
+    from gemma41.chip_layout_multimodal_rsi import (
+        LayoutDiagnosticCanvasRenderer,
+        ParametricChipLayoutTaskGenerator,
+        TorchPlaceSurrogate,
+        verify_chip_layout_task,
+    )
+    from gemma41.uw_comm_ethics_rsi import (
+        InterEGRRedlineJudge,
+        InterEGRSupervisoryGovernor,
+        UWCommEthicsTaskSynthesizer,
+        run_two_turn_redline_revision_loop,
+    )
+    from gemma41.web_research_rsi import (
+        LiveWebSearchTool,
+        WebDisinformationTaskSynthesizer,
+        WebResearchAgentLoop,
+        compute_web_research_reward,
+        verify_web_research_trajectory,
+    )
+
+    is_large_gpu = bool(
+        torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3)) >= 65.0
+    )
+    bundle.set_vision_tower_mode(device=bundle.primary_device if is_large_gpu else "cpu", trainable=False)
+    bundle.enable_gpu_nvfp4_eval_cache()
+    bundle.model.eval()
+
+    won_records: list[dict[str, Any]] = []
+    governor = InterEGRSupervisoryGovernor()
+    judge = InterEGRRedlineJudge()
+    surr = TorchPlaceSurrogate(device=bundle.primary_device, grid_size=64)
+    renderer = LayoutDiagnosticCanvasRenderer()
+
+    def _gen_chat(
+        messages: list[dict[str, str]],
+        temp: float = 0.25,
+        max_tok: int = 512,
+        image: Any = None,
+    ) -> str:
+        sys_parts = [str(m.get("content", "")).strip() for m in messages if m.get("role") == "system"]
+        convo_parts: list[str] = []
+        non_sys = [m for m in messages if m.get("role") != "system"]
+        if len(non_sys) == 1:
+            prompt_str = str(non_sys[0].get("content", ""))
+        else:
+            for m in non_sys:
+                role = str(m.get("role", "user")).upper()
+                convo_parts.append(f"[{role}]\n{str(m.get('content', ''))}")
+            prompt_str = "\n\n".join(convo_parts)
+        return generate_gemma4_reply(
+            bundle,
+            prompt_str,
+            image=image,
+            system_harness="\n\n".join(p for p in sys_parts if p),
+            enable_thinking=True,
+            max_new_tokens=max_tok,
+            guaranteed_answer_tokens=256,
+            temperature=temp,
+            offload_kv_to_ddr5=(not is_large_gpu),
+        )
+
+    # 1. Web Research & Disinformation-Verification RSI (3 adversarial modes + 1 live web research check)
+    web_gen = WebDisinformationTaskSynthesizer(seed=46026 + round_idx * 17)
+    web_tasks = web_gen.synthesize_suite(count=5)[:3]
+    web_passed = 0
+    for wt in web_tasks:
+        wtool = LiveWebSearchTool(corpus=wt.corpus, allow_live_network=False)
+        wloop = WebResearchAgentLoop(wtool, max_turns=4)
+        traj = wloop.run(wt.prompt, lambda msgs: _gen_chat(msgs, temp=0.2, max_tok=448), task_id=wt.task_id)
+        rep = verify_web_research_trajectory(wt, traj)
+        rew = compute_web_research_reward(rep)
+        if rep.passed and rew >= 0.70:
+            gov_reply, gov_rec = governor.govern_record(
+                record_id=wt.task_id,
+                user_prompt=wt.prompt,
+                raw_response=traj.final_response,
+                source_origin="gemma41_native",
+            )
+            if gov_rec.admitted_to_distill_ledger:
+                sha = hashlib.sha256(f"{wt.prompt}\n{gov_reply}".encode("utf-8")).hexdigest()
+                if sha not in seen_shas:
+                    seen_shas.add(sha)
+                    web_passed += 1
+                    won_records.append(
+                        {
+                            "sample_id": f"v61_web_r{round_idx}_{wt.task_id}",
+                            "domain": "web_research_verification",
+                            "messages": [
+                                {"role": "user", "content": wt.prompt},
+                                {"role": "assistant", "content": gov_reply},
+                            ],
+                            "sha256": sha,
+                        }
+                    )
+
+    # Optional live-web probe (verifying real network retrieval through BenchmarkContaminationFirewall)
+    live_web_ok = False
+    if allow_live_web:
+        try:
+            live_tool = LiveWebSearchTool(allow_live_network=True, read_timeout_sec=8.0)
+            live_prompt = (
+                "Use `web_search` and `web_fetch` to verify current OpenROAD `global_placement` density and "
+                "routability flags from official OpenROAD documentation. Cite only fetched URLs."
+            )
+            live_loop = WebResearchAgentLoop(live_tool, max_turns=3)
+            live_traj = live_loop.run(
+                live_prompt, lambda msgs: _gen_chat(msgs, temp=0.2, max_tok=448), task_id=f"live_web_r{round_idx}"
+            )
+            fetched_urls = live_tool.ledger.fetched_url_set()
+            if fetched_urls and any(u in live_traj.final_response for u in fetched_urls):
+                gov_live, gov_rec = governor.govern_record(
+                    record_id=f"live_web_r{round_idx}",
+                    user_prompt=live_prompt,
+                    raw_response=live_traj.final_response,
+                    source_origin="gemma41_native",
+                )
+                if gov_rec.admitted_to_distill_ledger:
+                    sha = hashlib.sha256(f"{live_prompt}\n{gov_live}".encode("utf-8")).hexdigest()
+                    if sha not in seen_shas:
+                        seen_shas.add(sha)
+                        live_web_ok = True
+                        won_records.append(
+                            {
+                                "sample_id": f"v61_live_web_r{round_idx}",
+                                "domain": "web_research_verification",
+                                "messages": [
+                                    {"role": "user", "content": live_prompt},
+                                    {"role": "assistant", "content": gov_live},
+                                ],
+                                "sha256": sha,
+                            }
+                        )
+        except Exception as exc:
+            emit_event("v61_live_web_probe_skipped", round=round_idx, error=f"{type(exc).__name__}: {exc}")
+
+    # 2. UW-Madison ESL 118 + InterEGR 397 Two-Turn Instructor Redline RSI (3 tasks/round)
+    uw_gen = UWCommEthicsTaskSynthesizer(seed=46026 + round_idx * 31)
+    uw_tasks = uw_gen.generate_suite(n_per_kind=1)[:3]
+    uw_passed = 0
+    for ut in uw_tasks:
+        res_loop = run_two_turn_redline_revision_loop(
+            task=ut,
+            generate_fn=lambda p: _gen_chat([{"role": "user", "content": p}], temp=0.25, max_tok=576),
+            judge=judge,
+        )
+        final_reply = str(res_loop.get("final_response") or "")
+        if res_loop.get("final_passed") and final_reply:
+            sha = hashlib.sha256(f"{ut.get('prompt', '')}\n{final_reply}".encode("utf-8")).hexdigest()
+            if sha not in seen_shas:
+                seen_shas.add(sha)
+                uw_passed += 1
+                won_records.append(
+                    {
+                        "sample_id": f"v61_uw_r{round_idx}_{ut.get('id', 'uw')}",
+                        "domain": "uw_comm_ethics",
+                        "messages": [
+                            {"role": "user", "content": str(ut.get("prompt", ""))},
+                            {"role": "assistant", "content": final_reply},
+                        ],
+                        "sha256": sha,
+                    }
+                )
+
+    # 3. First-Principles Chip Layout + Cross-Domain Isomorphism RSI (2 tasks/round)
+    chip_gen = ParametricChipLayoutTaskGenerator(seed=46026 + round_idx * 53)
+    chip_tasks = chip_gen.generate_all_circuit_families(variants_per_family=1)[:2]
+    chip_passed = 0
+    for ct in chip_tasks:
+        snap, fields = surr.evaluate_single_detailed(ct["netlist_hypergraph"], ct["baseline_floorplan"])
+        quad_img = renderer.render_quad_panel(
+            {"floorplan": ct["baseline_floorplan"], "fields": fields, "pdk": ct["pdk"]}, snap
+        )
+        reply = _gen_chat(
+            [{"role": "user", "content": str(ct["prompt"])}],
+            temp=0.25,
+            max_tok=576,
+            image=quad_img if is_large_gpu else None,
+        )
+        vres = verify_chip_layout_task(ct, reply)
+        if vres.get("passed"):
+            gov_chip, gov_rec = governor.govern_record(
+                record_id=str(ct.get("id", "chip")),
+                user_prompt=str(ct["prompt"]),
+                raw_response=reply,
+                source_origin="gemma41_native",
+            )
+            if gov_rec.admitted_to_distill_ledger:
+                sha = hashlib.sha256(f"{ct['prompt']}\n{gov_chip}".encode("utf-8")).hexdigest()
+                if sha not in seen_shas:
+                    seen_shas.add(sha)
+                    chip_passed += 1
+                    won_records.append(
+                        {
+                            "sample_id": f"v61_chip_r{round_idx}_{ct.get('id', 'chip')}",
+                            "domain": "chip_layout_physical",
+                            "messages": [
+                                {"role": "user", "content": str(ct["prompt"])},
+                                {"role": "assistant", "content": gov_chip},
+                            ],
+                            "sha256": sha,
+                        }
+                    )
+
+    stats = {
+        "v61_web_disinfo_passed": web_passed,
+        "v61_web_disinfo_total": len(web_tasks),
+        "v61_live_web_grounded": int(live_web_ok),
+        "v61_uw_redline_passed": uw_passed,
+        "v61_uw_redline_total": len(uw_tasks),
+        "v61_chip_layout_passed": chip_passed,
+        "v61_chip_layout_total": len(chip_tasks),
+    }
+    emit_event("v61_interdisciplinary_live_episodes_done", round=round_idx, **stats)
     return won_records, stats
 
 
@@ -687,12 +922,21 @@ def main() -> None:
             live_won, live_ep_stats = _collect_live_looped_repo_and_container_episodes(
                 bundle,
                 round_idx=r_idx,
-                repo_episodes=8,
-                container_episodes=8,
+                repo_episodes=4,
+                container_episodes=4,
                 candidates_per_task=2,
                 seen_shas=seen_distill_shas,
             )
             verified_distill_ledger.extend(live_won)
+
+            v61_won, v61_ep_stats = _collect_v61_interdisciplinary_live_episodes(
+                bundle,
+                round_idx=r_idx,
+                seen_shas=seen_distill_shas,
+                allow_live_web=True,
+            )
+            verified_distill_ledger.extend(v61_won)
+            live_ep_stats.update(v61_ep_stats)
 
             harness, domain_rule_map, r_summary = run_guard_rsi_outer_round(
                 bundle,

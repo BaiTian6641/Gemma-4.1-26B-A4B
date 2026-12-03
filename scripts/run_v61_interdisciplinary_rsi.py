@@ -321,14 +321,19 @@ def run_live_26b_v61_rsi_round(
     surr = TorchPlaceSurrogate(device=sec_dev, grid_size=64)
     renderer = LayoutDiagnosticCanvasRenderer()
 
-    def _gen_text(messages: list[dict[str, str]]) -> str:
-        prompt_str = bundle.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+    def _gen_text(messages: list[dict[str, str]], image: Any = None) -> str:
+        sys_parts = [str(m.get("content", "")).strip() for m in messages if m.get("role") == "system"]
+        non_sys = [m for m in messages if m.get("role") != "system"]
+        if len(non_sys) == 1:
+            prompt_str = str(non_sys[0].get("content", ""))
+        else:
+            prompt_str = "\n\n".join(f"[{str(m.get('role', 'user')).upper()}]\n{str(m.get('content', ''))}" for m in non_sys)
         return generate_gemma4_reply(
-            bundle.model,
-            bundle.tokenizer,
+            bundle,
             prompt_str,
+            image=image,
+            system_harness="\n\n".join(p for p in sys_parts if p),
+            enable_thinking=True,
             max_new_tokens=max_new_tokens,
             temperature=0.2,
             do_sample=True,
@@ -388,10 +393,10 @@ def run_live_26b_v61_rsi_round(
     chip_passed = 0
     for ct in pool["chip_tasks"][:2]:
         snap, fields = surr.evaluate_single_detailed(ct["netlist_hypergraph"], ct["baseline_floorplan"])
-        _ = renderer.render_quad_panel(
+        quad_img = renderer.render_quad_panel(
             {"floorplan": ct["baseline_floorplan"], "fields": fields, "pdk": ct["pdk"]}, snap
         )
-        reply = _gen_text([{"role": "user", "content": str(ct["prompt"])}])
+        reply = _gen_text([{"role": "user", "content": str(ct["prompt"])}], image=quad_img)
         vres = verify_chip_layout_task(ct, reply)
         if vres.get("passed"):
             chip_passed += 1
