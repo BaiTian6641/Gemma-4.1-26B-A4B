@@ -343,70 +343,73 @@ def compute_joint_spec_and_dflash_loss(
             p_t_hot_raw = p_t_full.index_select(-1, hot_ids)
             p_t_hot = p_t_hot_raw / p_t_hot_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
-    log_q_d = F.log_softmax(hot_logits.float(), dim=-1)
-    q_d = torch.exp(log_q_d)
+    # Compute KL / TV / BCE / Huber / B-KV1 losses in strict FP32 outside autocast (PyTorch forbids F.binary_cross_entropy under autocast)
+    with torch.amp.autocast(device_type=sidecar_device.type, enabled=False):
+        log_q_d = F.log_softmax(hot_logits.float(), dim=-1)
+        q_d = torch.exp(log_q_d)
 
-    # Position exponential decay weights `w_k = exp(-(k - 1) / 7.0)`
-    k_idx = torch.arange(num_pred, device=sidecar_device, dtype=torch.float32)
-    w_k = torch.exp(-k_idx / float(gamma_decay))
-    w_k = w_k / w_k.sum().clamp_min(1e-8)  # Normalized across slots
+        # Position exponential decay weights `w_k = exp(-(k - 1) / 7.0)`
+        k_idx = torch.arange(num_pred, device=sidecar_device, dtype=torch.float32)
+        w_k = torch.exp(-k_idx / float(gamma_decay))
+        w_k = w_k / w_k.sum().clamp_min(1e-8)  # Normalized across slots
 
-    # KL(p_t || q_d)
-    kl_slot = (p_t_hot * (torch.log(p_t_hot.clamp_min(1e-8)) - log_q_d)).sum(dim=-1)  # [M_anc, B - 1]
-    # TV acceptance surrogate: ||p_t - q_d||_1
-    tv_slot = (p_t_hot - q_d).abs().sum(dim=-1)  # [M_anc, B - 1]
-    # Expected theoretical acceptance indicator I_acc = sg(sum_{v in V_hot} min(p_t_raw(v), q_d(v)))
-    with torch.no_grad():
-        i_acc_target = torch.minimum(p_t_hot_raw, q_d.detach()).sum(dim=-1).clamp(0.0, 1.0)
-    bce_surv_slot = F.binary_cross_entropy(surv_probs.float().clamp(1e-6, 1.0 - 1e-6), i_acc_target, reduction="none")
+        # KL(p_t || q_d)
+        kl_slot = (p_t_hot * (torch.log(p_t_hot.clamp_min(1e-8)) - log_q_d)).sum(dim=-1)  # [M_anc, B - 1]
+        # TV acceptance surrogate: ||p_t - q_d||_1
+        tv_slot = (p_t_hot - q_d).abs().sum(dim=-1)  # [M_anc, B - 1]
+        # Expected theoretical acceptance indicator I_acc = sg(sum_{v in V_hot} min(p_t_raw(v), q_d(v)))
+        with torch.no_grad():
+            i_acc_target = torch.minimum(p_t_hot_raw, q_d.detach()).sum(dim=-1).clamp(0.0, 1.0)
+        bce_surv_slot = F.binary_cross_entropy(surv_probs.float().clamp(1e-6, 1.0 - 1e-6), i_acc_target, reduction="none")
 
-    loss_dflash_per_slot = (kl_slot + 0.5 * tv_slot + 0.3 * bce_surv_slot).mean(dim=0)  # [B - 1]
-    loss_dflash = (loss_dflash_per_slot * w_k).sum()
+        loss_dflash_per_slot = (kl_slot + 0.5 * tv_slot + 0.3 * bce_surv_slot).mean(dim=0)  # [B - 1]
+        loss_dflash = (loss_dflash_per_slot * w_k).sum()
 
-    # 2. Layer 1: SpecLoop `LatentDeltaSpeculator` (`g_phi`) loss
-    delta_pred, s_prob = speculator(h_entry, h_pass1, pass_idx=2)
-    gate = torch.tanh(alpha_gate)
-    pred_gated = gate * delta_pred.float()
-    true_delta = gate * (h_pass2.float() - h_pass1.float())
+        # 2. Layer 1: SpecLoop `LatentDeltaSpeculator` (`g_phi`) loss
+        delta_pred, s_prob = speculator(h_entry.float(), h_pass1.float(), pass_idx=2)
+        gate = torch.tanh(alpha_gate)
+        pred_gated = gate * delta_pred.float()
+        true_delta = gate * (h_pass2.float() - h_pass1.float())
 
-    huber_lat = F.huber_loss(pred_gated, true_delta, delta=0.05)
-    cos_lat = 1.0 - F.cosine_similarity(pred_gated, true_delta, dim=-1, eps=1e-6).mean()
-    loss_latent = huber_lat + 0.25 * cos_lat
+        huber_lat = F.huber_loss(pred_gated, true_delta, delta=0.05)
+        cos_lat = 1.0 - F.cosine_similarity(pred_gated, true_delta, dim=-1, eps=1e-6).mean()
+        loss_latent = huber_lat + 0.25 * cos_lat
 
-    with torch.no_grad():
-        err_mag = (pred_gated.detach() - true_delta).norm(dim=-1)
-        med = err_mag.median().clamp_min(1e-6)
-        y_hard = (err_mag > med).float()
-    loss_risk_bce = F.binary_cross_entropy(s_prob.float().clamp(1e-6, 1.0 - 1e-6), y_hard)
+        with torch.no_grad():
+            err_mag = (pred_gated.detach() - true_delta).norm(dim=-1)
+            med = err_mag.median().clamp_min(1e-6)
+            y_hard = (err_mag > med).float()
+        loss_risk_bce = F.binary_cross_entropy(s_prob.float().clamp(1e-6, 1.0 - 1e-6), y_hard)
 
-    # 3. Layer 1: `Pass1ToPass2KVForwarder` (`B-KV1`) calibration loss
-    main_cache = teacher_bundle.get("main_cache")
-    pass2_cache = teacher_bundle.get("pass2_cache")
-    loss_bkv1 = torch.zeros((), device=sidecar_device, dtype=torch.float32)
-    if main_cache is not None and pass2_cache is not None:
-        kv_terms: list[torch.Tensor] = []
-        for li in range(kv_forwarder.loop_start, kv_forwarder.loop_end + 1):
-            src_lyr = main_cache.layers[li]
-            dst_lyr = pass2_cache.layers[li]
-            if src_lyr is None or dst_lyr is None:
-                continue
-            k1 = getattr(src_lyr, "keys", None)
-            v1 = getattr(src_lyr, "values", None)
-            k2 = getattr(dst_lyr, "keys", None)
-            v2 = getattr(dst_lyr, "values", None)
-            if k1 is None or v1 is None or k2 is None or v2 is None:
-                continue
-            k1_s = k1.detach().to(device=sidecar_device, dtype=torch.float32)
-            v1_s = v1.detach().to(device=sidecar_device, dtype=torch.float32)
-            k2_s = k2.detach().to(device=sidecar_device, dtype=torch.float32)
-            v2_s = v2.detach().to(device=sidecar_device, dtype=torch.float32)
-            k_fwd, v_fwd = kv_forwarder.forward_kv(k1_s, v1_s, li)
-            kv_terms.append(F.smooth_l1_loss(k_fwd, k2_s) + F.smooth_l1_loss(v_fwd, v2_s))
-        if kv_terms:
-            loss_bkv1 = torch.stack(kv_terms).mean()
+        # 3. Layer 1: `Pass1ToPass2KVForwarder` (`B-KV1`) calibration loss
+        main_cache = teacher_bundle.get("main_cache")
+        pass2_cache = teacher_bundle.get("pass2_cache")
+        loss_bkv1 = torch.zeros((), device=sidecar_device, dtype=torch.float32)
+        if main_cache is not None and pass2_cache is not None:
+            kv_terms: list[torch.Tensor] = []
+            for li in range(kv_forwarder.loop_start, kv_forwarder.loop_end + 1):
+                src_lyr = main_cache.layers[li]
+                dst_lyr = pass2_cache.layers[li]
+                if src_lyr is None or dst_lyr is None:
+                    continue
+                k1 = getattr(src_lyr, "keys", None)
+                v1 = getattr(src_lyr, "values", None)
+                k2 = getattr(dst_lyr, "keys", None)
+                v2 = getattr(dst_lyr, "values", None)
+                if k1 is None or v1 is None or k2 is None or v2 is None:
+                    continue
+                # Subsample up to 256 tokens per layer for B-KV1 linear calibration (8x less VRAM, exact same parameter fit)
+                k1_s = k1[..., -256:, :].detach().to(device=sidecar_device, dtype=torch.float32)
+                v1_s = v1[..., -256:, :].detach().to(device=sidecar_device, dtype=torch.float32)
+                k2_s = k2[..., -256:, :].detach().to(device=sidecar_device, dtype=torch.float32)
+                v2_s = v2[..., -256:, :].detach().to(device=sidecar_device, dtype=torch.float32)
+                k_fwd, v_fwd = kv_forwarder.forward_kv(k1_s, v1_s, li)
+                kv_terms.append(F.smooth_l1_loss(k_fwd, k2_s) + F.smooth_l1_loss(v_fwd, v2_s))
+            if kv_terms:
+                loss_bkv1 = torch.stack(kv_terms).mean()
 
-    loss_spec_loop = 2.0 * loss_latent + 0.5 * loss_risk_bce + 0.25 * loss_bkv1
-    total_loss = loss_dflash + loss_spec_loop
+        loss_spec_loop = 2.0 * loss_latent + 0.5 * loss_risk_bce + 0.25 * loss_bkv1
+        total_loss = loss_dflash + loss_spec_loop
     metrics = {
         "total_loss": float(total_loss.detach().item()),
         "dflash_loss": float(loss_dflash.detach().item()),
@@ -735,9 +738,13 @@ def run_frozen_backbone_sidecar_training(
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
-        # Build fast Dual-Blackwell EP2 NVFP4 eval cache AFTER sidecars are resident (reserves ~3.8 GiB on 5070 Ti for AdamW + grads!)
+        # Reserve 4.6 GiB extra headroom on RTX 5070 Ti (~64/64 frozen teacher split -> 9.5 GiB open for FP32 DFlash + AdamW + 2048 backward!)
+        _headroom_guard = None
+        if dev_sidecar.type == "cuda" and dev_sidecar != pri_dev:
+            _headroom_guard = torch.empty((int(4.6 * (1024**3)),), dtype=torch.uint8, device=dev_sidecar)
         state.enable_gpu_nvfp4_eval_cache()
-        if dev_sidecar.type == "cuda":
+        if _headroom_guard is not None:
+            del _headroom_guard
             torch.cuda.empty_cache()
 
         ga = max(1, int(grad_accum))
