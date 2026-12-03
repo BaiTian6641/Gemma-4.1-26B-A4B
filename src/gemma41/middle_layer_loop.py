@@ -28,6 +28,7 @@ import json
 from pathlib import Path
 import types
 from typing import Any, Iterator
+import weakref
 
 import torch
 from torch import nn
@@ -251,46 +252,59 @@ def _mirror_crop_cache(pass2_cache: Any, max_length: int) -> None:
 
 
 def _install_pass2_cache_proxy(main_cache: Any) -> None:
-    """Install a once-per-cache transparent proxy mirroring `reorder_cache`, `batch_repeat_interleave`, and `crop`
-    from `main_cache` onto `_gemma41_pass2_cache` (preventing beam-search and crop desync).
+    """Install a zero-reference-cycle proxy mirroring `reorder_cache`, `batch_repeat_interleave`, and `crop`
+    from `main_cache` onto `_gemma41_pass2_cache` (uses unbound class methods + `weakref.ref` so `del main_cache`
+    immediately frees all GPU KV tensors without waiting for cyclic GC!).
     """
     if main_cache is None or getattr(main_cache, "_gemma41_pass2_proxy_installed", False):
         return
 
-    orig_reorder = getattr(main_cache, "reorder_cache", None)
-    if callable(orig_reorder):
-        def _proxied_reorder_cache(self_c: Any, beam_idx: torch.Tensor) -> Any:
-            res = orig_reorder(beam_idx)
+    cache_cls = type(main_cache)
+    cache_ref = weakref.ref(main_cache)
+
+    orig_reorder_fn = getattr(cache_cls, "reorder_cache", None)
+    if callable(orig_reorder_fn):
+        def _proxied_reorder_cache(beam_idx: torch.Tensor) -> Any:
+            self_c = cache_ref()
+            if self_c is None:
+                return None
+            res = orig_reorder_fn(self_c, beam_idx)
             p2 = getattr(self_c, "_gemma41_pass2_cache", None)
             if p2 is not None and p2 is not self_c:
                 _mirror_reorder_cache(p2, beam_idx)
             return res
 
-        main_cache.reorder_cache = types.MethodType(_proxied_reorder_cache, main_cache)
+        main_cache.reorder_cache = _proxied_reorder_cache
 
-    orig_repeat = getattr(main_cache, "batch_repeat_interleave", None)
-    if callable(orig_repeat):
-        def _proxied_batch_repeat_interleave(self_c: Any, repeats: int) -> Any:
-            res = orig_repeat(repeats)
+    orig_repeat_fn = getattr(cache_cls, "batch_repeat_interleave", None)
+    if callable(orig_repeat_fn):
+        def _proxied_batch_repeat_interleave(repeats: int) -> Any:
+            self_c = cache_ref()
+            if self_c is None:
+                return None
+            res = orig_repeat_fn(self_c, repeats)
             p2 = getattr(self_c, "_gemma41_pass2_cache", None)
             if p2 is not None and p2 is not self_c:
                 _mirror_batch_repeat_interleave(p2, repeats)
             return res
 
-        main_cache.batch_repeat_interleave = types.MethodType(_proxied_batch_repeat_interleave, main_cache)
+        main_cache.batch_repeat_interleave = _proxied_batch_repeat_interleave
 
-    orig_crop = getattr(main_cache, "crop", None)
-    if callable(orig_crop):
-        def _proxied_crop(self_c: Any, max_length: int) -> Any:
+    orig_crop_fn = getattr(cache_cls, "crop", None)
+    if callable(orig_crop_fn):
+        def _proxied_crop(max_length: int) -> Any:
+            self_c = cache_ref()
+            if self_c is None:
+                return None
             effective_arg = int(max_length)
             try:
-                res = orig_crop(effective_arg)
+                res = orig_crop_fn(self_c, effective_arg)
             except ValueError:
                 if effective_arg >= 0:
                     drop_n = _cache_max_seq_len(self_c) - effective_arg
                     if drop_n > 0:
                         effective_arg = -drop_n
-                        res = orig_crop(effective_arg)
+                        res = orig_crop_fn(self_c, effective_arg)
                     else:
                         res = None
                 else:
@@ -300,7 +314,7 @@ def _install_pass2_cache_proxy(main_cache: Any) -> None:
                 _mirror_crop_cache(p2, effective_arg)
             return res
 
-        main_cache.crop = types.MethodType(_proxied_crop, main_cache)
+        main_cache.crop = _proxied_crop
 
     setattr(main_cache, "_gemma41_pass2_proxy_installed", True)
 

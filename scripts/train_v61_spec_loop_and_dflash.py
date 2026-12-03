@@ -546,8 +546,10 @@ def run_frozen_backbone_sidecar_training(
     checkpoint_dir: str | Path | None = None,
     shards_dir: str | Path | None = None,
     base_model_dir: str | Path | None = None,
+    resume_from_dir: str | Path | None = None,
     output_dir: str | Path = "work/v61_sidecar_out",
     steps: int = 16,
+    start_step: int = 0,
     grad_accum: int = 1,
     save_every: int = 100,
     lr: float = 2.0e-3,
@@ -714,6 +716,28 @@ def run_frozen_backbone_sidecar_training(
             text_cfg, loop_start=ctrl.loop_start, loop_end=ctrl.loop_end, mode="conformal_2x2"
         ).to(device=dev_sidecar)
 
+        if resume_from_dir is not None:
+            rdir = Path(resume_from_dir)
+            dflash_sf = rdir / "dflash_dspark_loop.safetensors"
+            spec_sf = rdir / "speculative_loop_head.safetensors"
+            bkv1_sf = rdir / "b_kv1_kv_forwarder.safetensors"
+            if dflash_sf.is_file():
+                from safetensors.torch import load_file as _st_load
+
+                sd_d = _st_load(str(dflash_sf), device=str(dev_sidecar))
+                drafter.load_state_dict(sd_d, strict=False)
+                drafter.to(device=dev_sidecar, dtype=torch.float32)
+            if spec_sf.is_file():
+                from safetensors.torch import load_file as _st_load
+
+                speculator.load_state_dict(_st_load(str(spec_sf), device=str(dev_sidecar)), strict=False)
+                speculator.to(device=dev_sidecar, dtype=torch.float32)
+            if bkv1_sf.is_file():
+                from safetensors.torch import load_file as _st_load
+
+                kv_forwarder.load_state_dict(_st_load(str(bkv1_sf), device=str(dev_sidecar)), strict=False)
+            emit_event("v61_sidecar_resumed_from_dir", resume_dir=str(rdir), start_step=int(start_step))
+
         drafter_params = [p for p in drafter.parameters() if p.requires_grad]
         specloop_params = list(speculator.parameters()) + list(kv_forwarder.parameters())
         trainable_params = drafter_params + specloop_params
@@ -842,7 +866,8 @@ def run_frozen_backbone_sidecar_training(
                         sidecar_device=dev_sidecar,
                     )
                 (loss / float(ga)).backward()
-                del bundle, main_cache, lm_out, p_t_hot_raw, p_hot_uniq
+                ctrl.last_5taps = None
+                del bundle, main_cache, lm_out, p_t_hot_raw, p_hot_uniq, tok_pri, h_uniq, p_hot_chunks
                 micro_done += 1
                 for mk, mv in metrics.items():
                     step_metrics_acc[mk] = step_metrics_acc.get(mk, 0.0) + float(mv)
@@ -914,6 +939,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dry-run-synthetic", action="store_true", help="Run fast synthetic CPU/GPU validation.")
     ap.add_argument("--checkpoint-dir", type=str, default=None, help="Path to frozen Gemma 4.1 v6 checkpoint slot.")
     ap.add_argument("--base-model-dir", type=str, default=None, help="Path to base NVFP4 model directory.")
+    ap.add_argument("--resume-from-dir", type=str, default=None, help="Resume sidecars from saved safetensors directory.")
+    ap.add_argument("--start-step", type=int, default=0, help="Logical start step offset when resuming.")
     ap.add_argument("--shards-dir", type=str, default=None, help="Directory of Gate-1 decontaminated .jsonl shards.")
     ap.add_argument("--output-dir", type=str, default="work/v61_sidecar_out", help="Output directory for sidecars.")
     ap.add_argument("--steps", type=int, default=16, help="Number of sidecar optimizer steps.")
@@ -938,8 +965,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_dir=args.checkpoint_dir,
         shards_dir=args.shards_dir,
         base_model_dir=args.base_model_dir,
+        resume_from_dir=args.resume_from_dir,
         output_dir=args.output_dir,
         steps=int(args.steps),
+        start_step=int(args.start_step),
         grad_accum=int(args.grad_accum),
         save_every=int(args.save_every),
         lr=float(args.lr),
