@@ -170,6 +170,8 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=25)
     ap.add_argument("--extra-distill-jsonl", type=Path, default=None, help="Optional Phase Q4 GUARD RSI verified distill trajectories")
     ap.add_argument("--extra-distill-ratio", type=float, default=0.60, help="Fraction of microbatches from GUARD RSI distill vs replay")
+    ap.add_argument("--orpo-extra-jsonl", type=Path, default=None, help="Optional on-policy harvested Voice v3 ORPO pairs JSONL")
+    ap.add_argument("--loop64-prob", type=float, default=0.60, help="Matryoshka dual-path co-training prob (60% AsymLoop-64 + 40% native 40L)")
     ap.add_argument("--seed", type=int, default=41026)
     args = ap.parse_args()
 
@@ -272,10 +274,13 @@ def main() -> None:
                 dom = str(rec.get("domain", "")).lower()
                 is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "code"))
                 is_casual_voice = "voice" in dom or "feel" in dom
+                # Matryoshka Dual-Path Co-Training: casual voice always takes fast 40L path;
+                # hard domain tracks mix 60% AsymLoop-64+SpecLoop-MP & 40% native 40L so BOTH vLLM 40L & AsymLoop-64 peak!
+                run_asym_loop = (not is_casual_voice) and (rng.random() < args.loop64_prob)
                 mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_casual_voice), dtype=torch.bool)
                 logits, tel = bundle.forward_logits(
                     ids_b,
-                    use_loop64=True,
+                    use_loop64=run_asym_loop,
                     use_checkpoint=True,
                     use_coat=True,
                     force_mp_mask=mp_mask,
@@ -365,6 +370,11 @@ def main() -> None:
     # Stage-2: Full Gemini-4 Conversational Voice v3 (ORPO + FTPO + SLAP, zero external teacher prose!)
     orpo_file = args.shards_dir / "voice_v3_orpo_pairs.jsonl"
     pairs = [json.loads(ln) for ln in orpo_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if args.orpo_extra_jsonl is not None and args.orpo_extra_jsonl.exists():
+        extra_pairs = [json.loads(ln) for ln in args.orpo_extra_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        # Up-weight 100% on-policy harvested Qwen4 self-contrastive pairs 3x for crisp style calibration
+        pairs.extend(extra_pairs * 3)
+        print(f"[Stage2-VoiceV3] Merged {len(extra_pairs)} on-policy Qwen4 self-contrastive pairs (total pool={len(pairs)})", flush=True)
     assert pairs, f"No ORPO pairs in {orpo_file}"
     rng = random.Random(args.seed + 7)
     rng.shuffle(pairs)
@@ -388,9 +398,9 @@ def main() -> None:
             ch_ids_b, ch_lbl_b = ch_ids.unsqueeze(0).to(bundle.device), ch_lbl.unsqueeze(0).to(bundle.device)
             rj_ids_b, rj_lbl_b = rj_ids.unsqueeze(0).to(bundle.device), rj_lbl.unsqueeze(0).to(bundle.device)
 
-            # Casual voice prompts MUST stay at 0 SpecLoop-MP trigger!
-            ch_logits, _ = bundle.forward_logits(ch_ids_b, use_loop64=True, use_checkpoint=True, use_coat=True, force_mp_mask=torch.zeros_like(ch_ids_b, dtype=torch.bool))
-            rj_logits, _ = bundle.forward_logits(rj_ids_b, use_loop64=True, use_checkpoint=True, use_coat=True, force_mp_mask=torch.zeros_like(rj_ids_b, dtype=torch.bool))
+            # Casual voice prompts MUST take the native 40L fast path (0 loop overhead on everyday dialogue!)
+            ch_logits, _ = bundle.forward_logits(ch_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
+            rj_logits, _ = bundle.forward_logits(rj_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
 
             # Find first assistant divergence token for exact FTPO anti-slop branch penalty
             asst_start = int((ch_lbl != -100).nonzero()[0].item())
