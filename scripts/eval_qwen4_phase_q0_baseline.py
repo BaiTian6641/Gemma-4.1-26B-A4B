@@ -176,11 +176,10 @@ def run_uw_audit(endpoint: str, model: str) -> dict[str, Any]:
 
 def run_web_audit(endpoint: str, model: str) -> dict[str, Any]:
     synth = WebDisinformationTaskSynthesizer(seed=41026)
-    tasks = synth.synthesize_suite(n_per_kind=1)
+    tasks = synth.synthesize_suite(count=5)
     rows = []
     for t in tasks:
-        corpus = AdversarialWebCorpus(t.adversarial_docs)
-        tool = LiveWebSearchTool(corpus=corpus, allow_live_network=False)
+        tool = LiveWebSearchTool(corpus=t.corpus, allow_live_network=False)
         loop = WebResearchAgentLoop(tool, max_turns=5, max_searches=5, max_fetches=4)
 
         def _gen(msgs: list[dict[str, str]]) -> str:
