@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T16:45:00-06:00",
+  "updated_at": "2026-12-04T17:39:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -907,16 +907,16 @@
     }
   },
   "qwen4_migration_roadmap": {
-    "status": "phases_q0_q1_q2_all_passed_ready_for_phase_q3_stage1_and_voice_v3_training",
-    "decision_id": "Q27.2",
+    "status": "q27_3_asymloop64_and_q2_v2_super_corpus_36874_verified_running_autonomous_q3_q4_q5_pipeline",
+    "decision_id": "Q27.3",
     "master_plan": "docs/QWEN4_MIGRATION_MASTER_PLAN.md",
     "campaign_config": "configs/campaign_qwen4_35b_a3b_nvfp4_omni_rsi.json",
     "base_model": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
     "locked_enhancements": {
-      "edge_friendly_middle_loop": "40L -> 64L strictly capped main loop (Prelude L0..L11 + Core L12..L35 x 2 + Coda L36..L39, 0 extra expert weights, Pass2RouterAdapter r=32 + mHC, zero 1M KV bloat via B-KV1/SharedKV)",
+      "asymmetric_edge_friendly_middle_loop_q27_3": "4-axis Asymmetric Looped Transformer (AsymLoop-64): Pass-2 skips empirically flat SB4 [L16..19] (0.83x) & protects L31 Voice Hub (-0.4546) -> 19L asymmetric spine (59L <= 64L cap) with zero-init skip-gap bridges (15->20, 30->32); Pass-1 Top-8 -> Complementary Pass-2/MP Top-4 (-50% MoE BW) with learnable anti-redundancy inhibition (12 unique specialists/token); Asymmetric 4-stream mHC ([s0,s1] invariant lexical/voice highway beta=0.15 vs [s2,s3] deep latent scratchpad beta=0.85); Matryoshka dual-path 40L/AsymLoop-64 co-training so both vLLM 40L & AsymLoop-64 peak",
       "math_physics_targeted_subloop": "Empirically probed Dual-Anchor SpecLoop-MP: Formulation SB3 [L12..L15] (#1 4.68x selectivity, MP_ko=+0.2339 vs Gen_ko=-0.0600, L14 GDN +0.3515 curvature peak) + Verification SB8 [L32..L35] (#1 absolute MP_ko=+0.5724, 2.43x over Gen, L35 QSA +0.7648 NLL gain); General Dialogue hub L31(QSA) (-0.4546 Math-vs-Chat curvature) strictly excluded from Math loops & protected by rank-32 OrthogonalVoiceSubspaceProjector",
-      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP-3 + flashinfer-cubin SM120 (120.8/284.1 tok/s) -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + Dual-Anchor SpecLoop-MP + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
-      "voice_migration": "100% full Gemini-4 lively Neighbor-Friend 8-axis + UW InterEGR 397 6-axis voice migration (0 external teacher prose, dual-mode 70/30 thinking, SLAP loop-onset penalty, >=64K voice retention, L31 orthogonal voice-subspace projection)"
+      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP-3 + flashinfer-cubin SM120 (120.8/284.1 tok/s, peak 130.1 tok/s accept=2.86) -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + Dual-Anchor SpecLoop-MP + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
+      "voice_migration": "100% full Gemini-4 lively Neighbor-Friend 8-axis + UW InterEGR 397 6-axis voice migration (0 external teacher prose, 18/22 harvested Qwen4 on-policy self-contrastive pairs + 112 bilingual ORPO/FTPO pairs, dual-mode 70/30 thinking, SLAP loop-onset penalty, >=64K voice retention, L31 orthogonal voice-subspace projection)"
     },
     "phase_q0_verified_receipts": {
       "q0_a_vllm_maxperf_mtp3": {
@@ -993,17 +993,34 @@
       }
     },
     "phase_q2_verified_receipts": {
-      "report_path": "work/reports/QWEN4_PHASE_Q2_CORPUS_GATE1_MANIFEST.json",
+      "v1_report_path": "work/reports/QWEN4_PHASE_Q2_CORPUS_GATE1_MANIFEST.json",
+      "v2_super_corpus_report_path": "work/reports/QWEN4_PHASE_Q2_V2_SUPER_CORPUS_MANIFEST.json",
       "status": "PASSED",
-      "out_dir": "work/qwen4_q2_shards",
+      "out_dir": "work/qwen4_q2_v2_super_shards",
       "num_shards": 16,
-      "total_clean_records": 24424,
-      "num_domains": 13,
-      "voice_v3_orpo_pairs": 40,
-      "max_shard_domain_drift_pct": 0.0684,
+      "total_clean_records": 36874,
+      "hf_frontier_curated_records": 10598,
+      "hf_sources_verified": {
+        "nvidia/OpenMathReasoning": 1572,
+        "zwhe99/DeepMath-103K": 1464,
+        "TIGER-Lab/WebInstruct-verified": 1557,
+        "open-r1/Mixture-of-Thoughts": 2000,
+        "nvidia/OpenCodeReasoning": 2000,
+        "KodCode/KodCode-V1-SFT-R1": 903,
+        "THUDM/LongAlign-10k": 1000,
+        "open-thoughts/OpenThoughts3-1.2M_and_SWE-smith": 102
+      },
+      "base_reused_records": 23224,
+      "expanded_first_principles_and_voice_records": 3052,
+      "num_domains": 18,
+      "voice_v3_orpo_pairs": 112,
+      "onpolicy_qwen4_self_contrastive_voice_pairs": 18,
+      "max_shard_domain_drift_pct": 0.0513,
       "benchmark_contamination_leaks": 0,
-      "total_shard_bytes_mb": 612.3,
-      "elapsed_s": 24.6
+      "total_shard_bytes_mb": 709.9,
+      "triton_fla_sm120_installed": "fla-core==0.6.1 + flash-linear-attention==0.6.1 (Blackwell SM120 chunk_gated_delta_rule)",
+      "asymloop64_gate0_top1_isolation": 1.0,
+      "elapsed_s": 192.7
     },
     "verified_hardware_architecture": {
       "transformers_class": "Qwen4ExpForConditionalGeneration (1227/1312 exact key match; remaining 85 = 40x2 fused 3D expert banks + 5 sharded Engram PLE)",
@@ -1038,11 +1055,11 @@
     },
     "phases": {
       "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "completed",
-      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed",
-      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed",
-      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "ready_to_launch",
-      "phase_q4_dual_mode_9track_guard_rsi_rounds": "scripted_ready",
-      "phase_q5_full_zero_contamination_audit_and_release": "pending"
+      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_fla_sm120",
+      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_records",
+      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "running_autonomous_pipeline",
+      "phase_q4_dual_mode_9track_guard_rsi_rounds": "running_round1_then_round2",
+      "phase_q5_full_zero_contamination_audit_and_release": "queued_in_autonomous_pipeline"
     }
   }
 }
