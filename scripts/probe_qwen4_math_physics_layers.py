@@ -224,8 +224,8 @@ def main() -> None:
                 continue
             emb = lm.embed_tokens(ids)
             pos_1d = torch.arange(ids.shape[1], device=args.device).unsqueeze(0)
-            pos_4d = pos_1d.unsqueeze(0).expand(4, 1, -1)
-            pos_emb = lm.rotary_emb(emb, pos_4d)
+            pos_3d = pos_1d.unsqueeze(0).expand(3, 1, -1)
+            pos_emb = lm.rotary_emb(emb, pos_3d)
             cmask = create_causal_mask(config=lm.config, inputs_embeds=emb, attention_mask=None, cache=None, position_ids=pos_1d, allow_is_causal_skip=False)
 
             h = emb.repeat(1, 1, lm.config.hc_count)
