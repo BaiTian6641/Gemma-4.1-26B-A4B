@@ -158,16 +158,19 @@ def main() -> None:
     uw_t1_pass = 0
     uw_t2_pass = 0
     for ut in uw_tasks:
-        def _uw_gen(msgs: list[dict[str, str]]) -> str:
-            txt, _ = _vllm_chat(args.base_url, args.model, msgs, max_tokens=args.max_tokens, temperature=0.2)
+        def _uw_draft(p: str) -> str:
+            txt, _ = _vllm_chat(args.base_url, args.model, [{"role": "user", "content": p}], max_tokens=args.max_tokens, temperature=0.2)
             return txt
-        loop_res = run_two_turn_redline_revision_loop(ut, _uw_gen, judge=judge)
-        r1, r2 = loop_res["turn1_verification"], loop_res["turn2_verification"]
+        def _uw_revise(p: str) -> str:
+            txt, _ = _vllm_chat(args.base_url, args.model, [{"role": "user", "content": p}], max_tokens=args.max_tokens, temperature=0.15)
+            return txt
+        loop_res = run_two_turn_redline_revision_loop(task=ut, draft_fn=_uw_draft, revise_fn=_uw_revise)
+        r1, r2 = loop_res["turn1_result"], loop_res["turn2_result"]
         if r1.passed:
             uw_t1_pass += 1
-        final_resp = loop_res["turn2_response"] if (r2 is not None and r2.score >= r1.score) else loop_res["turn1_response"]
+        final_resp = loop_res["turn2_revision"] if (loop_res["turn2_revision"] and r2 is not None and r2.score >= r1.score) else loop_res["turn1_draft"]
         final_ver = r2 if (r2 is not None and r2.score >= r1.score) else r1
-        if final_ver.passed:
+        if loop_res.get("final_passed") or final_ver.passed:
             uw_t2_pass += 1
             _admit_verified("uw_esl118_interegr397_comm", ut["id"], ut["prompt"], final_resp, {"score": final_ver.score, "turn1_passed": r1.passed})
     stats["tracks"]["uw_esl118_interegr397"] = {"total": len(uw_tasks), "turn1_passed": uw_t1_pass, "post_redline_passed": uw_t2_pass}
