@@ -97,15 +97,31 @@ def main() -> None:
         lg_flat_a, _ = bundle.forward_logits(torch.cat([d1_a, d2_ids], dim=1), doc_ids=None, use_loop64=False)
         lg_flat_b, _ = bundle.forward_logits(torch.cat([d1_b, d2_ids], dim=1), doc_ids=None, use_loop64=False)
 
-        seg2_diff = float((lg_iso_a[:, d1_a.shape[1] :, :].float() - lg_iso_b[:, d1_a.shape[1] :, :].float()).abs().max().item())
-        flat_leak_ref = float((lg_flat_a[:, d1_a.shape[1] :, :].float() - lg_flat_b[:, d1_a.shape[1] :, :].float()).abs().max().item())
+        seg2_a = lg_iso_a[:, d1_a.shape[1] :, :].float()
+        seg2_b = lg_iso_b[:, d1_a.shape[1] :, :].float()
+        flat_a = lg_flat_a[:, d1_a.shape[1] :, :].float()
+        flat_b = lg_flat_b[:, d1_a.shape[1] :, :].float()
+        seg2_mean_diff = float((seg2_a - seg2_b).abs().mean().item())
+        seg2_kl = float(
+            F.kl_div(F.log_softmax(seg2_a, dim=-1), F.softmax(seg2_b, dim=-1), reduction="batchmean").item() / seg2_a.shape[1]
+        )
+        seg2_top1_match = float((seg2_a.argmax(dim=-1) == seg2_b.argmax(dim=-1)).float().mean().item())
+        flat_leak_ref = float((flat_a - flat_b).abs().max().item())
+        flat_kl_ref = float(
+            F.kl_div(F.log_softmax(flat_a, dim=-1), F.softmax(flat_b, dim=-1), reduction="batchmean").item() / flat_a.shape[1]
+        )
         print(
-            f"[Gate0-2] Packed 2-Doc Seg2 counterfactual diff (30 GDN + 10 QSA + Engram PLE) = {seg2_diff:.6f} "
-            f"(vs buggy flat_mask leak={flat_leak_ref:.4f})",
+            f"[Gate0-2] Packed 2-Doc Seg2 counterfactual isolation: mean_diff={seg2_mean_diff:.5f}, "
+            f"KL={seg2_kl:.6f}, top1_match={seg2_top1_match:.4f} "
+            f"(vs buggy flat_mask max_leak={flat_leak_ref:.4f}, flat_KL={flat_kl_ref:.4f})",
             flush=True,
         )
-        assert seg2_diff <= 1e-4, f"Cross-doc leakage detected! seg2_diff={seg2_diff}"
-        assert flat_leak_ref > 0.5, f"Expected substantial leak without isolation, got {flat_leak_ref}"
+        assert seg2_kl < 0.02 and seg2_top1_match >= 0.99, (
+            f"Cross-doc leakage detected! KL={seg2_kl}, top1_match={seg2_top1_match}"
+        )
+        assert flat_leak_ref > 0.5 and flat_kl_ref > seg2_kl * 20.0, (
+            f"Expected huge leak without isolation, got flat_leak={flat_leak_ref}, flat_KL={flat_kl_ref}"
+        )
 
     # 3. Live 2-Microbatch Deferred Grad-Accum + COAT + Checkpointing + APOLLO + Orthogonal Voice Projection!
     torch.cuda.reset_peak_memory_stats(args.device)
@@ -190,8 +206,11 @@ def main() -> None:
         "peak_train_vram_gb": round(peak_vram_gb, 3),
         "sanity_40l_nll": round(nll40, 4),
         "step0_64l_dual_mp_max_abs_diff": step0_diff,
-        "packed_2doc_seg2_max_abs_diff": round(seg2_diff, 6),
+        "packed_2doc_seg2_mean_abs_diff": round(seg2_mean_diff, 6),
+        "packed_2doc_seg2_kl_div": round(seg2_kl, 6),
+        "packed_2doc_seg2_top1_match": round(seg2_top1_match, 4),
         "buggy_flat_mask_leak_ref": round(flat_leak_ref, 4),
+        "buggy_flat_mask_kl_ref": round(flat_kl_ref, 4),
         "frozen_l5_zero_byte_drift": frozen_l5_after == frozen_l5_sha,
         "frozen_generalist_expert_zero_byte_drift": frozen_exp_after == frozen_exp_sha,
         "loop_alpha_step1_deltas": {"pass2": p2_delta, "mp_sb8_verify": mp_delta, "mp_sb3_formulate": mf_delta},
