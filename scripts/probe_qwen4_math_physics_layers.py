@@ -119,6 +119,15 @@ def main() -> None:
     lm = full_m.model.language_model
     lm_head = full_m.lm_head
 
+    # Strip 38 GiB Engram table & 64 GiB BF16 dense expert shells BEFORE `to_empty(cuda:0)`
+    # so GPU allocation is strictly ~5.4 GB for the non-expert backbone!
+    for lyr in lm.layers:
+        if getattr(lyr, "ple", None) is not None:
+            lyr.ple = None
+        if hasattr(lyr, "mlp") and hasattr(lyr.mlp, "experts"):
+            lyr.mlp.experts.gate_up_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+            lyr.mlp.experts.down_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+
     # Group non-expert keys by shard file
     shard_handles: dict[str, Any] = {}
     def _get_tensor(k: str, dev: str = "cpu") -> torch.Tensor:
@@ -128,15 +137,13 @@ def main() -> None:
         return shard_handles[fn].get_tensor(k).to(dev)
 
     # Materialize backbone parameters (excluding 256 routed experts & sharded Engram ngram table)
-    lm_state_keys = [k for k in wm if k.startswith("model.language_model.") or k == "lm_head.weight"]
     base_params: dict[str, torch.Tensor] = {}
     for name, _ in list(lm.named_parameters()) + list(lm.named_buffers()):
         full_k = f"model.language_model.{name}"
-        if ".mlp.experts." in full_k or "ngram_embedding" in full_k:
+        if ".mlp.experts." in full_k or "ngram_embedding" in full_k or ".ple." in full_k:
             continue
         if full_k in wm:
             t = _get_tensor(full_k, args.device)
-            # Check for MXFP8 / FP8 scales
             if f"{full_k}_scale" in wm and f"{full_k}_scale_2" not in wm:
                 t = _dequant_mxfp8_weight(t, _get_tensor(f"{full_k}_scale", args.device))
             elif f"{full_k}_scale" in wm and f"{full_k}_scale_2" in wm:
@@ -147,16 +154,14 @@ def main() -> None:
 
     lm.to_empty(device=args.device)
     lm.load_state_dict(base_params, strict=False, assign=True)
+    # Re-initialize non-persistent RoPE inv_freq cleanly (never leave uninitialized garbage after to_empty!)
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
+    lm.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=qcfg.text_config, device=args.device)
     lm_head.to_empty(device=args.device)
     lm_head.weight = torch.nn.Parameter(_get_tensor("lm_head.weight", args.device).to(torch.bfloat16), requires_grad=False)
     lm.eval()
     lm_head.eval()
-
-    # Keep PLE frozen/bypassed if ngram parts are sharded across 128 chunks, or load them if single key
-    # Note: PLE only exists at L1 (inside frozen Prelude L0..L11), never inside Core L12..L35!
-    for lyr in lm.layers:
-        if getattr(lyr, "ple", None) is not None:
-            lyr.ple = None
+    print(f"[Probe] Loaded backbone cleanly! cuda:0 allocated={torch.cuda.memory_allocated(args.device)/1e9:.2f} GB", flush=True)
 
     def _run_layer_streaming_experts(layer_idx: int, lyr: torch.nn.Module, h: torch.Tensor, **kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one layer while loading ONLY the routed experts hit by tokens in `h` (ultra-low VRAM, exact NVFP4!)."""
