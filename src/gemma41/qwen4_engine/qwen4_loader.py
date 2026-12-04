@@ -539,7 +539,7 @@ class LoadedQwen4SurgicalBundle:
         for name, p in lm_params.items():
             if not p.requires_grad:
                 continue
-            full_k = f"model.language_model.{name}"
+            full_k = f"model.language_model.{name}".replace(".mlp.gate.base_gate.", ".mlp.gate.")
             # Skip MXFP8 weights already repacked above
             mod_prefix = full_k.rsplit(".", 1)[0]
             if mod_prefix in self.mxfp8_modules:
