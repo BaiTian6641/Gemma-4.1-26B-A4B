@@ -144,7 +144,8 @@ class Qwen4PassRouterAdapter(nn.Module):
         nn.init.zeros_(self.up.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.up(F.silu(self.down(x)))
+        w_dtype = self.down.weight.dtype
+        return self.up(F.silu(self.down(x.to(dtype=w_dtype)))).to(dtype=x.dtype)
 
 
 class Qwen4LatentDeltaSpeculator(nn.Module):
@@ -169,14 +170,15 @@ class Qwen4LatentDeltaSpeculator(nn.Module):
 
     def forward(self, h_entry: torch.Tensor, h_pass1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         orig_dtype = h_entry.dtype
+        w_dtype = self.in_gate_up.weight.dtype
         ef = h_entry.float()
         df = h_pass1.float() - ef
         ne = ef * torch.rsqrt(ef.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.norm_entry
         nd = df * torch.rsqrt(df.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.norm_delta
-        cat = torch.cat([ne, nd], dim=-1).to(dtype=orig_dtype)
+        cat = torch.cat([ne, nd], dim=-1).to(dtype=w_dtype)
         g, u = self.in_gate_up(cat).chunk(2, dim=-1)
         z = F.silu(g) * u
-        delta_p2 = self.out_proj(z)
+        delta_p2 = self.out_proj(z).to(dtype=orig_dtype)
         zf = z.detach().float()
         s_mord = torch.sigmoid(self.mord_head(zf)).squeeze(-1)
         s_mp = torch.sigmoid(self.mp_head(zf)).squeeze(-1)
