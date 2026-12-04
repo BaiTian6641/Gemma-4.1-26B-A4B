@@ -20,9 +20,20 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from gemma41.common import atomic_write_json
 from gemma41.official_upstream_benchmarks import (
-    evaluate_verilogeval_v2_item,
     load_official_verilogeval_v2_tasks,
+    verify_official_verilogeval_v2_candidate,
 )
+
+
+def _post_chat(endpoint: str, body: dict[str, Any]) -> dict[str, Any]:
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=360.0) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def _call_chat(
@@ -31,14 +42,16 @@ def _call_chat(
     prompt: str,
     *,
     max_tokens: int,
+    guaranteed_answer_tokens: int,
     temperature: float,
     top_p: float,
     top_k: int,
     enable_thinking: bool,
-) -> str:
+) -> tuple[str, bool]:
+    messages = [{"role": "user", "content": prompt}]
     body: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
@@ -46,20 +59,50 @@ def _call_chat(
     }
     if top_k > 0:
         body["top_k"] = top_k
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=360.0) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    msg = data["choices"][0]["message"]
+    data = _post_chat(endpoint, body)
+    choice = data["choices"][0]
+    finish_reason = str(choice.get("finish_reason") or "")
+    msg = choice["message"]
     content = str(msg.get("content") or "")
     reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+
+    phase2_used = False
+    if (
+        enable_thinking
+        and guaranteed_answer_tokens > 0
+        and finish_reason == "length"
+        and "endmodule" not in content
+        and bool(reasoning.strip())
+    ):
+        phase2_used = True
+        digest = reasoning.strip()
+        if len(digest) > 12000:
+            digest = digest[:3000] + "\n... [condensed] ...\n" + digest[-9000:]
+        p2_body: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": f"Draft derivation:\n{digest}"},
+                {
+                    "role": "user",
+                    "content": "Stop thinking immediately and output ONLY the complete synthesizable `module TopModule (...) ... endmodule` inside a ```systemverilog code block.",
+                },
+            ],
+            "max_tokens": guaranteed_answer_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if top_k > 0:
+            p2_body["top_k"] = top_k
+        p2_data = _post_chat(endpoint, p2_body)
+        p2_content = str(p2_data["choices"][0]["message"].get("content") or "").strip()
+        if p2_content:
+            content = p2_content
+
     if reasoning and "<think>" not in content:
-        return f"<think>\n{reasoning.strip()}\n</think>\n{content.strip()}"
-    return content.strip()
+        return f"<think>\n{reasoning.strip()}\n</think>\n{content.strip()}", phase2_used
+    return content.strip(), phase2_used
 
 
 def main() -> None:
@@ -71,7 +114,8 @@ def main() -> None:
     ap.add_argument("--eda-bin-dir", type=Path, default=REPO_ROOT / "work" / "tools" / "eda-env" / "bin")
     ap.add_argument("--max-items", type=int, default=156)
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--max-tokens", type=int, default=6144)
+    ap.add_argument("--guaranteed-answer-tokens", type=int, default=2048)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
@@ -93,18 +137,20 @@ def main() -> None:
     def _run_one(task: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         prompt = task["prompt"] + "\n\nProvide the complete synthesizable Verilog/SystemVerilog `TopModule` inside a ```systemverilog code block."
         try:
-            reply = _call_chat(
+            reply, phase2_used = _call_chat(
                 endpoint,
                 args.model,
                 prompt,
                 max_tokens=args.max_tokens,
+                guaranteed_answer_tokens=args.guaranteed_answer_tokens,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,
                 enable_thinking=not args.no_thinking,
             )
-            res = evaluate_verilogeval_v2_item(task, reply, eda_bin_dir=args.eda_bin_dir)
+            res = verify_official_verilogeval_v2_candidate(task, reply, eda_bin_dir=args.eda_bin_dir)
             res["reply_chars"] = len(reply)
+            res["phase2_recovered"] = phase2_used
             return task["id"], res
         except Exception as exc:
             return task["id"], {"passed": False, "reason": f"api_err:{exc}"}

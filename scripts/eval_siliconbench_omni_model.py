@@ -57,8 +57,20 @@ def _make_openai_generator(
     top_k: int | None,
     api_key: str = "EMPTY",
     timeout_s: float = 420.0,
+    guaranteed_answer_tokens: int = 4096,
+    force_no_thinking: bool = False,
 ) -> Callable[..., str]:
     endpoint = base_url.rstrip("/") + "/chat/completions"
+
+    def _post(body: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def _gen(
         prompt: str,
@@ -68,6 +80,7 @@ def _make_openai_generator(
         enable_thinking: bool = True,
         max_new_tokens: int = 4096,
     ) -> str:
+        use_thinking = bool(enable_thinking) and (not force_no_thinking)
         messages: list[dict[str, Any]] = []
         if system_harness.strip():
             messages.append({"role": "system", "content": system_harness.strip()})
@@ -91,22 +104,62 @@ def _make_openai_generator(
             "max_tokens": int(max_new_tokens),
             "temperature": float(temperature),
             "top_p": float(top_p),
-            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+            "chat_template_kwargs": {"enable_thinking": use_thinking},
         }
         if top_k is not None and top_k > 0:
             body["top_k"] = int(top_k)
 
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        msg = data["choices"][0]["message"]
+        data = _post(body)
+        choice = data["choices"][0]
+        finish_reason = str(choice.get("finish_reason") or "")
+        msg = choice["message"]
         content = str(msg.get("content") or "")
         reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+
+        # s1-style Phase-2 guaranteed-answer recovery if Phase-1 exhausted its budget inside `<think>`
+        # before emitting final `<file>` blocks (zero hints injected; uses ONLY the model's own partial reasoning).
+        needs_phase2 = (
+            use_thinking
+            and guaranteed_answer_tokens > 0
+            and finish_reason == "length"
+            and (not content.strip() or ("<file" not in content and "```" not in content))
+            and bool(reasoning.strip())
+        )
+        if needs_phase2:
+            reasoning_digest = reasoning.strip()
+            if len(reasoning_digest) > 14000:
+                reasoning_digest = (
+                    reasoning_digest[:4000]
+                    + "\n... [middle reasoning condensed] ...\n"
+                    + reasoning_digest[-10000:]
+                )
+            p2_messages = list(messages) + [
+                {"role": "assistant", "content": f"Working analysis notes:\n{reasoning_digest}"},
+                {
+                    "role": "user",
+                    "content": (
+                        "Stop further reasoning immediately and output ONLY the final complete deliverable "
+                        "following the exact `<file path=\"...\">...</file>` format requested above. "
+                        "Include every required file in full with no ellipsis."
+                    ),
+                },
+            ]
+            p2_body: dict[str, Any] = {
+                "model": model_name,
+                "messages": p2_messages,
+                "max_tokens": int(guaranteed_answer_tokens),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            if top_k is not None and top_k > 0:
+                p2_body["top_k"] = int(top_k)
+            p2_data = _post(p2_body)
+            p2_msg = p2_data["choices"][0]["message"]
+            p2_content = str(p2_msg.get("content") or "").strip()
+            if p2_content:
+                content = p2_content
+
         if reasoning and "<think>" not in content:
             return f"<think>\n{reasoning.strip()}\n</think>\n{content.strip()}"
         return content.strip()
@@ -421,6 +474,9 @@ def main() -> None:
     ap.add_argument("--subset", type=str, default="flagship12", help="flagship12 | all | from_nothing | foundation | advanced | long_horizon | epic | omni")
     ap.add_argument("--task-ids", type=str, default="", help="Optional comma-separated task IDs overriding --subset")
     ap.add_argument("--max-new-tokens", type=int, default=2048)
+    ap.add_argument("--guaranteed-answer-tokens", type=int, default=4096, help="Phase-2 non-thinking answer budget if Phase-1 truncates inside <think>")
+    ap.add_argument("--no-thinking", action="store_true", help="Disable thinking mode on OpenAI/vLLM endpoints")
+    ap.add_argument("--concurrency", type=int, default=1, help="Concurrent task workers (OpenAI/vLLM mode only)")
     ap.add_argument("--allow-revision", action="store_true", help="Enable Max-1-Round Minimal-Hint Revision on Attempt 0 failures")
     ap.add_argument("--system-harness", type=str, default="")
     ap.add_argument("--out-json", type=Path, required=True)
@@ -451,6 +507,8 @@ def main() -> None:
             temperature=args.temperature,
             top_p=args.top_p,
             top_k=args.top_k,
+            guaranteed_answer_tokens=args.guaranteed_answer_tokens,
+            force_no_thinking=args.no_thinking,
         )
     else:
         import torch
@@ -493,71 +551,108 @@ def main() -> None:
             )
 
     try:
-        rows: list[dict[str, Any]] = []
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        import threading
+
+        rows_by_id: dict[str, dict[str, Any]] = {}
         payload: dict[str, Any] = {}
+        lock = threading.Lock()
+        task_order = [str(t["id"]) for t in tasks]
+
+        def _checkpoint_and_print(idx_label: str, row: dict[str, Any], cached: bool = False) -> None:
+            nonlocal payload
+            with lock:
+                rows_by_id[str(row["task_id"])] = row
+                ordered_rows = [rows_by_id[k] for k in task_order if k in rows_by_id]
+                a0_p = int(row["attempt_0"]["passed"])
+                f_p = int(row["passed"])
+                tag = "[CACHED] " if cached else ""
+                print(
+                    f"[{len(ordered_rows):02d}/{len(tasks):02d}] {tag}{row['task_id']:46s} | A0={a0_p} Final={f_p} ({row['elapsed_s']:.1f}s) | {row['final_diag'][:75]}",
+                    flush=True,
+                )
+                if cached:
+                    return
+                a0_pass = sum(1 for r in ordered_rows if r["attempt_0"]["passed"])
+                fin_pass = sum(1 for r in ordered_rows if r["passed"])
+                radar_a0 = suite.compute_7axis_radar(
+                    [
+                        {
+                            "task_id": r["task_id"],
+                            "tier": r["tier"],
+                            "omni_axes": r["omni_axes"],
+                            "passed": r["attempt_0"]["passed"],
+                            "score": r["attempt_0"]["score"],
+                            "composite_ppa_score": r["attempt_0"].get("composite_ppa_score"),
+                        }
+                        for r in ordered_rows
+                    ]
+                )
+                radar_fin = suite.compute_7axis_radar(ordered_rows)
+                by_tier: dict[str, list[dict[str, Any]]] = {}
+                for r in ordered_rows:
+                    by_tier.setdefault(r["tier"], []).append(r)
+                prog = suite.evaluate_6stage_progression(by_tier)
+                payload = {
+                    "model_label": args.model_label,
+                    "checkpoint_slot": args.openai_model or (str(args.checkpoint_slot) if args.checkpoint_slot else "base"),
+                    "subset": args.subset,
+                    "allow_revision": args.allow_revision,
+                    "max_new_tokens": args.max_new_tokens,
+                    "guaranteed_answer_tokens": args.guaranteed_answer_tokens,
+                    "no_thinking": args.no_thinking,
+                    "evaluated": len(ordered_rows),
+                    "total": len(tasks),
+                    "attempt_0_passed": a0_pass,
+                    "attempt_0_pass_rate": round(a0_pass / max(1, len(ordered_rows)), 4),
+                    "final_passed": fin_pass,
+                    "final_pass_rate": round(fin_pass / max(1, len(ordered_rows)), 4),
+                    "radar_7axis_attempt_0": radar_a0,
+                    "radar_7axis_final": radar_fin,
+                    "progression_6stage": prog,
+                    "tasks": ordered_rows,
+                }
+                args.out_json.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(args.out_json, payload)
+                emit_event("siliconbench_omni_task_done", model=args.model_label, task_id=row["task_id"], a0=a0_p, final=f_p, elapsed_s=row["elapsed_s"])
+
+        pending_tasks: list[dict[str, Any]] = []
         for idx, task in enumerate(tasks, start=1):
             tid = str(task["id"])
             if tid in done_by_id:
-                row = done_by_id[tid]
-                print(f"[{idx:02d}/{len(tasks):02d}] [CACHED] {tid:46s} | A0={int(row['attempt_0']['passed'])} Final={int(row['passed'])} | {row['final_diag'][:75]}", flush=True)
-                rows.append(row)
-                continue
-            row = _evaluate_single_task(
-                gen_fn,
-                suite,
-                task,
-                max_new_tokens=args.max_new_tokens,
-                allow_revision=args.allow_revision,
-                system_harness=args.system_harness,
-            )
-            rows.append(row)
-            a0_p = int(row["attempt_0"]["passed"])
-            f_p = int(row["passed"])
-            print(
-                f"[{idx:02d}/{len(tasks):02d}] {tid:46s} | A0={a0_p} Final={f_p} ({row['elapsed_s']:.1f}s) | {row['final_diag'][:75]}",
-                flush=True,
-            )
+                _checkpoint_and_print(f"{idx:02d}", done_by_id[tid], cached=True)
+            else:
+                pending_tasks.append(task)
 
-            # Incremental atomic checkpoint after every task
-            a0_pass = sum(1 for r in rows if r["attempt_0"]["passed"])
-            fin_pass = sum(1 for r in rows if r["passed"])
-            radar_a0 = suite.compute_7axis_radar(
-                [
-                    {
-                        "task_id": r["task_id"],
-                        "tier": r["tier"],
-                        "omni_axes": r["omni_axes"],
-                        "passed": r["attempt_0"]["passed"],
-                        "score": r["attempt_0"]["score"],
-                        "composite_ppa_score": r["attempt_0"].get("composite_ppa_score"),
-                    }
-                    for r in rows
+        workers = max(1, int(args.concurrency)) if args.openai_base_url.strip() else 1
+        if workers == 1:
+            for idx, task in enumerate(pending_tasks, start=1):
+                row = _evaluate_single_task(
+                    gen_fn,
+                    suite,
+                    task,
+                    max_new_tokens=args.max_new_tokens,
+                    allow_revision=args.allow_revision,
+                    system_harness=args.system_harness,
+                )
+                _checkpoint_and_print(f"{idx:02d}", row, cached=False)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [
+                    ex.submit(
+                        _evaluate_single_task,
+                        gen_fn,
+                        suite,
+                        task,
+                        max_new_tokens=args.max_new_tokens,
+                        allow_revision=args.allow_revision,
+                        system_harness=args.system_harness,
+                    )
+                    for task in pending_tasks
                 ]
-            )
-            radar_fin = suite.compute_7axis_radar(rows)
-            by_tier: dict[str, list[dict[str, Any]]] = {}
-            for r in rows:
-                by_tier.setdefault(r["tier"], []).append(r)
-            prog = suite.evaluate_6stage_progression(by_tier)
-            payload = {
-                "model_label": args.model_label,
-                "checkpoint_slot": args.openai_model or (str(args.checkpoint_slot) if args.checkpoint_slot else "base"),
-                "subset": args.subset,
-                "allow_revision": args.allow_revision,
-                "evaluated": len(rows),
-                "total": len(tasks),
-                "attempt_0_passed": a0_pass,
-                "attempt_0_pass_rate": round(a0_pass / max(1, len(rows)), 4),
-                "final_passed": fin_pass,
-                "final_pass_rate": round(fin_pass / max(1, len(rows)), 4),
-                "radar_7axis_attempt_0": radar_a0,
-                "radar_7axis_final": radar_fin,
-                "progression_6stage": prog,
-                "tasks": rows,
-            }
-            args.out_json.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(args.out_json, payload)
-            emit_event("siliconbench_omni_task_done", model=args.model_label, task_id=tid, a0=a0_p, final=f_p, elapsed_s=row["elapsed_s"])
+                for fut in as_completed(futs):
+                    row = fut.result()
+                    _checkpoint_and_print("--", row, cached=False)
 
         print("\n=== SUMMARY ===", flush=True)
         print(json.dumps({k: v for k, v in payload.items() if k != "tasks"}, indent=2), flush=True)
