@@ -152,12 +152,35 @@ def _run_decoder_layer_with_segment_isolation(
         else:
             attn_out = decoder_layer.linear_attn(h_in, cache=None, attention_mask=None)
     else:
-        attn_out, _ = decoder_layer.self_attn(
-            h_in,
-            position_embeddings,
-            attention_mask=attention_mask,
-            cache=None,
-        )
+        if batch_spans is not None and any(len(sp) > 1 for sp in batch_spans):
+            # O(sum T_k^2) < O(T^2) segment-isolated QSA + Indexer: faster, less VRAM, and
+            # eliminates `indexer_compress_ratio=4` cross-document boundary pooling (0.0 leakage!).
+            cos_all, sin_all = position_embeddings
+            qsa_out = torch.empty_like(h_in)
+            for b, spans in enumerate(batch_spans):
+                for s, e in spans:
+                    seg_len = e - s
+                    seg_pos = (cos_all[b : b + 1, s:e], sin_all[b : b + 1, s:e])
+                    if attention_mask is not None and attention_mask.dtype == torch.bool:
+                        seg_mask = attention_mask[b : b + 1, :, s:e, s:e]
+                    else:
+                        idx_seg = torch.arange(seg_len, device=h_in.device)
+                        seg_mask = (idx_seg.unsqueeze(0) <= idx_seg.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+                    seg_o, _ = decoder_layer.self_attn(
+                        h_in[b : b + 1, s:e],
+                        seg_pos,
+                        attention_mask=seg_mask,
+                        cache=None,
+                    )
+                    qsa_out[b : b + 1, s:e] = seg_o
+            attn_out = qsa_out
+        else:
+            attn_out, _ = decoder_layer.self_attn(
+                h_in,
+                position_embeddings,
+                attention_mask=attention_mask,
+                cache=None,
+            )
 
     injection = attn_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
     hidden_states = hyper_input + injection.flatten(-2)
