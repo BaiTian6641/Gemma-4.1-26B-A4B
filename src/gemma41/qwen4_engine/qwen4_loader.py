@@ -754,8 +754,7 @@ def load_surgical_qwen4_nvfp4(
             residency_device=res_dev,
         )
         if preload_core_experts_to_secondary and sec_dev is not None and 12 <= li <= 35:
-            for eid in range(int(qcfg.text_config.num_experts)):
-                bank.get_packed_expert(eid)
+            bank.compile_packed_3d_cache(release_dict=True)
         lyr.mlp.experts = bank
         wrap_qwen4_router_with_pass_adapter(lyr.mlp, bank)
         moe_banks.append(bank)
