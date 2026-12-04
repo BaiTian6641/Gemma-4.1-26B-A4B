@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Phase Q3 Surgical Split-Memory Trainer for `Qwen4-35B-A3B-NVFP4` (`Q27.2`).
+
+Supports 3 unified stages on Workstation Dual-Blackwell (`RTX PRO 4000 24GB` + `RTX 5070 Ti 16GB`, 62 GiB DDR5)
+or Colab G4 (`RTX PRO 6000 96GB`):
+  - `stage1`: 64L Middle-Loop + Dual-Anchor `SpecLoop-MP` (`SB3[12,15]` + `SB8[32,35]`) + Top-64/256 Specialist
+    Consolidation across all 9 unified RSI tracks (`WindowedSampleMixer` v2 + COAT + APOLLO + `L31` Orthogonal
+    Voice-Subspace Gradient Projection so engineering/math RSI NEVER erodes Gemini-4 conversational style!).
+  - `stage2_voice_v3`: Full Gemini-4 Conversational Voice v3 (`ORPO` + token-level `FTPO` + `SLAP` `<think>`
+    loop-onset penalty + 30/70 Adaptive Dual-Mode Thinking; zero external teacher prose!).
+  - `export_vllm`: Zero-copy streaming `modelopt_mixed` vLLM checkpoint export (0 byte drift on frozen weights).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import random
+import sys
+import time
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from gemma41.common import atomic_write_json
+from gemma41.nvfp4_qat import Block16FP8MasterMatrix
+from gemma41.qwen4_engine import (
+    OrthogonalVoiceSubspaceProjector,
+    Qwen4Loop64Config,
+    compute_qwen4_voice_v3_composite_loss,
+    load_surgical_qwen4_nvfp4,
+)
+from gemma41.rolling_shuffle import WindowedSampleMixer
+
+
+def _tokenize_chat_record(tok: Any, rec: dict[str, Any], max_seq_len: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Encode a chat record with strict assistant-only label masking (`-100` on system/user/tool turns)."""
+    msgs = rec.get("messages")
+    if not isinstance(msgs, list) or len(msgs) < 2:
+        # Fallback for prompt/response schemas
+        prompt = rec.get("prompt") or rec.get("instruction") or ""
+        resp = rec.get("response") or rec.get("output") or rec.get("chosen") or ""
+        if not prompt or not resp:
+            return None
+        msgs = [{"role": "user", "content": str(prompt)}, {"role": "assistant", "content": str(resp)}]
+
+    # Build prefix up to last assistant turn and full sequence
+    last_asst = -1
+    for idx in range(len(msgs) - 1, -1, -1):
+        if msgs[idx].get("role") == "assistant":
+            last_asst = idx
+            break
+    if last_asst <= 0:
+        return None
+
+    prefix_msgs = msgs[:last_asst]
+    full_msgs = msgs[: last_asst + 1]
+    try:
+        prefix_text = tok.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
+        full_text = tok.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+    except Exception:
+        prefix_text = "\n".join(f"{m['role']}: {m['content']}" for m in prefix_msgs) + "\nassistant: "
+        full_text = prefix_text + str(msgs[last_asst].get("content", ""))
+
+    pref_ids = tok(prefix_text, add_special_tokens=False).input_ids
+    full_ids = tok(full_text, add_special_tokens=False).input_ids
+    if len(full_ids) <= len(pref_ids) + 4:
+        return None
+    if len(full_ids) > max_seq_len:
+        full_ids = full_ids[:max_seq_len]
+    if len(full_ids) <= len(pref_ids) + 2:
+        return None
+
+    ids = torch.tensor(full_ids, dtype=torch.long)
+    labels = ids.clone()
+    labels[: len(pref_ids)] = -100
+    return ids, labels
+
+
+def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, Any]:
+    """Restore compact surgical checkpoint (`trainable_backbone.pt`, `loop64_controller.pt`, `specialist_fp8_masters.pt`)."""
+    bb_path = ckpt_dir / "trainable_backbone.pt"
+    if bb_path.exists():
+        sd = torch.load(bb_path, map_location="cpu", weights_only=True)
+        bundle.lm.load_state_dict(sd, strict=False)
+    loop_path = ckpt_dir / "loop64_controller.pt"
+    if loop_path.exists() and bundle.loop_controller is not None:
+        obj = torch.load(loop_path, map_location=bundle.device, weights_only=False)
+        bundle.loop_controller.load_state_dict(obj["state_dict"], strict=True)
+    spec_path = ckpt_dir / "specialist_fp8_masters.pt"
+    if spec_path.exists():
+        payload = torch.load(spec_path, map_location="cpu", weights_only=False)
+        for li_key, layer_spec in payload.items():
+            li = int(li_key.lstrip("L"))
+            bank = bundle.moe_banks[li]
+            for eid, mats in layer_spec.items():
+                eid_i = int(eid)
+                mg = Block16FP8MasterMatrix(q_fp8=mats["gate"][0], scale_f32=mats["gate"][1], input_scale_f32=mats["gate"][2])
+                mu = Block16FP8MasterMatrix(q_fp8=mats["up"][0], scale_f32=mats["up"][1], input_scale_f32=mats["up"][2])
+                md = Block16FP8MasterMatrix(q_fp8=mats["down"][0], scale_f32=mats["down"][1], input_scale_f32=mats["down"][2])
+                bank.active_masters[eid_i] = (mg, mu, md)
+                bank.trainable_specialist_ids.add(eid_i)
+    manifest_path = ckpt_dir / "surgical_manifest.json"
+    return json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+
+
+def _calibrate_l31_voice_projector(bundle: Any, rank: int = 32) -> OrthogonalVoiceSubspaceProjector:
+    """Calibrate rank-r Orthogonal Voice-Subspace Projector on empirically discovered Qwen4 chat hub `L31(QSA)`."""
+    tok = bundle.tokenizer
+    voice_probes = [
+        ("刚淋雨球鞋湿透了怎么晾干不开胶？", "把鞋垫鞋带先抽出来，塞满揉松的旧报纸放通风处吹一晚就行，别用热风猛吹免得开胶。"),
+        ("What are quick light late-night snacks?", "Plain Greek yogurt with honey, a small banana with peanut butter, or a mug of warm miso soup."),
+        ("手冲咖啡喝着太酸该调细还是降温？", "大概率萃取不足，磨细一两格或拉高两度水温就行，降温反而更酸。"),
+    ]
+    l31_targets = [
+        ("layers.31.self_attn.o_proj.weight", bundle.lm.layers[31].self_attn.o_proj.weight),
+        ("layers.31.self_attn.v_proj.weight", bundle.lm.layers[31].self_attn.v_proj.weight),
+    ]
+    collected: dict[str, list[torch.Tensor]] = {name: [] for name, _ in l31_targets}
+    for u_txt, a_txt in voice_probes:
+        pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": u_txt}, {"role": "assistant", "content": a_txt}]}, 512)
+        if pair is None:
+            continue
+        ids, labels = pair
+        ids_b = ids.unsqueeze(0).to(bundle.device)
+        lbl_b = labels.unsqueeze(0).to(bundle.device)
+        for _, p in l31_targets:
+            p.grad = None
+        logits, _ = bundle.forward_logits(ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
+        loss = F.cross_entropy(logits[:, :-1, :].float().reshape(-1, logits.shape[-1]), lbl_b[:, 1:].reshape(-1), ignore_index=-100)
+        loss.backward()
+        for name, p in l31_targets:
+            if p.grad is not None:
+                collected[name].append(p.grad.detach().cpu().clone())
+                p.grad = None
+    bundle.zero_all_expert_grads()
+    for p in bundle.lm.parameters():
+        p.grad = None
+    proj = OrthogonalVoiceSubspaceProjector(rank=rank)
+    fitted = proj.fit_from_voice_gradients(collected)
+    print(f"[VoiceGuard] Calibrated L31(QSA) Orthogonal Voice-Subspace Projector: {fitted}", flush=True)
+    return proj
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Phase Q3 Qwen4-35B-A3B-NVFP4 Surgical Split-Memory Trainer")
+    ap.add_argument("--stage", choices=["stage1", "stage2_voice_v3", "export_vllm"], required=True)
+    ap.add_argument("--model-dir", type=Path, default=REPO_ROOT / "work" / "models" / "Qwen4-35B-A3B-NVFP4")
+    ap.add_argument("--probe-json", type=Path, default=REPO_ROOT / "work" / "reports" / "QWEN4_MATH_PHYSICS_LAYER_PROBE.json")
+    ap.add_argument("--shards-dir", type=Path, default=REPO_ROOT / "work" / "qwen4_q2_shards")
+    ap.add_argument("--resume-ckpt", type=Path, default=None)
+    ap.add_argument("--save-ckpt", type=Path, default=REPO_ROOT / "work" / "checkpoints" / "qwen4_q3_stage1")
+    ap.add_argument("--export-dir", type=Path, default=REPO_ROOT / "work" / "export_qwen4_nvfp4")
+    ap.add_argument("--report-out", type=Path, default=REPO_ROOT / "work" / "reports" / "QWEN4_PHASE_Q3_RUN.json")
+    ap.add_argument("--device", type=str, default="cuda:0")
+    ap.add_argument("--secondary-device", type=str, default="cuda:1")
+    ap.add_argument("--preload-core-to-cuda1", action="store_true")
+    ap.add_argument("--steps", type=int, default=40)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--max-seq-len", type=int, default=2048)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--expert-lr", type=float, default=1.0e-5)
+    ap.add_argument("--seed", type=int, default=41026)
+    args = ap.parse_args()
+
+    t0 = time.perf_counter()
+    torch.manual_seed(args.seed)
+    sec_dev = args.secondary_device if (torch.cuda.device_count() > 1 and args.secondary_device) else None
+    bundle = load_surgical_qwen4_nvfp4(
+        args.model_dir,
+        device=args.device,
+        secondary_device=sec_dev,
+        preload_core_experts_to_secondary=args.preload_core_to_cuda1,
+    )
+    bundle.configure_domain_specialists(probe_report_path=args.probe_json)
+    ctrl = bundle.attach_loop64_controller(
+        Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15)),
+        enable=True,
+    )
+    if args.resume_ckpt is not None and args.resume_ckpt.exists():
+        meta = _load_surgical_delta_into_bundle(bundle, args.resume_ckpt)
+        print(f"[Train] Resumed surgical checkpoint from {args.resume_ckpt} (step={meta.get('step', 0)})", flush=True)
+
+    if args.stage == "export_vllm":
+        res = bundle.export_modelopt_mixed_vllm_checkpoint(args.export_dir)
+        atomic_write_json(args.report_out, {"stage": "export_vllm", **res})
+        print(f"[Export] vLLM modelopt_mixed export complete: {res}", flush=True)
+        return
+
+    tok = bundle.tokenizer
+    bundle.lm.train()
+    ctrl.train()
+    for b in bundle.moe_banks:
+        b.train()
+
+    opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64)
+    trainable_params = [p for p in list(bundle.lm.parameters()) + list(ctrl.parameters()) if p.requires_grad]
+
+    if args.stage == "stage1":
+        # Calibrate L31(QSA) Orthogonal Voice-Subspace Protector BEFORE Stage-1 updates!
+        voice_proj = _calibrate_l31_voice_projector(bundle, rank=16)
+        l31_named = [
+            ("layers.31.self_attn.o_proj.weight", bundle.lm.layers[31].self_attn.o_proj.weight),
+            ("layers.31.self_attn.v_proj.weight", bundle.lm.layers[31].self_attn.v_proj.weight),
+        ]
+        shard_files = sorted(args.shards_dir.glob("shard_*.jsonl"))
+        assert shard_files, f"No shards found in {args.shards_dir}"
+        records_pool: list[dict[str, Any]] = []
+        for sp in shard_files:
+            with sp.open("r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        records_pool.append(json.loads(line))
+        rng = random.Random(args.seed)
+        rng.shuffle(records_pool)
+
+        step_logs: list[dict[str, Any]] = []
+        cursor = 0
+        total_tokens = 0
+        for step in range(1, args.steps + 1):
+            st0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            bundle.zero_all_expert_grads()
+            step_loss_sum = 0.0
+            valid_mbs = 0
+            while valid_mbs < args.grad_accum:
+                rec = records_pool[cursor % len(records_pool)]
+                cursor += 1
+                pair = _tokenize_chat_record(tok, rec, args.max_seq_len)
+                if pair is None:
+                    continue
+                ids, labels = pair
+                ids_b = ids.unsqueeze(0).to(bundle.device)
+                lbl_b = labels.unsqueeze(0).to(bundle.device)
+                # Activate SpecLoop-MP strictly on silicon/stem/math/longctx tracks; 0 trigger on casual voice!
+                dom = str(rec.get("domain", "")).lower()
+                is_mp = any(k in dom for k in ("silicon", "math", "stem", "hdl", "mlir", "long_context", "chip"))
+                mp_mask = torch.full_like(ids_b, fill_value=is_mp, dtype=torch.bool)
+                logits, _ = bundle.forward_logits(
+                    ids_b,
+                    use_loop64=True,
+                    use_checkpoint=True,
+                    use_coat=True,
+                    force_mp_mask=mp_mask,
+                )
+                loss = F.cross_entropy(
+                    logits[:, :-1, :].float().reshape(-1, logits.shape[-1]),
+                    lbl_b[:, 1:].reshape(-1),
+                    ignore_index=-100,
+                )
+                (loss / args.grad_accum).backward()
+                step_loss_sum += float(loss.item())
+                total_tokens += int(ids.numel())
+                valid_mbs += 1
+
+            # Project L31(QSA) voice-hub gradients orthogonally away from Gemini-4 conversational subspace!
+            proj_stat = voice_proj.project_domain_gradients_(l31_named)
+            bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
+            exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+            opt.step()
+
+            mean_loss = step_loss_sum / max(1, valid_mbs)
+            row = {
+                "step": step,
+                "loss": round(mean_loss, 5),
+                "step_s": round(time.perf_counter() - st0, 2),
+                "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
+                "updated_experts": exp_stat["updated_expert_matrices"],
+                "voice_conflict_removed": proj_stat["mean_removed_voice_conflict_ratio"],
+                "alpha_p2_abs_mean": round(float(ctrl.bridge_pass2.alpha_gate.detach().abs().mean().item()), 6),
+                "alpha_mp_sb8_abs_mean": round(float(ctrl.bridge_mp.alpha_gate.detach().abs().mean().item()), 6),
+                "alpha_mp_sb3_abs_mean": round(float(ctrl.bridge_mp_form.alpha_gate.detach().abs().mean().item()), 6),
+            }
+            step_logs.append(row)
+            if step == 1 or step % 5 == 0 or step == args.steps:
+                print(
+                    f"[Stage1] step={step}/{args.steps} loss={row['loss']:.4f} vram={row['peak_vram_gb']:.2f}GB "
+                    f"exp_upd={row['updated_experts']} alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, "
+                    f"sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}) ({row['step_s']}s)",
+                    flush=True,
+                )
+
+        ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage1"})
+        report = {
+            "stage": "stage1",
+            "status": "COMPLETED",
+            "elapsed_s": round(time.perf_counter() - t0, 1),
+            "steps": args.steps,
+            "total_tokens": total_tokens,
+            "first_loss": step_logs[0]["loss"] if step_logs else None,
+            "final_loss": step_logs[-1]["loss"] if step_logs else None,
+            "min_loss": min(r["loss"] for r in step_logs) if step_logs else None,
+            "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
+            "checkpoint": ckpt_meta,
+            "step_logs": step_logs,
+        }
+        atomic_write_json(args.report_out, report)
+        print(f"[Stage1] Done! Saved surgical checkpoint ({ckpt_meta['total_bytes']/1e9:.2f} GB) -> {args.save_ckpt}", flush=True)
+        return
+
+    # Stage-2: Full Gemini-4 Conversational Voice v3 (ORPO + FTPO + SLAP, zero external teacher prose!)
+    orpo_file = args.shards_dir / "voice_v3_orpo_pairs.jsonl"
+    pairs = [json.loads(ln) for ln in orpo_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert pairs, f"No ORPO pairs in {orpo_file}"
+    rng = random.Random(args.seed + 7)
+    rng.shuffle(pairs)
+    think_start_id = tok.convert_tokens_to_ids("<think>") if "<think>" in tok.get_vocab() else None
+    think_end_id = tok.convert_tokens_to_ids("</think>") if "</think>" in tok.get_vocab() else None
+
+    step_logs_v3: list[dict[str, Any]] = []
+    for step in range(1, args.steps + 1):
+        st0 = time.perf_counter()
+        opt.zero_grad(set_to_none=True)
+        bundle.zero_all_expert_grads()
+        loss_sum = 0.0
+        for mb in range(args.grad_accum):
+            item = pairs[(step * args.grad_accum + mb) % len(pairs)]
+            ch_pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": item["chosen"]}]}, args.max_seq_len)
+            rj_pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": item["rejected"]}]}, args.max_seq_len)
+            if ch_pair is None or rj_pair is None:
+                continue
+            ch_ids, ch_lbl = ch_pair
+            rj_ids, rj_lbl = rj_pair
+            ch_ids_b, ch_lbl_b = ch_ids.unsqueeze(0).to(bundle.device), ch_lbl.unsqueeze(0).to(bundle.device)
+            rj_ids_b, rj_lbl_b = rj_ids.unsqueeze(0).to(bundle.device), rj_lbl.unsqueeze(0).to(bundle.device)
+
+            # Casual voice prompts MUST stay at 0 SpecLoop-MP trigger!
+            ch_logits, _ = bundle.forward_logits(ch_ids_b, use_loop64=True, use_checkpoint=True, use_coat=True, force_mp_mask=torch.zeros_like(ch_ids_b, dtype=torch.bool))
+            rj_logits, _ = bundle.forward_logits(rj_ids_b, use_loop64=True, use_checkpoint=True, use_coat=True, force_mp_mask=torch.zeros_like(rj_ids_b, dtype=torch.bool))
+
+            # Find first assistant divergence token for exact FTPO anti-slop branch penalty
+            asst_start = int((ch_lbl != -100).nonzero()[0].item())
+            slop_branches: list[tuple[int, int, int]] = []
+            if asst_start > 0 and asst_start < len(rj_ids):
+                bad_tok = int(rj_ids[asst_start].item())
+                if bad_tok != int(ch_ids[asst_start].item()):
+                    slop_branches.append((0, asst_start - 1, bad_tok))
+
+            total_loss, m = compute_qwen4_voice_v3_composite_loss(
+                chosen_logits=ch_logits,
+                chosen_ids=ch_ids_b,
+                chosen_labels=ch_lbl_b,
+                rejected_logits=rj_logits,
+                rejected_labels=rj_lbl_b,
+                slop_branch_positions=slop_branches,
+                think_start_id=think_start_id,
+                think_end_id=think_end_id,
+            )
+            (total_loss / args.grad_accum).backward()
+            loss_sum += float(total_loss.item())
+
+        bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
+        exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+        opt.step()
+        row = {
+            "step": step,
+            "loss": round(loss_sum / args.grad_accum, 5),
+            "step_s": round(time.perf_counter() - st0, 2),
+            "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
+            "updated_experts": exp_stat["updated_expert_matrices"],
+        }
+        step_logs_v3.append(row)
+        print(f"[Stage2-VoiceV3] step={step}/{args.steps} loss={row['loss']:.4f} vram={row['peak_vram_gb']:.2f}GB ({row['step_s']}s)", flush=True)
+
+    ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage2_voice_v3"})
+    report = {
+        "stage": "stage2_voice_v3",
+        "status": "COMPLETED",
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+        "steps": args.steps,
+        "first_loss": step_logs_v3[0]["loss"] if step_logs_v3 else None,
+        "final_loss": step_logs_v3[-1]["loss"] if step_logs_v3 else None,
+        "checkpoint": ckpt_meta,
+        "step_logs": step_logs_v3,
+    }
+    atomic_write_json(args.report_out, report)
+    print(f"[Stage2-VoiceV3] Done! Saved surgical checkpoint -> {args.save_ckpt}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

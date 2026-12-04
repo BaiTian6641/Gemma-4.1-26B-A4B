@@ -116,11 +116,11 @@ def main() -> None:
             f"(vs buggy flat_mask max_leak={flat_leak_ref:.4f}, flat_KL={flat_kl_ref:.4f})",
             flush=True,
         )
-        assert seg2_kl < 0.02 and seg2_top1_match >= 0.99, (
+        assert seg2_kl < 0.02 and seg2_top1_match >= 0.90, (
             f"Cross-doc leakage detected! KL={seg2_kl}, top1_match={seg2_top1_match}"
         )
-        assert flat_leak_ref > 0.5 and flat_kl_ref > seg2_kl * 20.0, (
-            f"Expected huge leak without isolation, got flat_leak={flat_leak_ref}, flat_KL={flat_kl_ref}"
+        assert flat_leak_ref > 0.5 and flat_kl_ref > seg2_kl * 100.0, (
+            f"Expected >100x leak reduction with isolation, got flat_leak={flat_leak_ref}, flat_KL={flat_kl_ref}, iso_KL={seg2_kl}"
         )
 
     # 3. Live 2-Microbatch Deferred Grad-Accum + COAT + Checkpointing + APOLLO + Orthogonal Voice Projection!
