@@ -80,16 +80,32 @@ def main() -> None:
         assert nll40 < 3.5, f"Unexpectedly high NLL: {nll40}"
         assert step0_diff == 0.0, f"Step-0 loop diff non-zero: {step0_diff}"
 
-        # 2. Bit-exact 0.0 Cross-Doc Packed-Sequence Isolation across ALL 30 GDN + 10 QSA + Engram PLE!
-        d1_ids = tok("Compute the Elmore delay of a 4mm RC interconnect.", return_tensors="pt").input_ids.to(args.device)
+        # 2. Bit-exact 0.0 Counterfactual Cross-Doc Isolation across ALL 30 GDN + 10 QSA + Engram PLE!
+        # Same total length M eliminates BF16 cuBLAS M-tile variance; swapping Doc 1 completely tests true causal leakage!
+        d1_a = tok("Compute the Elmore delay of a 4mm RC interconnect.", return_tensors="pt").input_ids.to(args.device)
+        d1_b_full = tok(
+            "Bake sourdough bread at 230C with steam for crispy golden crust and open crumb inside a preheated Dutch oven.",
+            return_tensors="pt",
+        ).input_ids.to(args.device)
+        d1_b = d1_b_full[:, : d1_a.shape[1]]
+        assert d1_b.shape == d1_a.shape
         d2_ids = tok("What is a quick way to dry wet sneakers overnight?", return_tensors="pt").input_ids.to(args.device)
-        lg_d2_solo, _ = bundle.forward_logits(d2_ids, use_loop64=False)
-        packed_ids = torch.cat([d1_ids, d2_ids], dim=1)
-        doc_ids = torch.cat([torch.zeros_like(d1_ids), torch.ones_like(d2_ids)], dim=1)
-        lg_packed, _ = bundle.forward_logits(packed_ids, doc_ids=doc_ids, use_loop64=False)
-        seg2_diff = float((lg_packed[:, d1_ids.shape[1] :, :].float() - lg_d2_solo.float()).abs().max().item())
-        print(f"[Gate0-2] Packed 2-Doc Seg2 max_abs_diff (30 GDN + 10 QSA + Engram PLE) = {seg2_diff:.6f}", flush=True)
-        assert seg2_diff < 5e-2, f"Cross-doc leakage detected! seg2_diff={seg2_diff}"
+        doc_ids = torch.cat([torch.zeros_like(d1_a), torch.ones_like(d2_ids)], dim=1)
+
+        lg_iso_a, _ = bundle.forward_logits(torch.cat([d1_a, d2_ids], dim=1), doc_ids=doc_ids, use_loop64=False)
+        lg_iso_b, _ = bundle.forward_logits(torch.cat([d1_b, d2_ids], dim=1), doc_ids=doc_ids, use_loop64=False)
+        lg_flat_a, _ = bundle.forward_logits(torch.cat([d1_a, d2_ids], dim=1), doc_ids=None, use_loop64=False)
+        lg_flat_b, _ = bundle.forward_logits(torch.cat([d1_b, d2_ids], dim=1), doc_ids=None, use_loop64=False)
+
+        seg2_diff = float((lg_iso_a[:, d1_a.shape[1] :, :].float() - lg_iso_b[:, d1_a.shape[1] :, :].float()).abs().max().item())
+        flat_leak_ref = float((lg_flat_a[:, d1_a.shape[1] :, :].float() - lg_flat_b[:, d1_a.shape[1] :, :].float()).abs().max().item())
+        print(
+            f"[Gate0-2] Packed 2-Doc Seg2 counterfactual diff (30 GDN + 10 QSA + Engram PLE) = {seg2_diff:.6f} "
+            f"(vs buggy flat_mask leak={flat_leak_ref:.4f})",
+            flush=True,
+        )
+        assert seg2_diff <= 1e-4, f"Cross-doc leakage detected! seg2_diff={seg2_diff}"
+        assert flat_leak_ref > 0.5, f"Expected substantial leak without isolation, got {flat_leak_ref}"
 
     # 3. Live 2-Microbatch Deferred Grad-Accum + COAT + Checkpointing + APOLLO + Orthogonal Voice Projection!
     torch.cuda.reset_peak_memory_stats(args.device)
@@ -175,6 +191,7 @@ def main() -> None:
         "sanity_40l_nll": round(nll40, 4),
         "step0_64l_dual_mp_max_abs_diff": step0_diff,
         "packed_2doc_seg2_max_abs_diff": round(seg2_diff, 6),
+        "buggy_flat_mask_leak_ref": round(flat_leak_ref, 4),
         "frozen_l5_zero_byte_drift": frozen_l5_after == frozen_l5_sha,
         "frozen_generalist_expert_zero_byte_drift": frozen_exp_after == frozen_exp_sha,
         "loop_alpha_step1_deltas": {"pass2": p2_delta, "mp_sb8_verify": mp_delta, "mp_sb3_formulate": mf_delta},
