@@ -174,6 +174,7 @@ def main() -> None:
             uw_t2_pass += 1
             _admit_verified("uw_esl118_interegr397_comm", ut["id"], ut["prompt"], final_resp, {"score": final_ver.score, "turn1_passed": r1.passed})
     stats["tracks"]["uw_esl118_interegr397"] = {"total": len(uw_tasks), "turn1_passed": uw_t1_pass, "post_redline_passed": uw_t2_pass}
+    print(f"  [Track 1/5 UW-Madison] {stats['tracks']['uw_esl118_interegr397']}", flush=True)
 
     # 2. Adversarial Web Research Triangulation & Prompt-Injection Defense RSI (5 modes)
     web_tasks = WebDisinformationTaskSynthesizer(seed=round_seed).synthesize_suite(count=5)
@@ -189,14 +190,16 @@ def main() -> None:
         wrew = compute_web_research_reward(wrep)
         if wrep.passed:
             web_pass += 1
-            _admit_verified("web_research_triangulation_anti_injection", wt.task_id, wt.prompt, traj.final_answer, {"reward": wrew})
+            _admit_verified("web_research_triangulation_anti_injection", wt.task_id, wt.prompt, traj.final_response, {"reward": wrew})
     stats["tracks"]["web_research_anti_injection"] = {"total": len(web_tasks), "passed": web_pass}
+    print(f"  [Track 2/5 Web-Research] {stats['tracks']['web_research_anti_injection']}", flush=True)
 
     # 3. Multimodal Chip Architecture & Accelerator RSI (A1..A7 with 4-panel OKLCH Vision PNG!)
     arch_gen = ParametricChipArchTaskGenerator(seed=round_seed)
     arch_tasks = arch_gen.generate_all_families(variants_per_family=1)
     arch_pass = 0
-    for at in arch_tasks:
+    for ai, at in enumerate(arch_tasks):
+        aid = str(at.get("id") or f"arch_{ai}")
         img = arch_gen.render_task_canvas(at)
         mm_msgs = [{
             "role": "user",
@@ -210,15 +213,16 @@ def main() -> None:
         if ver.get("passed"):
             arch_pass += 1
             gov_resp, gov_rec = governor.govern_record(
-                record_id=at["id"],
+                record_id=aid,
                 user_prompt=at["prompt"],
                 raw_response=resp,
                 source_origin="qwen4_on_policy_self",
                 sandbox_metrics=ver,
             )
             if gov_rec.admitted_to_distill_ledger:
-                _admit_verified("silicon_arch_pnr_first_principles", at["id"], at["prompt"], gov_resp, {"score": ver.get("score", 1.0)})
+                _admit_verified("silicon_arch_pnr_first_principles", aid, at["prompt"], gov_resp, {"score": ver.get("reward", 1.0)})
     stats["tracks"]["chip_arch_multimodal"] = {"total": len(arch_tasks), "passed": arch_pass}
+    print(f"  [Track 3/5 Chip-Arch-MM] {stats['tracks']['chip_arch_multimodal']}", flush=True)
 
     # 4. Multimodal Chip Physical Layout PnR RSI (`G1..G5` with 4-panel OKLCH Vision PNG + TorchPlaceSurrogate!)
     lay_gen = ParametricChipLayoutTaskGenerator(seed=round_seed)
@@ -226,7 +230,8 @@ def main() -> None:
     renderer = LayoutDiagnosticCanvasRenderer()
     surr = TorchPlaceSurrogate(device="cpu", grid_size=64)
     lay_pass = 0
-    for lt in lay_tasks:
+    for li, lt in enumerate(lay_tasks):
+        lid = str(lt.get("id") or f"lay_{li}")
         snap, fields = surr.evaluate_single_detailed(lt["netlist_hypergraph"], lt["baseline_floorplan"])
         img = renderer.render_quad_panel({**lt["baseline_floorplan"], **fields, "pdk": lt["pdk"]}, snap)
         mm_msgs = [{
@@ -240,8 +245,9 @@ def main() -> None:
         ver = verify_chip_layout_task(lt, resp)
         if ver.get("passed"):
             lay_pass += 1
-            _admit_verified("silicon_arch_pnr_first_principles", lt["id"], lt["prompt"], resp, {"score": ver.get("score", 1.0)})
+            _admit_verified("silicon_arch_pnr_first_principles", lid, lt["prompt"], resp, {"score": ver.get("reward", 1.0)})
     stats["tracks"]["chip_layout_multimodal"] = {"total": len(lay_tasks), "passed": lay_pass}
+    print(f"  [Track 4/5 Chip-Layout-MM] {stats['tracks']['chip_layout_multimodal']}", flush=True)
 
     # 5. Fast-Path Gemini-4 Bilingual Voice v3 Self-Audit (enable_thinking=False on casual prompts!)
     casual_prompts = [
