@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T10:39:30-06:00",
+  "updated_at": "2026-12-04T14:53:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -226,9 +226,56 @@
     "verified_pytest": "tests/test_official_upstream_benchmarks.py (3/3 passed)",
     "base_gemma4_26b_a4b_nvfp4": {
       "verilogeval_v2_spec_to_rtl_n156": 0.5705,
+      "verilogeval_v2_passed": "89/156",
       "terminal_bench_2_harbor_n30": 0.1,
       "swebench_verified_podman_sample_n11": 0.0909,
       "key_diagnostic": "8/11 real SWE-bench Verified failures had patch_applied=false (read-only exploration paralysis), directly targeted by v6 blind multi-file action-commit RSI"
+    },
+    "qwen4_35b_a3b_nvfp4_community": {
+      "verified_at": "2026-12-04T14:51:27-06:00",
+      "hf_repo": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
+      "serving_recipe": "vllm 0.35.0rc1 asymmetric PP=2 (VLLM_PP_LAYER_PARTITION=24,16 on RTX PRO 4000 24GB + RTX 5070 Ti 16GB) + modelopt_mixed + CPU-offloaded Engram PLE + FP8 KV + 32K ctx + multimodal vision",
+      "vram_used_mib": {"rtx_pro_4000_24gb": 21472, "rtx_5070_ti_16gb": 14710},
+      "decode_speed_tok_per_s": {"bs1_single_stream": 80.5, "concurrency4_aggregate": 222.4, "prefix_cache_hit_pct": 91.0},
+      "verilogeval_v2_spec_to_rtl_n156": 0.6731,
+      "verilogeval_v2_passed": "105/156",
+      "verilogeval_v2_delta_vs_base_gemma4": "+10.26 pp (+16 problems; head-to-head: both_pass=73, qwen4_only=32, gemma4_only=16, both_fail=35; oracle_union=121/156=77.56%)",
+      "verilogeval_v2_failure_breakdown": {"ok": 105, "mismatch": 29, "compile_error": 22, "missing_module": 0, "phase2_s1_used": 19, "phase2_s1_passed": 3},
+      "siliconbench_omni_v2_flagship12_raw_6k": {
+        "attempt_0_passed": "1/12 (8.33%)",
+        "final_passed": "1/12 (8.33%)",
+        "diagnostic": "8/12 tasks had parsed_files=[] because Qwen4 thinking burned all 6144 tokens before emitting <file> blocks"
+      },
+      "siliconbench_omni_v2_flagship12_s1_untruncated": {
+        "budget": "8192 Phase-1 thinking + 4096 Phase-2 s1 guaranteed answer (zero hints injected)",
+        "attempt_0_passed": "5/12 (41.67%)",
+        "final_passed": "5/12 (41.67%)",
+        "omni_7axis_composite": 46.85,
+        "radar_7axis": {
+          "semantic_understanding": 57.14,
+          "route_execution": 33.33,
+          "fault_mastery": 50.0,
+          "in_route_planning": 0.0,
+          "systems_orchestration_ppa": 37.5,
+          "engineering_reporting": 100.0,
+          "team_collaboration": 50.0
+        },
+        "passed_tasks_zero_hint_attempt0": [
+          "L0_from_nothing_tiny_sram_cache_arch_to_rtl (ff=65, sram=2, wm=3444B)",
+          "L1_skid_buffer_full_bw (yosys_ok, dlatch=0)",
+          "L2_bug_axi4lite_deadlock_strb (yosys_ok, dlatch=0)",
+          "L5_omni_custom_gate_nand2_sg13g2_mcp (multimodal PNG -> DRC=0, LVS=4T clean, area=9.072um2, delay=31.94ps, GDS=1854B)",
+          "L5_omni_colleague_pr_review_anti_red_herring (bugs fixed + red herring rejected + ff=164 + signoff report 100.0)"
+        ],
+        "near_miss_highlights": "L5_omni_multimodal_block_pnr visually snapped all 4 macros and closed RUDY + IR from the 4-panel PNG, failing only on 2D Kirchhoff EM (Metal4 1.530>1.25, TopMetal1 4.758>2.40 mA/um)"
+      }
+    },
+    "gemma41_v6b_42l_loop_siliconbench_omni_flagship12": {
+      "verified_at": "2026-12-04T12:55:00-06:00",
+      "checkpoint": "slot_colab_v6_inkling_loop_final (TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-b, step=4)",
+      "strict_passed": "0/12 (0.0%)",
+      "core_engineering_passed_blocked_only_by_ledger_schema": "3/12 (L0_pwm, L0_sram_cache ff<=220 + 1 SRAM macro, L5_pr_review bugs fixed & red herring rejected)",
+      "known_eval_bug_note": "Earlier BS=8 VerilogEval v2 run on v6-b hit a batch_size>1 left-padding attention-mask bug in middle_layer_loop.py (BS=1 RTL passes cleanly); excluded from RTL score comparison until patched"
     }
   },
   "colab_v6_inkling_loop_campaign": {
@@ -678,13 +725,15 @@
     "verified_hf_full_26b_sync_steps": [74, 149, 200, 290, 379, 400, 488, 578, 600, 800, 891, 1141, 1391, 1607, 1730, 1853, 2347, 2400]
   },
   "checkpoints": {
-    "latest_verified_hf_revision": "56dcf8944115bc7c32116dd3bed984b11355da77",
-    "workstation_occupied_gb": 181.0,
+    "latest_verified_hf_revision": "9c0ba840bb6a6c557a3e031e3088b4b61c0f0985",
+    "workstation_occupied_gb": 193.0,
     "local_active_slots": [
-      "slot_v2_full_s1_step_260",
-      "slot_v2_full_stage2_done",
       "slot_v4_final_s2_guard",
-      "slot_colab_v5_omni_rsi"
+      "slot_colab_v5_omni_rsi",
+      "slot_colab_v6_inkling_loop_final"
+    ],
+    "local_eval_models": [
+      "work/models/Qwen4-35B-A3B-NVFP4 (42.5 GiB)"
     ]
   },
   "benchmarks": {
