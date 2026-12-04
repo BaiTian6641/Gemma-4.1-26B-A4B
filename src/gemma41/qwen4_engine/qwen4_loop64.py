@@ -119,7 +119,7 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         rms_entry = torch.sqrt(e4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         rms_in = torch.sqrt(h_in.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         scale = torch.clamp(rms_entry / rms_in, max=1.0)
-        h_clamped = (h_in * scale).view(bsz, seq, self.hc_count * self.hidden_size)
+        h_clamped = (h_in * scale).reshape(bsz, seq, self.hc_count * self.hidden_size)
         return h_clamped.to(dtype=orig_dtype)
 
     def merge_output(self, h_prev: torch.Tensor, h_pass: torch.Tensor) -> torch.Tensor:
@@ -360,7 +360,7 @@ class Qwen4DSparkDrafter(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.block_backbone = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
+        self.block_backbone = nn.TransformerEncoder(enc_layer, num_layers=n_layers, enable_nested_tensor=False)
 
         # DSpark rank-256 semi-autoregressive Markov head + survival confidence head
         self.markov_u = nn.Linear(d_draft, markov_rank, bias=False)
