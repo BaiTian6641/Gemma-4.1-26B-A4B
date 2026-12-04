@@ -171,6 +171,44 @@ PDK_PHYSICS_PARAMS: dict[str, dict[str, float]] = {
         "drc_keepout_um": 2.0,
         "stdcell_area_um2": 12.5,
     },
+    "ihp-sg13g2": {
+        "pitch_x_um": 0.48,          # CoreSite width 0.48 um
+        "pitch_y_um": 0.42,          # 9 tracks x 0.42 um = 3.78 um cell height
+        "r_ohm_per_um": 0.132,       # Thin Al Metal2/Metal3 (~88-110 mOhm/sq)
+        "c_ff_per_um": 0.172,
+        "r_drv_ohm": 265.0,
+        "c_load_ff": 7.4,
+        "gate_delay_ps": 34.0,
+        "setup_ps": 44.0,
+        "vdd_v": 1.20,
+        "alpha_sw": 0.18,
+        "leakage_mw_per_cell": 0.00014,
+        "tracks_per_um_h": 1.85,     # 5 thin routing metals (Metal1..5) + decoupled thick TopMetal1/2 PDN
+        "tracks_per_um_v": 1.85,
+        "macro_track_retain": 0.42,  # thick TopMetal1/TopMetal2 + Metal5 available over macros
+        "site_row_width_um": 3.78,
+        "drc_keepout_um": 2.4,
+        "stdcell_area_um2": 14.5,
+    },
+    "ihp-sg13cmos5l": {
+        "pitch_x_um": 0.48,          # CoreSite width 0.48 um (same cell height 3.78 um)
+        "pitch_y_um": 0.42,
+        "r_ohm_per_um": 0.140,       # 4 thin metals (Metal1..4) + single TopMetal1 (NO Metal5/TopMetal2!)
+        "c_ff_per_um": 0.178,
+        "r_drv_ohm": 270.0,
+        "c_load_ff": 7.6,
+        "gate_delay_ps": 35.0,
+        "setup_ps": 45.0,
+        "vdd_v": 1.20,
+        "alpha_sw": 0.18,
+        "leakage_mw_per_cell": 0.00014,
+        "tracks_per_um_h": 1.28,     # tighter! Only Metal1..4 for signal + Metal4 shared w/ horizontal PDN
+        "tracks_per_um_v": 1.38,
+        "macro_track_retain": 0.22,  # severely constrained routing tracks over hard macros without Metal5/TM2
+        "site_row_width_um": 3.78,
+        "drc_keepout_um": 2.4,
+        "stdcell_area_um2": 14.5,
+    },
     "asap7": {
         "pitch_x_um": 0.072,
         "pitch_y_um": 0.072,
@@ -1544,7 +1582,7 @@ class DeterministicOpenRoadSandbox:
         rtl_sv: str,
         top_module: str,
         testbench_sv: str,
-        pdk: Literal["sky130hd", "asap7"],
+        pdk: Literal["sky130hd", "ihp-sg13g2", "ihp-sg13cmos5l", "asap7"],
         parametric_tcl_policy: str,
         baseline_sv: str | None = None,
         netlist_hypergraph: dict[str, Any] | None = None,
@@ -1660,7 +1698,7 @@ def _synthesize_default_hypergraph(
     seed: int = 41026,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
-    scale = 1.0 if pdk == "sky130hd" else 0.28
+    scale = 0.28 if pdk == "asap7" else (1.12 if str(pdk).startswith("ihp-") else 1.0)
     cw = round(core_w * scale, 2)
     ch = round(core_h * scale, 2)
     mw = round(36.0 * scale, 2)
@@ -1750,7 +1788,7 @@ def _synthesize_default_hypergraph(
         "pdk": pdk,
         "core_w_um": cw,
         "core_h_um": ch,
-        "clk_period_ps": clk_period_ps if pdk == "sky130hd" else round(clk_period_ps * 0.42, 1),
+        "clk_period_ps": round(clk_period_ps * 0.42, 1) if pdk == "asap7" else clk_period_ps,
         "num_stdcells": 3600 + (1800 if high_rent else 0),
         "rent_exponent": 0.73 if high_rent else 0.44,
         "macros": macros,
@@ -1902,7 +1940,7 @@ class ParametricChipLayoutTaskGenerator:
         family: str,
         *,
         variant_idx: int = 0,
-        pdk: Literal["sky130hd", "asap7"] = "sky130hd",
+        pdk: Literal["sky130hd", "ihp-sg13g2", "ihp-sg13cmos5l", "asap7"] = "sky130hd",
     ) -> dict[str, Any]:
         """Generate one clean, zero-contamination physical layout task from `G1..G5`."""
         if family not in self.CIRCUIT_FAMILIES:

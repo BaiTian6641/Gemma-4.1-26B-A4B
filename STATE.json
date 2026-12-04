@@ -408,6 +408,28 @@
         "pytest_passed": "17/17 passed (test_chip_layout_rsi: 10/10, test_chip_arch_accelerator_rsi: 7/7)",
         "pnr_upgrades": "Embedded core bounds, PDK RC physics, macro inventory, and baseline_tcl into G1..G5 prompts; added real 2-stage unbalanced pipeline G3 Shift-Left Leiserson-Saxe RTL retiming verified on live Verilator; added G5 counterfactual twin sign scoring; upgraded 4 cross-domain math isomorphisms (KKT asymmetric spine water-filling, cyclic DAG iteration bound, channel-bound Poisson packing, Rent T=t*G^p scaling + Fiedler min-cut)",
         "processor_accelerator_arch_rsi": "Created src/gemma41/chip_arch_accelerator_rsi.py + docs/PROCESSOR_ACCELERATOR_ARCH_RSI_PLAN.md + tests/test_chip_arch_accelerator_rsi.py covering A1..A7 (OoO Little's Law MLP/CAM-area/DVFS, MESI/MOESI/TSO/RVWMO formal verification, Timeloop/MAESTRO WS/OS/IS systolic tiling & EDP, LLM/MoE Prefill-Decode-KV-SpecDecode co-design, deadlock-free NoC/UCIe chiplet thermal/shoreline, 4 live-Verilator Arch-to-RTL micro-blocks, counterfactual bottleneck ablations) + 1024x1024 OKLCH 4-panel ArchDiagnosticCanvasRenderer + GUARD dispatch"
+      },
+      "siliconbench_eda_v1_public_benchmark": {
+        "verified_at": "2026-12-03T21:40:16-06:00",
+        "public_hf_dataset": "https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0",
+        "canary": "SILICONBENCH-EDA-V1:CANARY:7f3b9c1a-41026",
+        "total_tasks": 54,
+        "splits": {"foundation": 22, "advanced": 24, "long_horizon": 8},
+        "integrity_audit": "54/54 PASSED on live Verilator 5.055 + Yosys OSS CAD Suite (every Starter fails hidden gates, all L2 smoke tests pass on buggy starters, all 54 Golden solutions pass 100%, 45/47 compiled silicon mutants killed)",
+        "pdks_covered": ["sky130hd", "ihp-sg13g2", "ihp-sg13cmos5l", "asap7"],
+        "course_alignment": ["UW-Madison ECE 555", "UW-Madison ECE 755", "UW-Madison CS/ECE 757", "MIT 6.5900", "MIT 6.5930", "UC Berkeley EE 241B / CS 250"],
+        "package": "src/gemma41/siliconbench_eda/ + scripts/run_siliconbench_eda.py + docs/SILICONBENCH_EDA_SPEC.md",
+        "blind_subagent_trial_run": {
+          "subagent_conversation_id": "41ebdb2e-48e3-4316-ba1f-ff536ca9038d",
+          "sandbox_root": "/tmp/siliconbench_blind_trial",
+          "score": "3/4 (0.75)",
+          "per_task": {
+            "L1_ece755_kogge_stone_prefix_adder32": "PASS (1.0, 506 vectors, anti-cheat OK, Yosys 0 dlatch)",
+            "L2_bug_snooping_msi_coherence_rtl": "PASS (1.0, 204 dual-core linearizability ops, Yosys 0 dlatch)",
+            "L2_layout_ihp_sg13cmos5l_5metal_pnr_pdn": "FAIL (0.0, CoreSite PnR legal & IR=10.65mV OK, caught real EM violations TopMetal1 6.43>2.40 mA/um & Metal4 1.52>1.25 mA/um)",
+            "L3_proj_rv32i_pipelined_cpu_soc": "PASS (1.0, G1=1 G2=1 IPC=0.8706 G3=4/4 mutants killed G4=1 Sky130HD PnR)"
+          }
+        }
       }
     },
     "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (10/12 loop layers HBM in train, 104/128 hot experts in eval, DFlash-DSpark, SpecLoop, ShadowMXFP8LMHead, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
