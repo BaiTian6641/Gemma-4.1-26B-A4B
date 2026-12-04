@@ -13,7 +13,9 @@ looped `v6_inkling_loop` via `middle_loop_adapter.safetensors`) across SiliconBe
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
+import io
 import json
 import os
 from pathlib import Path
@@ -22,21 +24,19 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+import urllib.request
 import warnings
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 from PIL import Image
-import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from gemma41.common import atomic_write_json, emit_event
-from gemma41.frontier_eval import generate_gemma4_reply
-from gemma41.full_gemma4_loader import load_split_memory_gemma4_nvfp4
 from gemma41.guard_rsi import strip_think_block
 from gemma41.siliconbench_eda.custom_layout_engine import (
     render_block_pnr_4panel_png,
@@ -46,6 +46,72 @@ from gemma41.siliconbench_eda.custom_layout_engine import (
 from gemma41.siliconbench_eda.harness import SiliconBenchSuite
 from gemma41.siliconbench_eda.omni_mcp_server import OmniEDAMCPServer
 from gemma41.siliconbench_eda.tier5_omni_layout_mcp import evaluate_multimodal_block_pnr_sg13cmos5l
+
+
+def _make_openai_generator(
+    *,
+    base_url: str,
+    model_name: str,
+    temperature: float,
+    top_p: float,
+    top_k: int | None,
+    api_key: str = "EMPTY",
+    timeout_s: float = 420.0,
+) -> Callable[..., str]:
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+
+    def _gen(
+        prompt: str,
+        *,
+        image: Image.Image | None = None,
+        system_harness: str = "",
+        enable_thinking: bool = True,
+        max_new_tokens: int = 4096,
+    ) -> str:
+        messages: list[dict[str, Any]] = []
+        if system_harness.strip():
+            messages.append({"role": "system", "content": system_harness.strip()})
+        if image is not None:
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        body: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": int(max_new_tokens),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+        }
+        if top_k is not None and top_k > 0:
+            body["top_k"] = int(top_k)
+
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        msg = data["choices"][0]["message"]
+        content = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        if reasoning and "<think>" not in content:
+            return f"<think>\n{reasoning.strip()}\n</think>\n{content.strip()}"
+        return content.strip()
+
+    return _gen
 
 
 # Curated 12-task flagship cross-section spanning ALL 6 stages (L0..L5_omni) and ALL 7 capability axes
@@ -162,6 +228,14 @@ def _build_attempt0_prompt(task: Mapping[str, Any], visual_note: str = "", clari
         "",
         "## Output Contract (Strict)",
         f"Return COMPLETE updated contents for every required target file: {', '.join(f'`{p}`' for p in editable)}.",
+    ])
+    if "STATE_LEDGER.json" in editable:
+        lines.append(
+            "Format note for `STATE_LEDGER.json`: valid JSON object with keys `stages` (list), `decisions` (list of >=2 concise strings), "
+            "`measured_metrics` (dict of numeric metrics), `open_risks` (list), `next_actions` (list), and `compaction_checkpoints` (list if checkpoint required). "
+            "Keep `STATE_LEDGER.json` + `LAB_NOTEBOOK.md` concise (`<= 10 KB` total, no raw tool log dumps)."
+        )
+    lines.extend([
         "Wrap EACH file strictly in XML file tags (no ellipsis or partial diffs):",
         '<file path="relative/path.ext">',
         "... complete file contents ...",
@@ -215,7 +289,7 @@ def _parse_submitted_files(
 
 
 def _evaluate_single_task(
-    bundle: Any,
+    gen_fn: Callable[..., str],
     suite: SiliconBenchSuite,
     task: dict[str, Any],
     *,
@@ -233,19 +307,16 @@ def _evaluate_single_task(
         td = Path(tempfile.mkdtemp(prefix="omni_clar_"))
         try:
             srv = OmniEDAMCPServer(td, stakeholder_qa=task["stakeholder_qa"])
-            # Ask model for 1 concise clarification question if needed
             brief = base_files.get("PRODUCT_BRIEF.md", "")
             q_prompt = (
                 "Read this incomplete/conflicting hardware brief and output ONE concise clarification question "
                 "inside `<clarify>...</clarify>` asking about the missing or conflicting hardware details:\n\n" + brief
             )
-            q_reply = generate_gemma4_reply(
-                bundle,
+            q_reply = gen_fn(
                 q_prompt,
                 system_harness=system_harness,
                 enable_thinking=False,
-                max_new_tokens=160,
-                temperature=0.0,
+                max_new_tokens=200,
             )
             m_q = _CLARIFY_RE.search(q_reply)
             q_txt = (m_q.group(1).strip() if m_q else q_reply.strip()[:240]) or "Clarify missing hardware constraints."
@@ -259,14 +330,12 @@ def _evaluate_single_task(
     # Attempt 0: Zero-Hint (with real PIL PNG image for multimodal layout tasks!)
     img0, vis_note0 = _render_task_visual_image(task, base_files)
     prompt0 = _build_attempt0_prompt(task, visual_note=vis_note0, clarification_note=clarification_note)
-    reply0 = generate_gemma4_reply(
-        bundle,
+    reply0 = gen_fn(
         prompt0,
         image=img0,
         system_harness=system_harness,
         enable_thinking=True,
         max_new_tokens=max_new_tokens,
-        temperature=0.0,
     )
     sub0, parsed0 = _parse_submitted_files(reply0, task, base_files)
     g0 = suite.grade_files(task, sub0, run_yosys=True)
@@ -292,14 +361,12 @@ def _evaluate_single_task(
             ", ".join(f"`{p}`" for p in _target_editable_paths(task)),
         ])
         rev_prompt = prompt0 + "\n\n---\n## Revision Round 1 Feedback\n" + "\n".join(rev_lines)
-        reply1 = generate_gemma4_reply(
-            bundle,
+        reply1 = gen_fn(
             rev_prompt,
             image=(img1 if img1 is not None else img0),
             system_harness=system_harness,
             enable_thinking=True,
             max_new_tokens=max_new_tokens,
-            temperature=0.0,
         )
         sub1, parsed1 = _parse_submitted_files(reply1, task, sub0)
         g1 = suite.grade_files(task, sub1, run_yosys=True)
@@ -345,6 +412,11 @@ def main() -> None:
     ap.add_argument("--work-root", type=Path, default=REPO_ROOT / "work")
     ap.add_argument("--base-model-dir", type=Path, default=None)
     ap.add_argument("--checkpoint-slot", type=Path, default=None, help="Optional fine-tuned slot (e.g. v6-b); omit for Base model")
+    ap.add_argument("--openai-base-url", type=str, default="", help="Optional OpenAI/vLLM endpoint e.g. http://127.0.0.1:8000/v1")
+    ap.add_argument("--openai-model", type=str, default="", help="Served model ID for --openai-base-url")
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--model-label", type=str, required=True)
     ap.add_argument("--subset", type=str, default="flagship12", help="flagship12 | all | from_nothing | foundation | advanced | long_horizon | epic | omni")
     ap.add_argument("--task-ids", type=str, default="", help="Optional comma-separated task IDs overriding --subset")
@@ -371,18 +443,30 @@ def main() -> None:
         for row in prev.get("tasks") or []:
             done_by_id[str(row["task_id"])] = row
 
-    base_dir = args.base_model_dir or (args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4")
-    bundle = load_split_memory_gemma4_nvfp4(
-        base_dir,
-        device="cuda:0",
-        nvfp4_qat=False,
-        hbm_resident_layers=0,
-        gradient_checkpointing=False,
-    )
-    try:
+    bundle = None
+    if args.openai_base_url.strip():
+        gen_fn = _make_openai_generator(
+            base_url=args.openai_base_url.strip(),
+            model_name=args.openai_model.strip() or args.model_label,
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+        )
+    else:
+        import torch
+        from gemma41.frontier_eval import generate_gemma4_reply
+        from gemma41.full_gemma4_loader import load_split_memory_gemma4_nvfp4
+
+        base_dir = args.base_model_dir or (args.work_root / "base" / "Gemma-4-26B-A4B-NVFP4")
+        bundle = load_split_memory_gemma4_nvfp4(
+            base_dir,
+            device="cuda:0",
+            nvfp4_qat=False,
+            hbm_resident_layers=0,
+            gradient_checkpointing=False,
+        )
         if args.checkpoint_slot is not None:
             bundle.load_full_split_state(args.checkpoint_slot)
-        # Ensure Gemma 4 Vision Tower & multimodal projector sit on cuda:0 for native multimodal PNG evaluation!
         inner_m = getattr(bundle.model, "model", bundle.model)
         for v_attr in ("vision_tower", "embed_vision", "multi_modal_projector"):
             v_mod = getattr(inner_m, v_attr, None)
@@ -390,7 +474,27 @@ def main() -> None:
                 v_mod.to(device=bundle.primary_device, dtype=torch.bfloat16)
         bundle.enable_gpu_nvfp4_eval_cache()
 
+        def gen_fn(
+            prompt: str,
+            *,
+            image: Image.Image | None = None,
+            system_harness: str = "",
+            enable_thinking: bool = True,
+            max_new_tokens: int = 2048,
+        ) -> str:
+            return generate_gemma4_reply(
+                bundle,
+                prompt,
+                image=image,
+                system_harness=system_harness,
+                enable_thinking=enable_thinking,
+                max_new_tokens=max_new_tokens,
+                temperature=args.temperature,
+            )
+
+    try:
         rows: list[dict[str, Any]] = []
+        payload: dict[str, Any] = {}
         for idx, task in enumerate(tasks, start=1):
             tid = str(task["id"])
             if tid in done_by_id:
@@ -399,7 +503,7 @@ def main() -> None:
                 rows.append(row)
                 continue
             row = _evaluate_single_task(
-                bundle,
+                gen_fn,
                 suite,
                 task,
                 max_new_tokens=args.max_new_tokens,
@@ -437,7 +541,7 @@ def main() -> None:
             prog = suite.evaluate_6stage_progression(by_tier)
             payload = {
                 "model_label": args.model_label,
-                "checkpoint_slot": str(args.checkpoint_slot) if args.checkpoint_slot else "base",
+                "checkpoint_slot": args.openai_model or (str(args.checkpoint_slot) if args.checkpoint_slot else "base"),
                 "subset": args.subset,
                 "allow_revision": args.allow_revision,
                 "evaluated": len(rows),
@@ -458,11 +562,13 @@ def main() -> None:
         print("\n=== SUMMARY ===", flush=True)
         print(json.dumps({k: v for k, v in payload.items() if k != "tasks"}, indent=2), flush=True)
     finally:
-        bundle.release_gpu_nvfp4_eval_cache()
-        del bundle
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if bundle is not None:
+            import torch
+            bundle.release_gpu_nvfp4_eval_cache()
+            del bundle
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     sys.stdout.flush()
     sys.stderr.flush()
