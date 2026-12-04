@@ -211,22 +211,16 @@ class CoatQwen4Controller:
                 not t.is_cuda
                 or t.dtype not in (torch.bfloat16, torch.float16)
                 or t.numel() < self.min_elems
-                or t.shape[-1] % self.group_size != 0
                 or t.ndim < 2
             ):
-                self.telemetry.protected_tensors += 1
                 return ("raw", t)
-            q, s = quantize_activation_per_group_fp8(t, group_size=self.group_size)
-            self.telemetry.quantized_tensors += 1
-            self.telemetry.saved_bytes_bf16 += t.numel() * t.element_size()
-            self.telemetry.saved_bytes_fp8 += q.numel() * q.element_size() + s.numel() * s.element_size()
-            return ("fp8", q, s, t.dtype)
+            packed = quantize_activation_per_group_fp8(t, group_size=self.group_size, telemetry=self.telemetry)
+            return ("fp8", packed)
 
-        def _unpack(packed: Any) -> torch.Tensor:
-            if packed[0] == "raw":
-                return packed[1]
-            _, q, s, orig_dtype = packed
-            return dequantize_activation_per_group_fp8(q, s, out_dtype=orig_dtype, group_size=self.group_size)
+        def _unpack(item: Any) -> torch.Tensor:
+            if item[0] == "raw":
+                return item[1]
+            return dequantize_activation_per_group_fp8(*item[1])
 
         with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
             yield
