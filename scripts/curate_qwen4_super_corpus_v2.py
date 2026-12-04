@@ -63,6 +63,22 @@ HELD_OUT_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "humanitys-first-exam",
 )
 
+# Held-out SWE-bench Verified repository prefixes (strictly excluded from SWE-smith trajectories!)
+SWE_BENCH_VERIFIED_REPOS: tuple[str, ...] = (
+    "astropy__astropy",
+    "django__django",
+    "matplotlib__matplotlib",
+    "mwaskom__seaborn",
+    "pallets__flask",
+    "psf__requests",
+    "pydata__xarray",
+    "pylint-dev__pylint",
+    "pytest-dev__pytest",
+    "scikit-learn__scikit-learn",
+    "sphinx-doc__sphinx",
+    "sympy__sympy",
+)
+
 # High-value open (gated=False) Hugging Face dataset streams curated for Qwen4-35B-A3B transformation
 HF_STREAM_SPECS: list[dict[str, Any]] = [
     {
@@ -71,7 +87,15 @@ HF_STREAM_SPECS: list[dict[str, Any]] = [
         "split": "cot",
         "domain": "frontier_math_physics_proofs",
         "target": 2400,
-        "max_chars": 11000,
+        "max_chars": 22000,
+    },
+    {
+        "repo": "zwhe99/DeepMath-103K",
+        "config": None,
+        "split": "train",
+        "domain": "frontier_math_physics_proofs",
+        "target": 2000,
+        "max_chars": 20000,
     },
     {
         "repo": "TIGER-Lab/WebInstruct-verified",
@@ -79,15 +103,23 @@ HF_STREAM_SPECS: list[dict[str, Any]] = [
         "split": "train",
         "domain": "frontier_math_physics_proofs",
         "target": 1800,
-        "max_chars": 9000,
+        "max_chars": 14000,
     },
     {
         "repo": "open-r1/Mixture-of-Thoughts",
         "config": "science",
         "split": "train",
         "domain": "frontier_stem_science_reasoning",
+        "target": 2000,
+        "max_chars": 20000,
+    },
+    {
+        "repo": "open-thoughts/OpenThoughts3-1.2M",
+        "config": None,
+        "split": "train",
+        "domain": "frontier_stem_science_reasoning",
         "target": 1800,
-        "max_chars": 11000,
+        "max_chars": 22000,
     },
     {
         "repo": "nvidia/OpenCodeReasoning",
@@ -95,7 +127,7 @@ HF_STREAM_SPECS: list[dict[str, Any]] = [
         "split": "split_0",
         "domain": "frontier_code_algorithms",
         "target": 2000,
-        "max_chars": 11000,
+        "max_chars": 20000,
     },
     {
         "repo": "KodCode/KodCode-V1-SFT-R1",
@@ -103,15 +135,15 @@ HF_STREAM_SPECS: list[dict[str, Any]] = [
         "split": "train",
         "domain": "frontier_code_algorithms",
         "target": 1800,
-        "max_chars": 10000,
+        "max_chars": 20000,
     },
     {
         "repo": "SWE-bench/SWE-smith-trajectories",
         "config": None,
         "split": "tool",
         "domain": "agentic_swe_tool_trajectories",
-        "target": 1400,
-        "max_chars": 14000,
+        "target": 1200,
+        "max_chars": 48000,
     },
     {
         "repo": "GaTech-EIC/MG-Verilog",
@@ -119,21 +151,29 @@ HF_STREAM_SPECS: list[dict[str, Any]] = [
         "split": "train",
         "domain": "hdl_rtl_systemverilog_open",
         "target": 1500,
-        "max_chars": 9000,
+        "max_chars": 12000,
     },
     {
         "repo": "THUDM/LongAlign-10k",
         "config": None,
         "split": "train",
         "domain": "long_context_multi_doc_synthesis",
-        "target": 900,
-        "max_chars": 28000,
+        "target": 1000,
+        "max_chars": 32000,
     },
 ]
 
 
 def _extract_messages_from_row(row: dict[str, Any], repo: str) -> list[dict[str, str]] | None:
     """Normalize diverse HF dataset schemas into clean `[{'role': 'user'|'assistant', 'content': ...}]`."""
+    # 0. Strict SWE-bench_Verified repo exclusion & resolved=True filter for SWE-smith
+    if "SWE-smith" in repo:
+        if not bool(row.get("resolved", False)):
+            return None
+        iid = str(row.get("instance_id") or "").lower()
+        if any(iid.startswith(rep) for rep in SWE_BENCH_VERIFIED_REPOS):
+            return None
+
     # 1. Native messages / conversations list
     for key in ("messages", "conversations"):
         val = row.get(key)
@@ -167,21 +207,55 @@ def _extract_messages_from_row(row: dict[str, Any], repo: str) -> list[dict[str,
             if len(out) >= 2 and any(m["role"] == "assistant" for m in out) and any(m["role"] == "user" for m in out):
                 return out
 
-    # 2. MG-Verilog schema (`description` dict or str + `code`)
+    # 2. MG-Verilog schema (`description` dict containing Llama [INST] spec+module header + `code` body)
     if "MG-Verilog" in repo and "code" in row:
         desc = row.get("description")
+        raw_desc = ""
         if isinstance(desc, dict):
-            prompt = desc.get("detailed_global_summary") or desc.get("block_summary") or desc.get("high_level_global_summary") or ""
+            raw_desc = str(
+                desc.get("detailed_global_summary")
+                or desc.get("block_summary")
+                or desc.get("high_level_global_summary")
+                or ""
+            )
         else:
-            prompt = str(desc or "")
-        code = str(row.get("code") or "").strip()
-        if len(prompt.strip()) >= 30 and len(code) >= 40 and "module " in code:
+            raw_desc = str(desc or "")
+        # Strip Llama-2 `<s>[INST] <<SYS>>...<</SYS>>` and `[/INST]` wrappers cleanly
+        cleaned = re.sub(r"<s>\s*\[INST\]\s*<<SYS>>.*?<</SYS>>", "", raw_desc, flags=re.DOTALL)
+        cleaned = cleaned.replace("[/INST]", "").strip()
+        code_body = str(row.get("code") or "").strip()
+        if len(cleaned) >= 40 and len(code_body) >= 60 and "endmodule" in code_body:
+            # Extract module header if embedded at tail of `cleaned`
+            m_hdr = re.search(r"(module\s+[A-Za-z_][A-Za-z0-9_]*[\s\S]*?;)\s*$", cleaned)
+            if m_hdr:
+                spec_part = cleaned[: m_hdr.start()].strip()
+                full_rtl = f"{m_hdr.group(1).strip()}\n{code_body}"
+            else:
+                spec_part = cleaned
+                full_rtl = code_body
+            if len(spec_part) >= 30:
+                return [
+                    {"role": "user", "content": f"Implement clean, synthesizable Verilog RTL matching the specification below:\n\n{spec_part}"},
+                    {"role": "assistant", "content": f"```verilog\n{full_rtl}\n```"},
+                ]
+
+    # 3. DeepMath-103K (`question`, `final_answer`, `difficulty >= 4.5`, shortest clean `r1_solution_*`)
+    if "DeepMath" in repo and row.get("question"):
+        diff = float(row.get("difficulty") or 0.0)
+        if diff < 4.5:
+            return None
+        q = str(row["question"]).strip()
+        fa = str(row.get("final_answer") or "").strip()
+        sols = [str(row.get(k) or "").strip() for k in ("r1_solution_1", "r1_solution_2", "r1_solution_3") if row.get(k)]
+        sols = [s for s in sols if 100 <= len(s) <= 18000]
+        if q and fa and sols:
+            best_sol = min(sols, key=len)
             return [
-                {"role": "user", "content": f"Implement clean, synthesizable Verilog RTL for the specification below:\n\n{prompt.strip()}"},
-                {"role": "assistant", "content": f"```verilog\n{code}\n```"},
+                {"role": "user", "content": q},
+                {"role": "assistant", "content": f"<think>\n{best_sol}\n</think>\n\nTherefore, the exact final answer is **`{fa}`**."},
             ]
 
-    # 3. Standard Q/A / Problem-Solution schemas (OpenMathReasoning, OpenCodeReasoning, WebInstruct, KodCode)
+    # 4. Standard Q/A / Problem-Solution schemas (OpenMathReasoning, OpenCodeReasoning, WebInstruct, KodCode)
     p_keys = ("problem", "question", "input", "prompt", "instruction")
     a_keys = ("generated_solution", "solution", "output", "response", "answer", "completion")
     prompt = ""
@@ -220,22 +294,22 @@ def _passes_hygiene_and_zero_contamination(
     if not ok_fw:
         return False, f"firewall:{reason}"
 
-    # Check final assistant turn for robotic slop openers & severe `<think>` repetition loops
+    # Check final assistant turn for robotic slop openers
     last_asst = next((m["content"] for m in reversed(messages) if m["role"] == "assistant"), "")
-    # Strip <think>...</think> before checking visible answer opener for AI slop
     vis = re.sub(r"<think>.*?</think>", "", last_asst, flags=re.DOTALL).strip()
     vis_head = vis[:180].lower()
     if any(slop in vis_head for slop in SLOP_OPENERS_BILINGUAL):
         return False, "slop_opener"
 
-    # Reject traces with pathological repeated 8-grams (self-looping CoT)
-    words = last_asst.split()
-    if len(words) >= 40:
-        # Hash words to ints for fast 8-gram loop detection
-        w_ids = [hash(w) & 0x7FFFFFFF for w in words[:1500]]
-        loop_hits = detect_think_loop_onset_positions(w_ids, ngram_len=8)
-        if len(loop_hits) >= 4:
-            return False, "cot_loop_repetition"
+    # Check for self-looping CoT STRICTLY inside `<think>...</think>` blocks (never falsely flagging SWE code/paths!)
+    think_blocks = re.findall(r"<think>(.*?)</think>", last_asst, flags=re.DOTALL)
+    for tb in think_blocks:
+        words = tb.split()
+        if len(words) >= 60:
+            w_ids = [hash(w) & 0x7FFFFFFF for w in words[:2500]]
+            loop_hits = detect_think_loop_onset_positions(w_ids, ngram_len=8)
+            if len(loop_hits) >= 6:
+                return False, "cot_loop_repetition"
 
     return True, "ok"
 

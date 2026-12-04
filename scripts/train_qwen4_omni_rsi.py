@@ -166,8 +166,18 @@ def main() -> None:
     ap.add_argument("--max-seq-len", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=1.5e-5)
     ap.add_argument("--expert-lr", type=float, default=1.0e-5)
+    ap.add_argument("--warmup-steps", type=int, default=6)
+    ap.add_argument("--save-every", type=int, default=25)
+    ap.add_argument("--extra-distill-jsonl", type=Path, default=None, help="Optional Phase Q4 GUARD RSI verified distill trajectories")
+    ap.add_argument("--extra-distill-ratio", type=float, default=0.60, help="Fraction of microbatches from GUARD RSI distill vs replay")
     ap.add_argument("--seed", type=int, default=41026)
     args = ap.parse_args()
+
+    def _cosine_lr(base_lr: float, step_i: int, total_s: int, warmup_s: int) -> float:
+        if step_i <= warmup_s:
+            return base_lr * float(step_i) / float(max(1, warmup_s))
+        prog = float(step_i - warmup_s) / float(max(1, total_s - warmup_s))
+        return base_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
 
     t0 = time.perf_counter()
     torch.manual_seed(args.seed)
@@ -200,6 +210,7 @@ def main() -> None:
         b.train()
 
     opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64)
+    base_group_lrs = [float(pg["lr"]) for pg in opt.param_groups]
     trainable_params = [p for p in list(bundle.lm.parameters()) + list(ctrl.parameters()) if p.requires_grad]
 
     if args.stage == "stage1":
@@ -220,56 +231,97 @@ def main() -> None:
         rng = random.Random(args.seed)
         rng.shuffle(records_pool)
 
+        extra_pool: list[dict[str, Any]] = []
+        if args.extra_distill_jsonl is not None and args.extra_distill_jsonl.exists():
+            with args.extra_distill_jsonl.open("r", encoding="utf-8") as ef:
+                for ln in ef:
+                    if ln.strip():
+                        extra_pool.append(json.loads(ln))
+            print(f"[Stage1] Loaded {len(extra_pool)} verified GUARD RSI distill trajectories (ratio={args.extra_distill_ratio:.2f})", flush=True)
+
         step_logs: list[dict[str, Any]] = []
         cursor = 0
+        extra_cursor = 0
         total_tokens = 0
         for step in range(1, args.steps + 1):
             st0 = time.perf_counter()
+            cur_lr = _cosine_lr(args.lr, step, args.steps, args.warmup_steps)
+            cur_exp_lr = _cosine_lr(args.expert_lr, step, args.steps, args.warmup_steps)
+            for pg, base_glr in zip(opt.param_groups, base_group_lrs):
+                pg["lr"] = _cosine_lr(base_glr, step, args.steps, args.warmup_steps)
             opt.zero_grad(set_to_none=True)
             bundle.zero_all_expert_grads()
             step_loss_sum = 0.0
+            spec_aux_sum = 0.0
             valid_mbs = 0
             while valid_mbs < args.grad_accum:
-                rec = records_pool[cursor % len(records_pool)]
-                cursor += 1
+                use_extra = bool(extra_pool) and (rng.random() < args.extra_distill_ratio)
+                if use_extra:
+                    rec = extra_pool[extra_cursor % len(extra_pool)]
+                    extra_cursor += 1
+                else:
+                    rec = records_pool[cursor % len(records_pool)]
+                    cursor += 1
                 pair = _tokenize_chat_record(tok, rec, args.max_seq_len)
                 if pair is None:
                     continue
                 ids, labels = pair
                 ids_b = ids.unsqueeze(0).to(bundle.device)
                 lbl_b = labels.unsqueeze(0).to(bundle.device)
-                # Activate SpecLoop-MP strictly on silicon/stem/math/longctx tracks; 0 trigger on casual voice!
+                # Activate SpecLoop-MP strictly on silicon/math/physics/stem/code/hdl/mlir/longctx; 0 trigger on casual voice!
                 dom = str(rec.get("domain", "")).lower()
-                is_mp = any(k in dom for k in ("silicon", "math", "stem", "hdl", "mlir", "long_context", "chip"))
-                mp_mask = torch.full_like(ids_b, fill_value=is_mp, dtype=torch.bool)
-                logits, _ = bundle.forward_logits(
+                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "code"))
+                is_casual_voice = "voice" in dom or "feel" in dom
+                mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_casual_voice), dtype=torch.bool)
+                logits, tel = bundle.forward_logits(
                     ids_b,
                     use_loop64=True,
                     use_checkpoint=True,
                     use_coat=True,
                     force_mp_mask=mp_mask,
                 )
-                loss = F.cross_entropy(
+                ce_loss = F.cross_entropy(
                     logits[:, :-1, :].float().reshape(-1, logits.shape[-1]),
                     lbl_b[:, 1:].reshape(-1),
                     ignore_index=-100,
                 )
-                (loss / args.grad_accum).backward()
-                step_loss_sum += float(loss.item())
+                # Free SpecLoop depth-axis auxiliary self-supervision (delta predictor + MoRD + SpecLoop-MP gates!)
+                aux_loss = ce_loss.new_zeros(())
+                taps = tel.get("taps", {})
+                if "L11" in taps and "L35_p1" in taps and "L35_p2_delta" in taps:
+                    h_e = taps["L11"].detach()
+                    h_p1 = taps["L35_p1"].detach()
+                    true_delta = taps["L35_p2_delta"].detach()
+                    d_pred, s_mord, s_mp = ctrl.speculator(h_e, h_p1)
+                    mse_delta = F.mse_loss(d_pred.float(), true_delta.float())
+                    # High-curvature tokens trigger Pass-2; math/physics/silicon tokens trigger SpecLoop-MP (0 on casual voice!)
+                    curv_target = (true_delta.float().norm(dim=-1) > true_delta.float().norm(dim=-1).median()).float()
+                    mp_target = torch.full_like(s_mp, fill_value=(1.0 if (is_mp and not is_casual_voice) else 0.0))
+                    bce_gates = F.binary_cross_entropy(s_mord.clamp(1e-5, 1.0 - 1e-5), curv_target) + F.binary_cross_entropy(
+                        s_mp.clamp(1e-5, 1.0 - 1e-5), mp_target
+                    )
+                    aux_loss = 0.05 * mse_delta + 0.05 * bce_gates
+                    spec_aux_sum += float(aux_loss.item())
+
+                ((ce_loss + aux_loss) / args.grad_accum).backward()
+                step_loss_sum += float(ce_loss.item())
                 total_tokens += int(ids.numel())
                 valid_mbs += 1
 
             # Project L31(QSA) voice-hub gradients orthogonally away from Gemini-4 conversational subspace!
             proj_stat = voice_proj.project_domain_gradients_(l31_named)
             bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
-            exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
+            exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             opt.step()
 
             mean_loss = step_loss_sum / max(1, valid_mbs)
+            inhibit_vals = [float(ad.inhibit_strength().item()) for ad in ctrl.pass2_routers.values() if hasattr(ad, "inhibit_strength")]
             row = {
                 "step": step,
+                "lr": round(cur_lr, 8),
                 "loss": round(mean_loss, 5),
+                "spec_aux_loss": round(spec_aux_sum / max(1, valid_mbs), 5),
                 "step_s": round(time.perf_counter() - st0, 2),
                 "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
                 "updated_experts": exp_stat["updated_expert_matrices"],
@@ -277,15 +329,20 @@ def main() -> None:
                 "alpha_p2_abs_mean": round(float(ctrl.bridge_pass2.alpha_gate.detach().abs().mean().item()), 6),
                 "alpha_mp_sb8_abs_mean": round(float(ctrl.bridge_mp.alpha_gate.detach().abs().mean().item()), 6),
                 "alpha_mp_sb3_abs_mean": round(float(ctrl.bridge_mp_form.alpha_gate.detach().abs().mean().item()), 6),
+                "asym_inhibit_beta_mean": round(sum(inhibit_vals) / max(1, len(inhibit_vals)), 4),
+                "asym_stream_beta": [round(float(x), 3) for x in ctrl.bridge_pass2.beta_inject.detach().tolist()],
             }
             step_logs.append(row)
             if step == 1 or step % 5 == 0 or step == args.steps:
                 print(
-                    f"[Stage1] step={step}/{args.steps} loss={row['loss']:.4f} vram={row['peak_vram_gb']:.2f}GB "
-                    f"exp_upd={row['updated_experts']} alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, "
-                    f"sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}) ({row['step_s']}s)",
+                    f"[Stage1-Asym64] step={step}/{args.steps} loss={row['loss']:.4f} aux={row['spec_aux_loss']:.4f} "
+                    f"vram={row['peak_vram_gb']:.2f}GB exp={row['updated_experts']} "
+                    f"alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}) "
+                    f"inh={row['asym_inhibit_beta_mean']:.3f} ({row['step_s']}s)",
                     flush=True,
                 )
+            if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
+                bundle.save_surgical_checkpoint(args.save_ckpt, step=step, metadata={"stage": "stage1_mid", "loss": row["loss"]})
 
         ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage1"})
         report = {
