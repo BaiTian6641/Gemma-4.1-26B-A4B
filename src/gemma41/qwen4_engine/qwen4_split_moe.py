@@ -416,21 +416,24 @@ class Qwen4SurgicalMoEBank(nn.Module):
         eff_scale = float(global_clip_scale) * float(grad_scale)
         cdev = compute_device or (self.residency_device if self.residency_device.type == "cuda" else None)
 
-        for (eid, proj), grad in list(self._pending_grads.items()):
-            if eid not in self.active_masters or eid not in self.trainable_specialist_ids:
-                continue
-            m_gate, m_up, m_down = self.active_masters[eid]
-            master = m_gate if proj == "gate" else (m_up if proj == "up" else m_down)
-            scaled_grad = grad * eff_scale if eff_scale != 1.0 else grad
-            opt.step_expert_matrix(
-                key=f"qwen4_L{self.layer_idx}_E{eid}_{proj}",
-                master=master,
-                grad_gpu=scaled_grad,
-                grad_scale=1.0,
-                compute_device=cdev,
-            )
-            touched_eids.add(eid)
-            updated_matrices += 1
+        from contextlib import nullcontext
+        dev_ctx = torch.cuda.device(cdev) if (cdev is not None and cdev.type == "cuda") else nullcontext()
+        with dev_ctx:
+            for (eid, proj), grad in list(self._pending_grads.items()):
+                if eid not in self.active_masters or eid not in self.trainable_specialist_ids:
+                    continue
+                m_gate, m_up, m_down = self.active_masters[eid]
+                master = m_gate if proj == "gate" else (m_up if proj == "up" else m_down)
+                scaled_grad = grad * eff_scale if eff_scale != 1.0 else grad
+                opt.step_expert_matrix(
+                    key=f"qwen4_L{self.layer_idx}_E{eid}_{proj}",
+                    master=master,
+                    grad_gpu=scaled_grad,
+                    grad_scale=1.0,
+                    compute_device=cdev,
+                )
+                touched_eids.add(eid)
+                updated_matrices += 1
 
         self._pending_grads.clear()
 

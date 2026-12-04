@@ -444,7 +444,11 @@ class LoadedQwen4SurgicalBundle:
         updated = 0
         for bank in self.moe_banks:
             updated += bank.apply_accumulated_step(
-                lr=lr, global_clip_scale=clip_scale, grad_scale=grad_scale, compute_device=step_dev
+                lr=lr,
+                global_clip_scale=clip_scale,
+                grad_scale=grad_scale,
+                refresh_packed_cache=False,
+                compute_device=step_dev,
             )
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
 
