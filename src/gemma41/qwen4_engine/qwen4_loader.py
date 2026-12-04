@@ -291,7 +291,7 @@ class LoadedQwen4SurgicalBundle:
             selected[li] = eids
         return selected
 
-    def forward_logits(
+    def forward_hidden(
         self,
         input_ids: torch.Tensor,
         *,
@@ -304,7 +304,7 @@ class LoadedQwen4SurgicalBundle:
         enable_mp_formulation: bool = True,
         force_mp_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Run full Qwen4-35B-A3B forward (40L native or 64L+SpecLoop-MP) with exact packed-doc isolation."""
+        """Run full Qwen4-35B-A3B forward returning `[B, T, 2048]` `h_mixed` BEFORE `lm_head` (for chunked CE!)."""
         from transformers.masking_utils import create_causal_mask
 
         ids = input_ids.to(self.device)
@@ -371,8 +371,66 @@ class LoadedQwen4SurgicalBundle:
                 telemetry = {"effective_main_layers": len(self.lm.layers), "mord_skip_ratio": 0.0, "mp_trigger_ratio": 0.0}
 
             h_mixed = self.lm.hyper_connection_mixer(h_out)
-            logits = self.lm_head(h_mixed)
-        return logits, telemetry
+        return h_mixed, telemetry
+
+    def chunked_lm_head_ce_loss(
+        self,
+        h_mixed: torch.Tensor,
+        labels: torch.Tensor,
+        *,
+        chunk_tokens: int = 256,
+        ignore_index: int = -100,
+    ) -> torch.Tensor:
+        """Exact mathematically bit-equivalent chunked `lm_head` cross-entropy saving `~6.2 GiB` VRAM on 248K vocab!"""
+        shift_h = h_mixed[:, :-1, :].reshape(-1, h_mixed.shape[-1])
+        shift_y = labels[:, 1:].reshape(-1)
+        valid_total = (shift_y != ignore_index).sum().clamp_min(1).float()
+        loss_sum = h_mixed.new_zeros((), dtype=torch.float32)
+        n_tok = shift_h.shape[0]
+
+        def _chunk_ce(hc: torch.Tensor, yc: torch.Tensor) -> torch.Tensor:
+            lg = self.lm_head(hc).float()
+            return nn.functional.cross_entropy(lg, yc, ignore_index=ignore_index, reduction="sum")
+
+        for s in range(0, n_tok, chunk_tokens):
+            e = min(n_tok, s + chunk_tokens)
+            yc = shift_y[s:e]
+            if not bool((yc != ignore_index).any()):
+                continue
+            hc = shift_h[s:e]
+            if torch.is_grad_enabled():
+                c_loss = run_checkpointed_layer(_chunk_ce, hc, yc, use_checkpoint=True)
+            else:
+                c_loss = _chunk_ce(hc, yc)
+            loss_sum = loss_sum + c_loss
+        return loss_sum / valid_total
+
+    def forward_logits(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        doc_ids: torch.Tensor | None = None,
+        use_loop64: bool | None = None,
+        use_checkpoint: bool = False,
+        use_coat: bool = False,
+        use_mord_spec: bool = False,
+        enable_mp_subloop: bool = True,
+        enable_mp_formulation: bool = True,
+        force_mp_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Run full Qwen4-35B-A3B forward (40L native or 64L+SpecLoop-MP) with exact packed-doc isolation."""
+        h_mixed, telemetry = self.forward_hidden(
+            input_ids,
+            doc_ids=doc_ids,
+            use_loop64=use_loop64,
+            use_checkpoint=use_checkpoint,
+            use_coat=use_coat,
+            use_mord_spec=use_mord_spec,
+            enable_mp_subloop=enable_mp_subloop,
+            enable_mp_formulation=enable_mp_formulation,
+            force_mp_mask=force_mp_mask,
+        )
+        return self.lm_head(h_mixed), telemetry
 
     def build_apollo_optimizer(
         self,

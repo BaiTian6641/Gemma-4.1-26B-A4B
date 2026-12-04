@@ -278,18 +278,14 @@ def main() -> None:
                 # hard domain tracks mix 60% AsymLoop-64+SpecLoop-MP & 40% native 40L so BOTH vLLM 40L & AsymLoop-64 peak!
                 run_asym_loop = (not is_casual_voice) and (rng.random() < args.loop64_prob)
                 mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_casual_voice), dtype=torch.bool)
-                logits, tel = bundle.forward_logits(
+                h_mixed, tel = bundle.forward_hidden(
                     ids_b,
                     use_loop64=run_asym_loop,
                     use_checkpoint=True,
                     use_coat=True,
                     force_mp_mask=mp_mask,
                 )
-                ce_loss = F.cross_entropy(
-                    logits[:, :-1, :].float().reshape(-1, logits.shape[-1]),
-                    lbl_b[:, 1:].reshape(-1),
-                    ignore_index=-100,
-                )
+                ce_loss = bundle.chunked_lm_head_ce_loss(h_mixed, lbl_b, chunk_tokens=256)
                 # Free SpecLoop depth-axis auxiliary self-supervision (delta predictor + MoRD + SpecLoop-MP gates!)
                 aux_loss = ce_loss.new_zeros(())
                 taps = tel.get("taps", {})
@@ -312,6 +308,7 @@ def main() -> None:
                 step_loss_sum += float(ce_loss.item())
                 total_tokens += int(ids.numel())
                 valid_mbs += 1
+                del h_mixed, tel, ce_loss, aux_loss
 
             # Project L31(QSA) voice-hub gradients orthogonally away from Gemini-4 conversational subspace!
             proj_stat = voice_proj.project_domain_gradients_(l31_named)
@@ -422,6 +419,7 @@ def main() -> None:
             )
             (total_loss / args.grad_accum).backward()
             loss_sum += float(total_loss.item())
+            del ch_logits, rj_logits, total_loss
 
         bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
         exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)

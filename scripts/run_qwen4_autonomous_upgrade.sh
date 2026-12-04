@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -75,7 +76,7 @@ PYTHONPATH=src .venv-qwen4/bin/python scripts/train_qwen4_omni_rsi.py \
   --preload-core-to-cuda1 \
   --steps 24 \
   --grad-accum 4 \
-  --max-seq-len 1536 \
+  --max-seq-len 1024 \
   --lr 8e-6 \
   --expert-lr 6e-6 \
   "${ORPO_EXTRA_FLAG[@]}"
