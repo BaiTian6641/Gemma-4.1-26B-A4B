@@ -69,7 +69,7 @@ def test_surgical_moe_bank_exact_swiglu_grad_and_zero_frozen_drift() -> None:
     bank.train()
 
     frozen_before = {eid: bank.export_expert_nvfp4(eid).gate_u8.clone() for eid in range(2, n_exp)}
-    spec0_before = bank.active_masters[0][0].dequantize(out_dtype=torch.float32).clone()
+    spec0_before = bank.active_masters[0][0].dequantize(dtype=torch.float32).clone()
 
     x = torch.randn(6, d, dtype=torch.float32, requires_grad=True)
     top_k_idx = torch.tensor([[0, 2], [1, 3], [0, 4], [5, 2], [1, 6], [0, 7]], dtype=torch.long)
@@ -84,7 +84,7 @@ def test_surgical_moe_bank_exact_swiglu_grad_and_zero_frozen_drift() -> None:
             eid = int(top_k_idx[t, k].item())
             if eid in bank.active_masters:
                 mg, mu, md = bank.active_masters[eid]
-                gw, uw, dw = mg.dequantize(out_dtype=torch.float32), mu.dequantize(out_dtype=torch.float32), md.dequantize(out_dtype=torch.float32)
+                gw, uw, dw = mg.dequantize(dtype=torch.float32), mu.dequantize(dtype=torch.float32), md.dequantize(dtype=torch.float32)
             else:
                 p = bank.get_packed_expert(eid)
                 from gemma41.nvfp4_qat import unpack_modelopt_nvfp4_weight
@@ -104,13 +104,13 @@ def test_surgical_moe_bank_exact_swiglu_grad_and_zero_frozen_drift() -> None:
     assert torch.allclose(top_k_w.grad, w_ref.grad, atol=1e-4, rtol=1e-4), f"d_topk_w diff: {(top_k_w.grad - w_ref.grad).abs().max().item()}"
 
     # Deferred grad-accum guarantee: ZERO weight mutation before apply_accumulated_step!
-    assert torch.equal(bank.active_masters[0][0].dequantize(out_dtype=torch.float32), spec0_before)
+    assert torch.equal(bank.active_masters[0][0].dequantize(dtype=torch.float32), spec0_before)
     assert bank.pending_grad_sq_norm() > 0.0
 
     # Apply APOLLO step -> ONLY hit trainable specialists [0, 1] update; frozen [2..7] have 0 byte drift!
     updated = bank.apply_accumulated_step(lr=1e-2)
     assert updated == 6  # 2 specialists x 3 matrices
-    assert not torch.equal(bank.active_masters[0][0].dequantize(out_dtype=torch.float32), spec0_before)
+    assert not torch.equal(bank.active_masters[0][0].dequantize(dtype=torch.float32), spec0_before)
     for eid in range(2, n_exp):
         assert torch.equal(bank.export_expert_nvfp4(eid).gate_u8, frozen_before[eid]), f"Frozen expert {eid} drifted!"
 

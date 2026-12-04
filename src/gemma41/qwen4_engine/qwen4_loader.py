@@ -442,9 +442,9 @@ class LoadedQwen4SurgicalBundle:
             layer_spec: dict[int, dict[str, Any]] = {}
             for eid, (mg, mu, md) in bank.active_masters.items():
                 layer_spec[eid] = {
-                    "gate": (mg.fp8_data.cpu(), mg.block_scales.cpu()),
-                    "up": (mu.fp8_data.cpu(), mu.block_scales.cpu()),
-                    "down": (md.fp8_data.cpu(), md.block_scales.cpu()),
+                    "gate": (mg.q_fp8.cpu(), mg.scale_f32.cpu(), mg.input_scale_f32.cpu()),
+                    "up": (mu.q_fp8.cpu(), mu.scale_f32.cpu(), mu.input_scale_f32.cpu()),
+                    "down": (md.q_fp8.cpu(), md.scale_f32.cpu(), md.input_scale_f32.cpu()),
                 }
             specialist_payload[f"L{li}"] = layer_spec
         torch.save(specialist_payload, slot_dir / "specialist_fp8_masters.pt")

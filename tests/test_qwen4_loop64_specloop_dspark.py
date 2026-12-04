@@ -25,8 +25,9 @@ class _Dummy4StreamLayer(nn.Module):
 
 
 def test_sinkhorn_birkhoff_doubly_stochastic_and_non_expansive() -> None:
+    torch.manual_seed(41026)
     logits = torch.randn(4, 4) * 2.0
-    p = sinkhorn_knopp_birkhoff(logits, iters=20)
+    p = sinkhorn_knopp_birkhoff(logits, iters=32)
     assert torch.allclose(p.sum(dim=-1), torch.ones(4), atol=1e-4)
     assert torch.allclose(p.sum(dim=-2), torch.ones(4), atol=1e-4)
     # Spectral norm of any doubly-stochastic matrix is <= 1

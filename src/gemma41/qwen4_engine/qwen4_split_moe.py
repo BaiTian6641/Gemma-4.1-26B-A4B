@@ -88,9 +88,9 @@ def _dequant_expert_triple(
     """Fetch `(W_gate [H, D], W_up [H, D], W_down [D, H])` on `compute_device` for expert `eid`."""
     if eid in bank.active_masters:
         m_gate, m_up, m_down = bank.active_masters[eid]
-        gw = m_gate.dequantize(device=compute_device, out_dtype=out_dtype)
-        uw = m_up.dequantize(device=compute_device, out_dtype=out_dtype)
-        dw = m_down.dequantize(device=compute_device, out_dtype=out_dtype)
+        gw = m_gate.dequantize(device=compute_device, dtype=out_dtype)
+        uw = m_up.dequantize(device=compute_device, dtype=out_dtype)
+        dw = m_down.dequantize(device=compute_device, dtype=out_dtype)
         if apply_ste:
             gw = nvfp4_fake_quant_ste(gw, enabled=True)
             uw = nvfp4_fake_quant_ste(uw, enabled=True)
@@ -277,9 +277,10 @@ class Qwen4SurgicalMoEBank(nn.Module):
         for eid in sorted(self.trainable_specialist_ids):
             if eid not in self.active_masters:
                 p = self.get_packed_expert(eid)
-                m_gate = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.gate_u8.cpu(), p.gate_s.cpu(), p.gate_s2.cpu())
-                m_up = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.up_u8.cpu(), p.up_s.cpu(), p.up_s2.cpu())
-                m_down = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.down_u8.cpu(), p.down_s.cpu(), p.down_s2.cpu())
+                ins = torch.tensor(1.0, dtype=torch.float32)
+                m_gate = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.gate_u8.cpu(), p.gate_s.cpu(), p.gate_s2.cpu(), ins)
+                m_up = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.up_u8.cpu(), p.up_s.cpu(), p.up_s2.cpu(), ins)
+                m_down = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.down_u8.cpu(), p.down_s.cpu(), p.down_s2.cpu(), ins)
                 self.active_masters[eid] = (m_gate, m_up, m_down)
                 promoted += 1
         return promoted
@@ -357,13 +358,13 @@ class Qwen4SurgicalMoEBank(nn.Module):
         if refresh_packed_cache:
             for eid in touched_eids:
                 m_gate, m_up, m_down = self.active_masters[eid]
-                gu8, gs, gs2 = m_gate.export_modelopt_nvfp4()
-                uu8, us, us2 = m_up.export_modelopt_nvfp4()
-                du8, ds, ds2 = m_down.export_modelopt_nvfp4()
+                gd = m_gate.export_modelopt_nvfp4()
+                ud = m_up.export_modelopt_nvfp4()
+                dd = m_down.export_modelopt_nvfp4()
                 self.packed_experts[eid] = PackedNVFP4Expert(
-                    gate_u8=gu8, gate_s=gs, gate_s2=gs2,
-                    up_u8=uu8, up_s=us, up_s2=us2,
-                    down_u8=du8, down_s=ds, down_s2=ds2,
+                    gate_u8=gd["weight"], gate_s=gd["weight_scale"], gate_s2=gd["weight_scale_2"],
+                    up_u8=ud["weight"], up_s=ud["weight_scale"], up_s2=ud["weight_scale_2"],
+                    down_u8=dd["weight"], down_s=dd["weight_scale"], down_s2=dd["weight_scale_2"],
                 ).to(self.residency_device)
         return updated_matrices
 
@@ -372,13 +373,13 @@ class Qwen4SurgicalMoEBank(nn.Module):
         eid_i = int(eid)
         if eid_i in self.active_masters:
             m_gate, m_up, m_down = self.active_masters[eid_i]
-            gu8, gs, gs2 = m_gate.export_modelopt_nvfp4()
-            uu8, us, us2 = m_up.export_modelopt_nvfp4()
-            du8, ds, ds2 = m_down.export_modelopt_nvfp4()
+            gd = m_gate.export_modelopt_nvfp4()
+            ud = m_up.export_modelopt_nvfp4()
+            dd = m_down.export_modelopt_nvfp4()
             return PackedNVFP4Expert(
-                gate_u8=gu8.cpu(), gate_s=gs.cpu(), gate_s2=gs2.cpu(),
-                up_u8=uu8.cpu(), up_s=us.cpu(), up_s2=us2.cpu(),
-                down_u8=du8.cpu(), down_s=ds.cpu(), down_s2=ds2.cpu(),
+                gate_u8=gd["weight"].cpu(), gate_s=gd["weight_scale"].cpu(), gate_s2=gd["weight_scale_2"].cpu(),
+                up_u8=ud["weight"].cpu(), up_s=ud["weight_scale"].cpu(), up_s2=ud["weight_scale_2"].cpu(),
+                down_u8=dd["weight"].cpu(), down_s=dd["weight_scale"].cpu(), down_s2=dd["weight_scale_2"].cpu(),
             )
         return self.get_packed_expert(eid_i).to("cpu")
 
