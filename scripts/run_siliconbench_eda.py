@@ -40,8 +40,8 @@ def _resolve_hf_token() -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="SiliconBench-EDA v1.1 4-Tier Benchmark CLI")
-    ap.add_argument("--subset", type=str, default="all", choices=["all", "foundation", "advanced", "long_horizon", "epic"])
+    ap = argparse.ArgumentParser(description="SiliconBench-Omni v2.0 6-Stage Benchmark CLI")
+    ap.add_argument("--subset", type=str, default="all", choices=["all", "from_nothing", "foundation", "advanced", "long_horizon", "epic", "omni"])
     ap.add_argument("--list", action="store_true", help="List all tasks grouped by tier")
     ap.add_argument("--verify-golden", action="store_true", help="Run live Verilator+Yosys+Physics self-audit on Starter & Golden")
     ap.add_argument("--export-hf", type=Path, default=None, help="Export HuggingFace dataset splits + README to directory")
@@ -91,7 +91,7 @@ def main() -> None:
             repo_id=args.upload_hf,
             repo_type="dataset",
             folder_path=str(args.export_hf),
-            commit_message="Publish SiliconBench-EDA v1.1 (68 execution-verified 4-tier tasks incl. 14 L4_epic tapeout nightmares & ECE 551 exponential PPA)",
+            commit_message="Publish SiliconBench-Omni v2.0 (80 execution-verified 6-stage tasks incl. L0_from_nothing, Multimodal+MCP Custom Gate GDSII/DRC/LVS/PEX, Write-as-You-Go Compaction & 7-Axis Radar)",
         )
         print(f"Uploaded PUBLIC HuggingFace dataset: https://huggingface.co/datasets/{args.upload_hf}")
 

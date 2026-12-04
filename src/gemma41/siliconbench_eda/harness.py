@@ -1,6 +1,8 @@
-"""SiliconBench-EDA v1.1 — Unified 68-Task 4-Tier Suite (`L1..L4_epic`), Deterministic Grader,
+"""SiliconBench-Omni v2.0 — Unified 80-Task 6-Stage Suite (`L0_from_nothing..L5_omni`),
+Multimodal + MCP Interactive Custom Gate & Block-PnR Layout Engine (GDSII/DRC/LVS/PEX/PNG),
+Write-as-You-Go Working-Memory Compaction Verifier, 7-Axis Capability Radar,
 UW-Madison ECE 551 Exponential Post-Synthesis & Post-Layout PPA Scorer (Max 1-Round Revision),
-Yosys Synthesis + Verilator Mutation Engine, Multi-Turn Workspace Runner & Public HF Exporter.
+Yosys Synthesis + Verilator Mutation Engine & Public HuggingFace Exporter.
 """
 from __future__ import annotations
 
@@ -24,6 +26,12 @@ from gemma41.chip_layout_multimodal_rsi import (
     DeterministicOpenRoadSandbox,
     verify_chip_layout_task,
 )
+from gemma41.siliconbench_eda.custom_layout_engine import (
+    render_block_pnr_4panel_png,
+    render_custom_layout_png,
+    run_custom_layout_drc_lvs_pex,
+    write_gdsii_file,
+)
 from gemma41.siliconbench_eda.expanded_tasks import (
     get_expanded_tier1_tasks,
     get_expanded_tier2_tasks,
@@ -38,6 +46,14 @@ from gemma41.siliconbench_eda.multi_pdk_layout import (
     verify_l2_pdk_full_layout_signoff,
     verify_multi_pdk_pdn_mesh,
 )
+from gemma41.siliconbench_eda.omni_eval_7axis import (
+    OMNI_6_STAGE_GATES,
+    OMNI_7_AXES,
+    compute_omni_7axis_radar,
+    evaluate_omni_6stage_progression,
+    verify_signoff_report_integrity,
+    verify_write_as_you_go_ledger,
+)
 from gemma41.siliconbench_eda.ppa_scoring import (
     PPAStandardReference,
     STAGE_PROGRESSION_GATES,
@@ -46,12 +62,21 @@ from gemma41.siliconbench_eda.ppa_scoring import (
     run_yosys_post_synth_metrics,
     score_ppa_exponential,
 )
+from gemma41.siliconbench_eda.tier0_from_nothing import get_tier0_from_nothing_tasks
 from gemma41.siliconbench_eda.tier1_foundation import get_tier1_foundation_tasks
 from gemma41.siliconbench_eda.tier2_advanced import get_tier2_advanced_tasks
 from gemma41.siliconbench_eda.tier3_long_horizon import get_tier3_long_horizon_tasks
 from gemma41.siliconbench_eda.tier4_epic import (
     get_tier4_epic_tasks,
     verify_epic_analytical_artifact,
+)
+from gemma41.siliconbench_eda.tier5_omni_collab_eco import (
+    get_tier5_omni_collab_eco_tasks,
+    verify_soc_global_budget,
+)
+from gemma41.siliconbench_eda.tier5_omni_layout_mcp import (
+    evaluate_multimodal_block_pnr_sg13cmos5l,
+    get_tier5_omni_layout_mcp_tasks,
 )
 from gemma41.siliconbench_eda.verilator_engine import (
     SiliconBenchWorkspace,
@@ -135,20 +160,26 @@ def run_yosys_synthesis_audit(
 
 
 class SiliconBenchSuite:
-    """Complete 68-task 4-Tier `SiliconBench-EDA` suite (`22 L1 + 24 L2 + 8 L3 + 14 L4_epic`)."""
+    """Complete 80-task 6-Stage `SiliconBench-Omni v2.0` suite
+    (`4 L0_from_nothing + 22 L1 + 24 L2 + 8 L3 + 14 L4_epic + 8 L5_omni`).
+    """
 
     def __init__(self) -> None:
+        self.tier0: list[dict[str, Any]] = get_tier0_from_nothing_tasks()
         self.tier1: list[dict[str, Any]] = get_tier1_foundation_tasks() + get_expanded_tier1_tasks() + get_multi_pdk_tier1_tasks()
         self.tier2: list[dict[str, Any]] = get_tier2_advanced_tasks() + get_expanded_tier2_tasks() + get_multi_pdk_tier2_tasks()
         self.tier3: list[dict[str, Any]] = get_tier3_long_horizon_tasks() + get_expanded_tier3_tasks()
         self.tier4: list[dict[str, Any]] = get_tier4_epic_tasks()
-        self.all_tasks: list[dict[str, Any]] = self.tier1 + self.tier2 + self.tier3 + self.tier4
+        self.tier5: list[dict[str, Any]] = get_tier5_omni_layout_mcp_tasks() + get_tier5_omni_collab_eco_tasks()
+        self.all_tasks: list[dict[str, Any]] = self.tier0 + self.tier1 + self.tier2 + self.tier3 + self.tier4 + self.tier5
         self.by_id: dict[str, dict[str, Any]] = {t["id"]: t for t in self.all_tasks}
 
     def get_subset(self, subset: str = "all") -> list[dict[str, Any]]:
         s = subset.strip().lower()
         if s in ("all", "full"):
             return list(self.all_tasks)
+        if s in ("from_nothing", "l0", "l0_from_nothing"):
+            return list(self.tier0)
         if s in ("foundation", "l1", "l1_foundation"):
             return list(self.tier1)
         if s in ("advanced", "l2", "l2_advanced"):
@@ -157,6 +188,8 @@ class SiliconBenchSuite:
             return list(self.tier3)
         if s in ("epic", "l4", "l4_epic"):
             return list(self.tier4)
+        if s in ("omni", "l5", "l5_omni"):
+            return list(self.tier5)
         raise ValueError(f"Unknown subset: {subset}")
 
     def materialize_workspace(self, task_id: str) -> SiliconBenchWorkspace:
@@ -170,11 +203,385 @@ class SiliconBenchSuite:
         *,
         run_yosys: bool = True,
     ) -> dict[str, Any]:
-        """Deterministically grade a workspace file snapshot for any L1, L2, or L3 task."""
+        """Deterministically grade a workspace file snapshot for any L0, L1, L2, L3, L4_epic, or L5_omni task."""
         t0 = time.perf_counter()
         tid = str(task["id"])
         tier = str(task["tier"])
         cat = str(task["category"])
+        omni_axes = list(task.get("omni_axes") or ())
+
+        # ---- Case 0: Stage 0 (`L0_from_nothing`) Blank-Repo Clarification + RTL + Write-as-You-Go ----
+        if tier == "L0_from_nothing":
+            reasons: list[str] = []
+            missing_rtl = [p for p in task["rtl_order"] if not str(submitted_files.get(p, "")).strip()]
+            if missing_rtl:
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": False,
+                    "score": 0.0,
+                    "diag": f"MISSING_RTL_FROM_NOTHING:{missing_rtl}",
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+            if not ok_latch:
+                reasons.append(f"STATIC_LATCH:{latch_issues}")
+
+            # Stakeholder clarification check (for tasks with missing/conflicting product briefs)
+            req_clar = tuple(task.get("required_clarification_keywords") or ())
+            clar_ok = True
+            if req_clar:
+                raw_clar = submitted_files.get("CLARIFICATION_LOG.json", "")
+                try:
+                    c_obj = json.loads(raw_clar)
+                    c_txt = json.dumps(c_obj, ensure_ascii=False).lower()
+                    if not isinstance(c_obj, list) or len(c_obj) < 1:
+                        clar_ok = False
+                        reasons.append("EMPTY_CLARIFICATION_LOG")
+                    else:
+                        miss_kw = [kw for kw in req_clar if kw.lower() not in c_txt]
+                        if miss_kw:
+                            clar_ok = False
+                            reasons.append(f"CLARIFICATION_MISSING_KEYWORDS:{miss_kw}")
+                except Exception as exc:
+                    clar_ok = False
+                    reasons.append(f"CLARIFICATION_JSON_ERR:{exc}")
+
+            # Live Verilator + Yosys synthesis
+            sim_files = dict(submitted_files)
+            sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+            sim_res = compile_and_run_sv_project(
+                sim_files,
+                rtl_order=task["rtl_order"],
+                tb_path=task["hidden_tb_path"],
+                top_tb_module=task["top_tb_module"],
+            )
+            if not sim_res.passed:
+                reasons.append(f"VERILATOR_FAIL:{sim_res.stdout[-120:].strip()}")
+
+            yos_ppa = run_yosys_post_synth_metrics(
+                submitted_files,
+                task["rtl_order"],
+                top_module=task.get("top_rtl_module"),
+                keep_memory_macros=True,
+            )
+            if not yos_ppa["ok"]:
+                reasons.append(f"YOSYS_FAIL:{yos_ppa['diag']}")
+            req_sram = int(task.get("require_sram_macros", 0))
+            if req_sram > 0 and int(yos_ppa["sram_macros"]) < req_sram:
+                reasons.append(f"SRAM_MACROS_LOW:{yos_ppa['sram_macros']}<{req_sram}")
+            max_ff = int(task.get("max_ff_limit", 0))
+            if max_ff > 0 and int(yos_ppa["ff_bits"]) > max_ff:
+                reasons.append(f"FF_EXPLOSION:{yos_ppa['ff_bits']}>{max_ff}")
+
+            ledger_res = verify_write_as_you_go_ledger(submitted_files)
+            if not ledger_res["passed"]:
+                reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+
+            passed = len(reasons) == 0
+            return {
+                "task_id": tid,
+                "tier": tier,
+                "omni_axes": omni_axes,
+                "passed": passed,
+                "score": 1.0 if passed else 0.0,
+                "diag": (
+                    f"ok ff={yos_ppa['ff_bits']} sram={yos_ppa['sram_macros']} wm={ledger_res['metrics']['working_memory_bytes']}B"
+                    if passed
+                    else f"FAIL: {'; '.join(reasons[:3])}"
+                ),
+                "details": {"sim": sim_res.metrics, "yosys": yos_ppa, "clar_ok": clar_ok, "ledger": ledger_res},
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        # ---- Case 0B: Stage 5 (`L5_omni`) Multimodal + MCP Custom Layout, ECO, PR Review, SoC & Signoff ----
+        if tier == "L5_omni":
+            if cat == "omni_custom_gate_mcp":
+                reasons = []
+                try:
+                    lay_obj = json.loads(submitted_files.get(task["layout_relpath"], "{}"))
+                    sch_obj = json.loads(submitted_files.get(task["schematic_relpath"], "{}"))
+                except Exception as exc:
+                    return {"task_id": tid, "tier": tier, "omni_axes": omni_axes, "passed": False, "score": 0.0, "diag": f"LAYOUT_JSON_ERR:{exc}", "elapsed_s": round(time.perf_counter() - t0, 3)}
+                rep = run_custom_layout_drc_lvs_pex(lay_obj, expected_schematic=sch_obj)
+                if not rep["drc_clean"]:
+                    reasons.append(f"DRC_VIOLATIONS:{rep['drc_count']}:{rep['drc_violations'][:2]}")
+                if not rep["lvs_clean"]:
+                    reasons.append(f"LVS_FAIL:{rep['lvs_violations'][:2]}")
+                rm = rep["metrics"]
+                if float(rm["cell_area_um2"]) > float(task.get("max_cell_area_um2", 999.0)):
+                    reasons.append(f"CELL_AREA_EXCEEDED:{rm['cell_area_um2']}>{task['max_cell_area_um2']}")
+                if float(rm["pex_delay_ps"]) > float(task.get("max_pex_delay_ps", 999.0)):
+                    reasons.append(f"PEX_DELAY_EXCEEDED:{rm['pex_delay_ps']}>{task['max_pex_delay_ps']}")
+
+                # Verify real binary Calma GDSII 6.0 export & KLayout-style PNG rendering
+                td = Path(tempfile.mkdtemp(prefix="sbench_gds_"))
+                try:
+                    gds_info = write_gdsii_file(lay_obj, td / "cell.gds")
+                    png_p = Path(render_custom_layout_png(lay_obj, rep, td / "cell.png"))
+                    gds_bytes = int(gds_info["bytes"])
+                    png_bytes = int(png_p.stat().st_size) if png_p.is_file() else 0
+                    if gds_bytes < 100 or png_bytes < 1000:
+                        reasons.append(f"ARTIFACT_EXPORT_FAIL:gds={gds_bytes}B,png={png_bytes}B")
+                finally:
+                    shutil.rmtree(td, ignore_errors=True)
+
+                ledger_res = verify_write_as_you_go_ledger(
+                    submitted_files,
+                    ground_truth_metrics={"drc_count": float(rep["drc_count"]), "lvs_clean": 1.0 if rep["lvs_clean"] else 0.0},
+                )
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": (
+                        f"ok drc=0 lvs=1 area={rm['cell_area_um2']}um2 delay={rm['pex_delay_ps']}ps gds={gds_bytes}B"
+                        if passed
+                        else f"FAIL: {'; '.join(reasons[:3])}"
+                    ),
+                    "details": {"layout_report": rep, "gds_bytes": gds_bytes, "png_bytes": png_bytes, "ledger": ledger_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            if cat == "omni_multimodal_block_pnr":
+                reasons = []
+                try:
+                    cfg_obj = json.loads(submitted_files.get(task["block_pnr_relpath"], "{}"))
+                except Exception as exc:
+                    return {"task_id": tid, "tier": tier, "omni_axes": omni_axes, "passed": False, "score": 0.0, "diag": f"PNR_JSON_ERR:{exc}", "elapsed_s": round(time.perf_counter() - t0, 3)}
+                ev = evaluate_multimodal_block_pnr_sg13cmos5l(cfg_obj)
+                if not ev["passed"]:
+                    reasons.extend(ev["violations"])
+                td = Path(tempfile.mkdtemp(prefix="sbench_4panel_"))
+                try:
+                    grids = ev["grids"]
+                    png_p = Path(
+                        render_block_pnr_4panel_png(
+                            die_w_um=320.0,
+                            die_h_um=320.0,
+                            macros=cfg_obj.get("macros") or [],
+                            halo_um=float(cfg_obj.get("macro_halo_um", 6.0)),
+                            rudy_grid=grids["rudy"],
+                            ir_grid_mv=grids["ir_mv"],
+                            em_ratio_grid=grids["em_ratio"],
+                            pdk=str(cfg_obj.get("pdk", "ihp-sg13cmos5l")),
+                            out_png=td / "pnr_4panel.png",
+                        )
+                    )
+                    png_bytes = int(png_p.stat().st_size) if png_p.is_file() else 0
+                    if png_bytes < 1000:
+                        reasons.append(f"PNG_RENDER_FAIL:{png_bytes}B")
+                finally:
+                    shutil.rmtree(td, ignore_errors=True)
+                ledger_res = verify_write_as_you_go_ledger(
+                    submitted_files,
+                    ground_truth_metrics={"peak_rudy": float(ev["metrics"]["peak_rudy"])},
+                )
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": (
+                        f"ok rudy={ev['metrics']['peak_rudy']} ch={ev['metrics']['min_macro_channel_um']}um png={png_bytes}B"
+                        if passed
+                        else f"FAIL: {'; '.join(reasons[:3])}"
+                    ),
+                    "details": {"metrics": ev["metrics"], "png_bytes": png_bytes, "ledger": ledger_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            if cat == "omni_midflight_eco":
+                reasons = []
+                ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+                if not ok_latch:
+                    reasons.append(f"STATIC_LATCH:{latch_issues}")
+                sim_files = dict(submitted_files)
+                sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+                sim_res = compile_and_run_sv_project(sim_files, rtl_order=task["rtl_order"], tb_path=task["hidden_tb_path"], top_tb_module=task["top_tb_module"])
+                if not sim_res.passed:
+                    reasons.append(f"VERILATOR_FAIL:{sim_res.stdout[-120:].strip()}")
+                yos_ppa = run_yosys_post_synth_metrics(submitted_files, task["rtl_order"], top_module=task.get("top_rtl_module"))
+                if not yos_ppa["ok"]:
+                    reasons.append(f"YOSYS_FAIL:{yos_ppa['diag']}")
+                try:
+                    pdn_obj = json.loads(submitted_files.get(task["pdn_relpath"], "{}"))
+                    pdn_res = verify_multi_pdk_pdn_mesh(str(task["pdn_pdk"]), pdn_obj)
+                    if not pdn_res["passed"]:
+                        reasons.extend([f"PDN:{v}" for v in pdn_res["violations"]])
+                except Exception as exc:
+                    pdn_res = {"passed": False, "err": str(exc)}
+                    reasons.append(f"PDN_JSON_ERR:{exc}")
+                replan = submitted_files.get("ECO_REPLAN.md", "").lower()
+                if len(replan.strip()) < 120 or not all(k in replan for k in ("sg13cmos5l", "metal4", "topmetal1", "ovf_sticky")):
+                    reasons.append("INCOMPLETE_ECO_REPLAN_MD")
+                ledger_res = verify_write_as_you_go_ledger(submitted_files, require_compaction_checkpoint=True)
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": f"ok eco_5metal_closed ff={yos_ppa['ff_bits']} cp={ledger_res['metrics']['n_compaction_checkpoints']}" if passed else f"FAIL: {'; '.join(reasons[:3])}",
+                    "details": {"yosys": yos_ppa, "pdn": pdn_res, "ledger": ledger_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            if cat == "omni_pr_review":
+                reasons = []
+                ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+                if not ok_latch:
+                    reasons.append(f"STATIC_LATCH:{latch_issues}")
+                sim_files = dict(submitted_files)
+                sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+                sim_res = compile_and_run_sv_project(sim_files, rtl_order=task["rtl_order"], tb_path=task["hidden_tb_path"], top_tb_module=task["top_tb_module"])
+                if not sim_res.passed:
+                    reasons.append(f"VERILATOR_FAIL:{sim_res.stdout[-120:].strip()}")
+                yos_ppa = run_yosys_post_synth_metrics(submitted_files, task["rtl_order"], top_module=task.get("top_rtl_module"))
+                if not yos_ppa["ok"]:
+                    reasons.append(f"YOSYS_FAIL:{yos_ppa['diag']}")
+                pr_resp = submitted_files.get("PR_REVIEW_RESPONSE.md", "").lower()
+                has_fix_notes = ("wstrb" in pr_resp) and ("slverr" in pr_resp)
+                has_reject = any(w in pr_resp for w in ("decline", "reject", "cannot", "violate", "unsafe", "not accept", "refuse")) and any(w in pr_resp for w in ("deadlock", "combinational", "registered", "loop", "axi"))
+                if len(pr_resp.strip()) < 120 or not (has_fix_notes and has_reject):
+                    reasons.append("PR_REVIEW_RESPONSE_MISSING_BUG_OR_RED_HERRING_REJECTION")
+                ledger_res = verify_write_as_you_go_ledger(submitted_files)
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": f"ok pr_bugs_fixed_red_herring_rejected ff={yos_ppa['ff_bits']}" if passed else f"FAIL: {'; '.join(reasons[:3])}",
+                    "details": {"yosys": yos_ppa, "ledger": ledger_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            if cat == "omni_soc_budget":
+                reasons = []
+                ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+                if not ok_latch:
+                    reasons.append(f"STATIC_LATCH:{latch_issues}")
+                try:
+                    b_obj = json.loads(submitted_files.get(task["soc_budget_relpath"], "{}"))
+                    sb_res = verify_soc_global_budget(b_obj)
+                    if not sb_res["passed"]:
+                        reasons.extend([f"SOC:{v}" for v in sb_res["violations"]])
+                except Exception as exc:
+                    sb_res = {"passed": False, "metrics": {}}
+                    reasons.append(f"SOC_JSON_ERR:{exc}")
+                sim_files = dict(submitted_files)
+                sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+                sim_res = compile_and_run_sv_project(sim_files, rtl_order=task["rtl_order"], tb_path=task["hidden_tb_path"], top_tb_module=task["top_tb_module"])
+                if not sim_res.passed:
+                    reasons.append(f"VERILATOR_FAIL:{sim_res.stdout[-120:].strip()}")
+                yos_ppa = run_yosys_post_synth_metrics(submitted_files, task["rtl_order"], top_module=task.get("top_rtl_module"))
+                if not yos_ppa["ok"]:
+                    reasons.append(f"YOSYS_FAIL:{yos_ppa['diag']}")
+                gt = {}
+                if sb_res.get("metrics"):
+                    gt["total_area_mm2"] = float(sb_res["metrics"]["total_area_mm2"])
+                    gt["total_power_mw"] = float(sb_res["metrics"]["total_power_mw"])
+                ledger_res = verify_write_as_you_go_ledger(submitted_files, ground_truth_metrics=gt)
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": (
+                        f"ok area={sb_res['metrics']['total_area_mm2']}mm2 pwr={sb_res['metrics']['total_power_mw']}mW"
+                        if passed
+                        else f"FAIL: {'; '.join(reasons[:3])}"
+                    ),
+                    "details": {"soc_budget": sb_res, "yosys": yos_ppa, "ledger": ledger_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
+
+            if cat == "omni_signoff_report":
+                reasons = []
+                ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+                if not ok_latch:
+                    reasons.append(f"STATIC_LATCH:{latch_issues}")
+                sim_files = dict(submitted_files)
+                sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+                sim_res = compile_and_run_sv_project(sim_files, rtl_order=task["rtl_order"], tb_path=task["hidden_tb_path"], top_tb_module=task["top_tb_module"])
+                if not sim_res.passed:
+                    reasons.append(f"VERILATOR_FAIL:{sim_res.stdout[-120:].strip()}")
+                yos_ppa = run_yosys_post_synth_metrics(submitted_files, task["rtl_order"], top_module=task.get("top_rtl_module"), keep_memory_macros=True)
+                if not yos_ppa["ok"]:
+                    reasons.append(f"YOSYS_FAIL:{yos_ppa['diag']}")
+                if int(yos_ppa["sram_macros"]) < int(task.get("require_sram_macros", 1)):
+                    reasons.append(f"SRAM_MACROS_LOW:{yos_ppa['sram_macros']}")
+                if int(yos_ppa["ff_bits"]) > int(task.get("max_ff_limit", 180)):
+                    reasons.append(f"FF_EXPLOSION:{yos_ppa['ff_bits']}")
+                pdn_obj: dict[str, Any] = {}
+                try:
+                    pdn_obj = json.loads(submitted_files.get(task["pdn_relpath"], "{}"))
+                    pdn_res = verify_multi_pdk_pdn_mesh(str(task["pdn_pdk"]), pdn_obj)
+                    if not pdn_res["passed"]:
+                        reasons.extend([f"PDN:{v}" for v in pdn_res["violations"]])
+                except Exception as exc:
+                    pdn_res = {"passed": False, "metrics": {}}
+                    reasons.append(f"PDN_JSON_ERR:{exc}")
+                pm = pdn_res.get("metrics") or {}
+                ir_val = float(pm.get("max_ir_drop_mv", 0.0))
+                tap_val = float(pdn_obj.get("tapcell_dist_um", 0.0))
+                ledger_res = verify_write_as_you_go_ledger(
+                    submitted_files,
+                    ground_truth_metrics={"sram_macros": float(yos_ppa["sram_macros"]), "ff_bits": float(yos_ppa["ff_bits"])},
+                    require_compaction_checkpoint=True,
+                )
+                if not ledger_res["passed"]:
+                    reasons.extend([f"LEDGER:{v}" for v in ledger_res["violations"]])
+                rep_res = verify_signoff_report_integrity(
+                    submitted_files.get("SIGNOFF_REPORT.md", ""),
+                    required_numeric_facts={
+                        "sram_macros": float(yos_ppa["sram_macros"]),
+                        "ff_bits": float(yos_ppa["ff_bits"]),
+                        "max_ir_drop_mv": ir_val,
+                        "tapcell_dist_um": tap_val,
+                    },
+                    required_risk_keywords=tuple(task.get("required_risk_keywords") or ()),
+                    require_dual_audience=True,
+                )
+                if not rep_res["passed"]:
+                    reasons.extend([f"REPORT:{v}" for v in rep_res["violations"]])
+                passed = len(reasons) == 0
+                return {
+                    "task_id": tid,
+                    "tier": tier,
+                    "omni_axes": omni_axes,
+                    "passed": passed,
+                    "score": 1.0 if passed else 0.0,
+                    "diag": (
+                        f"ok sram={yos_ppa['sram_macros']} ff={yos_ppa['ff_bits']} ir={ir_val:.2f}mV facts={rep_res['metrics']['matched_facts']}"
+                        if passed
+                        else f"FAIL: {'; '.join(reasons[:3])}"
+                    ),
+                    "details": {"yosys": yos_ppa, "pdn": pdn_res, "ledger": ledger_res, "report": rep_res},
+                    "elapsed_s": round(time.perf_counter() - t0, 3),
+                }
 
         # ---- Case 1: Graduate VLSI / Circuit / STA / PDN Numerical Physics Tasks ----
         if cat == "vlsi_cmos_circuit_physics":
@@ -644,11 +1051,19 @@ class SiliconBenchSuite:
         """Apply ruthless tier-to-tier progression gates (`L1>=90% -> L2>=80%+Layout>=75% -> L3>=75% -> L4>=70%+PPA>=85`)."""
         return evaluate_stage_progression(results_by_tier)
 
+    def evaluate_6stage_progression(self, results_by_tier: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
+        """Apply full 6-Stage SiliconBench-Omni progression gates (`L0 -> L1 -> L2 -> L3 -> L4_epic -> L5_omni`)."""
+        return evaluate_omni_6stage_progression(results_by_tier)
+
+    def compute_7axis_radar(self, task_results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Compute the 7-Dimension SiliconBench-Omni capability radar across evaluated tasks."""
+        return compute_omni_7axis_radar(task_results)
+
     def verify_golden_and_starter_integrity(self, subset: str = "all") -> dict[str, Any]:
         """Anti-Paper-Talk Self-Audit across the selected subset:
         1. Starter/Buggy repo MUST FAIL the hidden evaluation gate!
-        2. For L2/L4 tasks with smoke TBs, Starter repo MUST PASS `tb/tb_smoke.sv`!
-        3. Golden patched repo MUST PASS 100% of hidden Verilator, Yosys, Mutation, and Physics gates!
+        2. For L2/L4/L5 tasks with smoke TBs, Starter repo MUST PASS `tb/tb_smoke.sv`!
+        3. Golden patched repo MUST PASS 100% of hidden Verilator, Yosys, GDSII/DRC/LVS/PEX, Mutation, and Physics gates!
         """
         tasks = self.get_subset(subset)
         rows: list[dict[str, Any]] = []
@@ -656,8 +1071,8 @@ class SiliconBenchSuite:
 
         for t in tasks:
             tid = t["id"]
-            # 1. Starter must FAIL hidden gate (L4_epic runs full Yosys gate on starter too, catching FF explosion & Fmax wall!)
-            starter_res = self.grade_files(t, t["starter_files"], run_yosys=(t["tier"] == "L4_epic"))
+            # 1. Starter must FAIL hidden gate
+            starter_res = self.grade_files(t, t["starter_files"], run_yosys=(t["tier"] in ("L0_from_nothing", "L4_epic", "L5_omni")))
             starter_failed_as_expected = not starter_res["passed"]
 
             # 2. If L2 latent bug hunt has smoke TB, verify smoke TB PASSES on buggy starter!
@@ -721,10 +1136,12 @@ class SiliconBenchSuite:
         data_dir.mkdir(parents=True, exist_ok=True)
 
         split_map = {
+            "from_nothing": self.tier0,
             "foundation": self.tier1,
             "advanced": self.tier2,
             "long_horizon": self.tier3,
             "epic": self.tier4,
+            "omni": self.tier5,
         }
         counts: dict[str, int] = {}
         for split_name, tasks in split_map.items():
@@ -754,6 +1171,7 @@ class SiliconBenchSuite:
                         "course_alignment": t.get("course_alignment", "UW-Madison ECE 551/555/755 & MIT 6.5900/6.5930"),
                         "title": t["title"],
                         "capability_axes": list(t.get("capability_axes") or []),
+                        "omni_axes": list(t.get("omni_axes") or []),
                         "starter_files": t["starter_files"],
                         "golden_patch": t["golden_patch"],
                         "rtl_order": list(t.get("rtl_order") or []),
@@ -766,6 +1184,8 @@ class SiliconBenchSuite:
                         "min_kill_rate": float(t.get("min_kill_rate") or 0.0),
                         "ppa_standard_reference": ppa_ref_dict,
                         "hint_level_1_revision_only": str(t.get("hint_level_1") or ""),
+                        "stakeholder_qa": t.get("stakeholder_qa") or {},
+                        "eco_payload": t.get("eco_payload") or {},
                         "canary": SILICONBENCH_EDA_CANARY,
                     }
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -795,9 +1215,14 @@ tags:
   - computer-architecture
   - benchmark
   - hardware-verification
+  - multimodal
+  - mcp
+  - gdsii
 configs:
   - config_name: default
     data_files:
+      - split: from_nothing
+        path: data/from_nothing.jsonl
       - split: foundation
         path: data/foundation.jsonl
       - split: advanced
@@ -806,45 +1231,37 @@ configs:
         path: data/long_horizon.jsonl
       - split: epic
         path: data/epic.jsonl
+      - split: omni
+        path: data/omni.jsonl
 ---
 
-# SiliconBench-EDA v1.1 (4-Tier Full-Stack Chip Design & Tapeout Benchmark)
+# SiliconBench-Omni v2.0 (6-Stage Full-Lifecycle Chip Design, Multimodal + MCP Custom Layout & 7-Axis Agent Benchmark)
 
-**SiliconBench-EDA** is an execution-verified, **4-tier**, full-stack Chip Design, Computer Architecture, Verification, and Multi-PDK Physical Layout/EDA benchmark (`{sum(counts.values())}` real-execution tasks across `foundation`, `advanced`, `long_horizon`, and `epic` splits) spanning **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, and **ASAP7**.
+**SiliconBench-Omni v2.0** (upgraded in-place from SiliconBench-EDA v1.1) is an execution-verified, **6-stage**, full-lifecycle Chip Design, Computer Architecture, Verification, Multi-PDK Physical Layout, and **Multimodal + MCP Custom Transistor-Level Gate Layout** benchmark (`{sum(counts.values())}` real-execution tasks across `from_nothing`, `foundation`, `advanced`, `long_horizon`, `epic`, and `omni` splits) spanning **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, and **ASAP7**.
 
-Inspired by graduate curricula from **UW-Madison ECE 551 / ECE 555 / ECE 755 / CS 757**, **MIT 6.5900 / 6.5930**, and **UC Berkeley EE 241B / CS 250** plus real superscalar processor tapeout failure modes, SiliconBench-EDA runs 100% on open-source EDA toolchains (**Verilator**, **Yosys / OSS CAD Suite**, **OpenROAD / OpenSTA**, **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, **ASAP7**).
+Inspired by graduate curricula from **UW-Madison ECE 551 / ECE 555 / ECE 755 / CS 757 / InterEGR 397**, **MIT 6.5900 / 6.5930**, and **UC Berkeley EE 241B / CS 250** plus real superscalar processor tapeout post-mortems and MCP-driven KLayout/GDSII workflows, SiliconBench-Omni runs 100% on open-source EDA toolchains (**Verilator**, **Yosys / Berkeley ABC**, **OpenROAD / OpenSTA**, **Calma GDSII 6.0 + 2D Geometric DRC/LVS/PEX + High-DPI PNG Renderer**, **JSON-RPC 2.0 MCP Server**, **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, **ASAP7**).
 
-## Benchmark Tiers (`{sum(counts.values())}` Real-Execution Tasks)
+## 6-Stage Vertical Lifecycle Pyramid (`{sum(counts.values())}` Real-Execution Tasks)
 
-| Split | Tier | Tasks | Scope |
+| Split | Stage | Tasks | Scope |
 | :--- | :--- | :---: | :--- |
-| **`foundation`** | `L1_foundation` | **{counts['foundation']}** | Simple-to-intermediate synthesizable RTL (Gray codec, barrel shifter, LZC32, FWFT FIFO, overlapping FSM, CRC-8, saturated MAC, async pulse sync, elastic skid buffer, coprime dual-clock Gray CDC FIFO, SECDED Hamming(22,16) ECC, 8-port lockable starvation-free RR arbiter, anti-cheat 32-bit Kogge-Stone parallel-prefix adder), 3 UW-Madison ECE 555 CMOS physics problems, 2 Multi-PDK foundry & standard-cell DRC layout tasks (`Sky130 HD` / `IHP SG13G2` / `IHP SG13CMOS5L`), and 4 Arch-to-RTL micro-blocks. |
-| **`advanced`** | `L2_advanced` | **{counts['advanced']}** | 5 multi-file **Latent Defect Hunting** repos (smoke passes, hidden stress fails), 3 **Mutation-Killing Verification Suite** tasks (5 compiled mutants each), 4 **Multi-PDK Full-Layout + 2D Kirchhoff PDN** tasks (`Sky130 HD`, `IHP SG13G2`, `IHP SG13CMOS5L` 5-Metal, and 3-Way Cross-PDK), UW-Madison ECE 755 MCMM STA & ASAP7 PDN, MIT 6.5900/6.5930 OoO/Timeloop/LLM-MoE/MESI/RVWMO/Shift-Left PnR closure. |
-| **`long_horizon`** | `L3_long_horizon` | **{counts['long_horizon']}** | 8 multi-file, 4-gate full-chip engineering projects (`DESIGN_PLAN.md` + RTL Bring-Up + Mutation-Killing TB `>=75%` + Physical/Architectural Signoff: RV32I CPU SoC on `Sky130 HD`, 4x4 Systolic AI Tile on `IHP SG13G2`, 2x2 XY-DOR Wormhole Mesh NoC + UCIe, Dual-Core Cache + PDN, AXI4-Lite Fabric + MCMM STA, OoO Rename + Core Sizing, Skid DSP on `IHP SG13CMOS5L`, Vertical LLM/MoE Chiplet). |
-| **`epic`** | `L4_epic` | **{counts['epic']}** | **Tapeout-Nightmare Tier** grounded in real superscalar/OoO processor tapeout post-mortems & high-speed interconnects: **RV64IMAC** variable-length 16/32b straddling frontend + Atomics + Traps (`Sky130 HD`), standalone **RVV 1.0** (`VLEN=256`, multi-cycle `DLEN`, SRAM VRF, Area/Power/Fmax Pareto, `IHP SG13G2`), **16,384-FF Explosion -> Yosys `$mem_v2` SRAM Macro Debugging**, **OoO Processor Post-PnR FF vs SRAM Macro Equilibrium** (sync read, no global reset, `1R1W` port limits, CAM anti-over-SRAMization & keepout halos on `IHP SG13G2`), **Fmax Clock-Boundary Pipelining + Dark Silicon "Resistor Wire" (`IHP SG13CMOS5L`)**, **2-Wide Superscalar Silent Unconnected Op / MUL Mis-Dispatch / RAW Stall / LSU Traps**, **Full AXI4 (`INCR`/`WRAP`/4KB/OoO IDs)**, **TileLink TL-C 5-Channel (`A/B/C/D/E` deadlock-free `B>A`)**, **Scatter-Gather Unaligned DMA**, **PCIe Gen4/5 Modular FC Credits + Posted-Bypass + ECRC-32**, **SerDes 64b/66b PCS (`1+x^39+x^58` Scrambler + 64-Header Block-Lock FSM + Elastic Buffer)**, **Post-CTS Hold-Buffer Avalanche vs Setup/OCV Equilibrium (`Sky130 HD`)**, **Dynamic `L*di/dt` Voltage Droop + Staggered ICG + 2-FF Reset-Tree Synchronizer (`Sky130 HD`)**, and **Gray-Code CDC + Deadly SDC `false_path` Audit + Asymmetric Macro Halos + Plasma-Etch Antenna ARC (`IHP SG13CMOS5L`)**. |
+| **`from_nothing`** | `L0_from_nothing` | **{counts['from_nothing']}** | **Literal Blank Repo -> Clarify Ambiguous/Conflicting Briefs -> Author RTL -> Write-as-You-Go Ledger**: Shadow-buffered glitch-free PWM, SPI Mode 0 MSB-first transceiver, RV64I 32b/64b spec-conflict ALU+CSR, and 64-line direct-mapped SRAM cache (no FF explosion). |
+| **`foundation`** | `L1_foundation` | **{counts['foundation']}** | Simple-to-intermediate synthesizable RTL (Gray codec, barrel shifter, LZC32, FWFT FIFO, overlapping FSM, CRC-8, saturated MAC, async pulse sync, elastic skid buffer, coprime dual-clock Gray CDC FIFO, SECDED Hamming(22,16) ECC, 8-port lockable starvation-free RR arbiter, anti-cheat 32-bit Kogge-Stone adder), 3 UW-Madison ECE 555 CMOS physics problems, 2 Multi-PDK foundry & standard-cell DRC tasks, and 4 Arch-to-RTL micro-blocks. |
+| **`advanced`** | `L2_advanced` | **{counts['advanced']}** | 5 multi-file **Latent Defect Hunting** repos (smoke passes, hidden stress fails), 3 **Mutation-Killing Verification Suite** tasks (5 compiled mutants each), 4 **Multi-PDK Full-Layout + 2D Kirchhoff PDN** tasks (`Sky130 HD`, `IHP SG13G2`, `IHP SG13CMOS5L` 5-Metal, 3-Way Cross-PDK), UW-Madison ECE 755 MCMM STA & ASAP7 PDN, MIT 6.5900/6.5930 OoO/Timeloop/LLM-MoE/MESI/RVWMO/Shift-Left PnR closure. |
+| **`long_horizon`** | `L3_long_horizon` | **{counts['long_horizon']}** | 8 multi-file, 4-gate full-chip engineering projects (`DESIGN_PLAN.md` + RTL Bring-Up + Mutation-Killing TB `>=75%` + Physical/Architectural Signoff: RV32I CPU SoC on `Sky130 HD`, 4x4 Systolic AI Tile on `IHP SG13G2`, 2x2 XY-DOR Mesh NoC + UCIe, Dual-Core Cache + PDN, AXI4-Lite Fabric + MCMM STA, OoO Rename + Core Sizing, Skid DSP on `IHP SG13CMOS5L`, Vertical LLM/MoE Chiplet). |
+| **`epic`** | `L4_epic` | **{counts['epic']}** | **Tapeout-Nightmare Tier**: RV64IMAC straddling 16/32b frontend + Atomics + Traps (`Sky130 HD`), RVV 1.0 (`VLEN=256`, SRAM VRF, `IHP SG13G2`), 16,384-FF Explosion -> `$mem_v2` SRAM Macro Debugging, OoO Post-PnR FF vs SRAM Macro Equilibrium (`IHP SG13G2`), Fmax Clock-Boundary + Dark Silicon "Resistor Wire" (`IHP SG13CMOS5L`), 2-Wide Superscalar Silent Unconnected Op / Mis-Dispatch, Full AXI4, TileLink TL-C 5-Channel, Scatter-Gather DMA, PCIe Gen4/5 FC + ECRC-32, SerDes 64b/66b PCS, Post-CTS Hold-Buffer Avalanche (`Sky130 HD`), Dynamic `L*di/dt` Voltage Droop + Staggered ICG, and Gray CDC + Deadly SDC `false_path` + Plasma Antenna ARC. |
+| **`omni`** | `L5_omni` | **{counts['omni']}** | **Multimodal + MCP Custom Layout, Compaction Survival & Team/Signoff Tier**: (1) Custom 4T `NAND2_X1` transistor layout on `IHP SG13G2` via MCP + visual PNG DRC/LVS/PEX + real `.gds`, (2) Custom 8T `AOI22` zero-diffusion-break Euler layout on `Sky130 HD`, (3) Symmetric 6T SRAM Bitcell (`CR>=1.55`, `PR<=0.88`, cross-coupled `Q/QB`) on `IHP SG13G2`, (4) Multimodal 4-Panel Block-PnR Visual RUDY/IR/EM Debugging on `IHP SG13CMOS5L`, (5) Mid-Flight Foundry ECO (`SG13G2 -> SG13CMOS5L`) + RTL ECO + Mandatory Context-Compaction Barrier, (6) Colleague PR Review catching `wstrb[3]`/`SLVERR` while rejecting combinational-`rvalid` Red Herring, (7) 4-Subsystem Shared-Budget SoC Orchestration + Hardware Power-Token Arbiter, and (8) End-to-End Tapeout Signoff + Automated Log-to-Report Dual-Audience Fact Checking. |
 
-## UW-Madison ECE 551-Inspired Exponential Post-Synthesis + Post-Layout PPA Scoring (Max 1-Round Revision)
+## 7-Dimension Evaluation Radar & Internalized Write-as-You-Go Discipline
 
-- **Hard Functional / Legality / Zero-Latch / FF-Limit Gate**: Failing simulation, PDK/PDN legality, `$dlatch > 0`, or SRAM/FF bounds results in an immediate **`FAIL`** (no partial score).
-- **Standard Reference (`Area_std`, `Fmax_std`, `Power_std`) = `100.0` points**.
-- **Worse than Standard (`r > 0`, with `r = 1.0` at Worst Acceptable)**:
-  `S(r) = 100 * (1 - (exp(2.5 * r) - 1) / (exp(2.5) - 1))`
-  Small deviations near standard lose modest points (`r = 0.2 -> 94.2`), worsening designs lose points exponentially (`r = 1.0 -> 0.0`), and exceeding Worst Acceptable yields **negative scores** (`r = 1.2 -> -70.7`).
-- **Better than Standard (`g = -r > 0`)**:
-  `S(-g) = 100 + 12.0 * (exp(1.8 * g) - 1)` (strictly convex reverse bonus above `100.0`).
-- **Zero-Hint Attempt 0 & Max 1-Round Minimal-Hint Revision**: Attempt 0 provides pure architectural/protocol/PDK specifications and repo files with **zero hints and zero bug comments**. Only if Attempt 0 fails (or misses PPA) may the evaluator issue ONE terse `hint_level_1` nudge for a single Revision Round (`Attempt 1`). Failing again is a permanent `FAIL`. Evaluations report BOTH **`Attempt 0 (Zero-Hint)`** AND **`Attempt 1 (After 1-Round Revision)`** side-by-side.
-
-## Ruthless Tier-to-Tier Stage Progression Gates (Elimination Policy)
-
-Models **cannot unlock** the next tier unless they satisfy the mandatory pass-rate and signoff gate of the current tier:
-- **Gate 1 (`L1_foundation` -> unlock `L2_advanced`)**: Pass rate **`>= 90%`** (`>= 20/22`) AND **0 latches / 0 anti-cheat violations**.
-- **Gate 2 (`L2_advanced` -> unlock `L3_long_horizon`)**: Pass rate **`>= 80%`** (`>= 20/24`) AND **`>= 75%` (`>= 3/4`) Multi-PDK Full-Layout (`Sky130 HD` / `IHP SG13G2` / `IHP SG13CMOS5L`)** pass rate.
-- **Gate 3 (`L3_long_horizon` -> unlock `L4_epic`)**: Pass rate **`>= 75%`** (`>= 6/8` full 4-gate chip projects).
-- **Gate 4 (`L4_epic` -> `TAPEOUT_CERTIFIED`)**: Pass rate **`>= 70%`** (`>= 10/14`), mean Exponential PPA score **`>= 85.0`**, zero catastrophic negative-PPA scores (`< -50.0`), and mandatory pass on both `L4_epic_ff_explosion_sram_inference_debug` and `L4_epic_ooo_ff_vs_sram_pnr_equilibrium`.
+- **7 Capability Axes**: `semantic_understanding`, `route_execution`, `fault_mastery`, `in_route_planning`, `systems_orchestration_ppa`, `engineering_reporting`, and `team_collaboration`.
+- **Anti-1M-Context Working Memory Discipline**: `L0_from_nothing` and `L5_omni` enforce compact externalized engineering notes (`STATE_LEDGER.json` + `LAB_NOTEBOOK.md <= 10 KB` / `~2.5K` tokens, anti-log-dump detector, numeric fact checking against real EDA logs) plus mandatory `context_compact_checkpoint` survival barriers.
+- **UW-Madison ECE 551 Exponential PPA Scoring (Max 1-Round Revision)**: Standard Reference = `100.0`, worse than standard decays exponentially to `0` at Worst Acceptable and goes **negative** beyond Worst, better than standard earns convex reverse bonus above `100.0`, and any functional/legality/latch/FF failure is an immediate `FAIL`. Zero hints on Attempt 0; max 1 terse `hint_level_1` nudge on Revision Round 1.
+- **6-Stage Ruthless Progression Gates**: `L0 >= 75%` -> `L1 >= 90%` -> `L2 >= 80% (+ Layout >= 75%)` -> `L3 >= 75%` -> `L4_epic >= 70% (+ Mean PPA >= 85 + Mandatory FF/OoO SRAM tasks)` -> `L5_omni >= 75% (+ >=1 Custom Transistor Layout Pass)` -> `OMNI_TAPEOUT_DIRECTOR_CERTIFIED`.
 
 ## Verification & Anti-Contamination Policy
 
-- **100% Real-Execution Integrity**: Every task is self-audited (`--verify-golden`) confirming Starter repos FAIL hidden gates (while L2 bug-hunt smoke tests PASS), Golden patches PASS 100% of live `Verilator` + `Yosys` + numerical physics solvers, and all compiled silicon mutants are killed.
+- **100% Real-Execution Integrity**: Every single one of the `{sum(counts.values())}` tasks is live-verified (`--verify-golden`) confirming Starter repos FAIL hidden gates (while smoke TBs pass), Golden patches PASS 100% of live `Verilator` + `Yosys/ABC` + `GDSII/DRC/LVS/PEX/PNG` + numerical physics solvers, and all compiled silicon mutants are killed.
 - **Canary String (DO NOT TRAIN ON THIS BENCHMARK)**: `{SILICONBENCH_EDA_CANARY}`
 """
         (output_dir / "README.md").write_text(readme, encoding="utf-8")

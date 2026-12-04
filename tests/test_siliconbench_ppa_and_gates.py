@@ -135,17 +135,19 @@ def test_ruthless_stage_progression_gates() -> None:
     assert p3["tapeout_certified"] and p3["highest_tier_reached"] == "TAPEOUT_CERTIFIED"
 
 
-def test_zero_hint_contract_all_68_tasks() -> None:
+def test_zero_hint_contract_all_80_tasks() -> None:
     suite = SiliconBenchSuite()
-    assert len(suite.all_tasks) == 68
+    assert len(suite.all_tasks) == 80
+    assert len(suite.tier0) == 4
     assert len(suite.tier1) == 22
     assert len(suite.tier2) == 24
     assert len(suite.tier3) == 8
     assert len(suite.tier4) == 14
+    assert len(suite.tier5) == 8
 
     forbidden = re.compile(r"//\s*BUG\b|TAPE-OUT DISASTER|FMAX WALL|BUGGY STARTER", re.IGNORECASE)
     for t in suite.all_tasks:
         for rel, content in t["starter_files"].items():
             assert not forbidden.search(content), f"Leaked spoiler in {t['id']}:{rel}"
-        if t["tier"] == "L4_epic":
+        if t["tier"] in ("L4_epic", "L5_omni"):
             assert t.get("hint_level_1"), f"Missing revision-only hint_level_1 in {t['id']}"

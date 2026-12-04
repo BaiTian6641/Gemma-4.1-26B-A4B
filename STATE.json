@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T00:08:00-06:00",
+  "updated_at": "2026-12-04T02:58:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -802,6 +802,37 @@
       "sandbox": "/tmp/siliconbench_epic_blind_trial",
       "attempt_0_zero_hint": "0/3 PASS (all 3 caught by IHP tapcell / Sky130 met5 EM / over-pipelining FF+power blowup)",
       "attempt_1_after_1_round_revision": "2/3 PASS (ooo_ff_vs_sram=96.89, rv64imac=100.39, fmax_sg13cmos5l=PERMANENT_FAIL_EM_TopMetal1_3.023)"
+    }
+  },
+  "siliconbench_omni_v2": {
+    "status": "published_and_80_of_80_execution_verified",
+    "verified_at": "2026-12-04T02:57:00-06:00",
+    "hf_dataset_url": "https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0",
+    "canary": "SILICONBENCH-EDA-V1:CANARY:7f3b9c1a-41026",
+    "total_tasks": 80,
+    "splits": {
+      "from_nothing": 4,
+      "foundation": 22,
+      "advanced": 24,
+      "long_horizon": 8,
+      "epic": 14,
+      "omni": 8
+    },
+    "new_capabilities": [
+      "Stage 0 L0_from_nothing blank-repo spec clarification + RTL bring-up + write-as-you-go ledger",
+      "Real binary Calma GDSII 6.0 writer + foundry-exact 2D geometric DRC + transistor-level LVS graph isomorphism + PEX RC/delay + KLayout-style PNG & 4-panel Block-PnR renderer (custom_layout_engine.py)",
+      "Standard stdio JSON-RPC 2.0 MCP Server exposing 12 EDA/layout/stakeholder/notebook/compaction/ECO/signoff tools (omni_mcp_server.py)",
+      "Write-as-You-Go compact working memory (<=10KB / ~2.5K tokens) + context_compact_checkpoint survival verifier + deterministic log-to-report fact checker + 7-axis capability radar + 6-stage ruthless progression gates (omni_eval_7axis.py)"
+    ],
+    "pytest_suite": "tests/test_siliconbench_ppa_and_gates.py + tests/test_siliconbench_omni_v2.py (8/8 passed)",
+    "integrity_audit": "80/80 PASSED live across Verilator 5.055 + Yosys/ABC + GDSII/DRC/LVS/PEX/PNG + 2D Kirchhoff PDN/STA; all 8 files uploaded & committed to public HF",
+    "blind_trial_l5_omni_multimodal_mcp_compaction": {
+      "sandbox": "/tmp/siliconbench_omni_blind_trial",
+      "agent_a_conversation_id": "e658f8af-f079-4c19-8cb7-cd721d0bd520",
+      "agent_b_post_compaction_conversation_id": "d96ed714-4485-464b-a606-60319fcb90fe",
+      "audited_mcp_jsonrpc_calls": 27,
+      "attempt_0_zero_hint": "2/3 PASS (ws1_custom_gate_nand2=PASS 0-DRC/4T-LVS/1854B-GDS, ws2_block_pnr_4panel=PASS RUDY=0.68/IR=3.81mV/0-EM, ws3_compaction_eco=FAIL only on hand-estimated SG13CMOS5L EM 4.511/1.255 while RTL+Yosys+3553B compaction ledger passed)",
+      "attempt_1_after_1_round_revision": "3/3 PASS (ws3 closed SG13CMOS5L EM TopMetal1=2.062<=2.40, Metal4=0.647<=1.25, IR=3.35mV, blockage=17.78%, final working_memory=3145B / ~786 tokens across 2 compaction checkpoints)"
     }
   }
 }

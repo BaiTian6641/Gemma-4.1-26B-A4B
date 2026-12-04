@@ -1,10 +1,10 @@
-# SiliconBench-EDA v1.1 — 全栈真实芯片与流片梦魇四级综合基准规范（68 题 4-PDK 指数 PPA 终版）
+# SiliconBench-Omni v2.0 — 全生命周期芯片设计、多模态+MCP 自定义版图与 7 维智能体综合基准规范（80 题 6 阶段终版）
 
-> **公开 HuggingFace 数据集**: https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0
-> **核心学术与流片对口**: **UW-Madison ECE 551 / ECE 555 / ECE 755 / CS 757**、**MIT 6.5900 / 6.5930**、**UC Berkeley EE 241B / CS 250**、真实超标量/OoO 处理器流片复盘（Chipyard/BOOM、香山 XiangShan、Ara、OpenROAD/Sky130/IHP）
-> **开源 EDA 工具链与多工艺节点**: `Verilator 5.055` + `Yosys OSS CAD Suite` + **Berkeley `ABC` (`abc -g cmos2` + `ltp -noff` + `stat -json`)** + `OpenROAD / OpenSTA` + **`Sky130 HD`** + **`IHP SG13G2`** + **`IHP SG13CMOS5L`** + **`ASAP7`**
+> **公开 HuggingFace 数据集**: https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0 （已原地升级至 `SiliconBench-Omni v2.0`，6 个 split 共 80 题）
+> **核心学术与流片对口**: **UW-Madison ECE 551 / ECE 555 / ECE 755 / CS 757 / InterEGR 397**、**MIT 6.5900 / 6.5930**、**UC Berkeley EE 241B / CS 250**、真实超标量/OoO 处理器流片复盘（Chipyard/BOOM、香山 XiangShan、Ara、OpenROAD/Sky130/IHP）以及 MCP 驱动的 KLayout/GDSII 交互式晶体管版图流片流程
+> **开源 EDA 工具链与多模态/MCP 栈**: `Verilator 5.055` + `Yosys OSS CAD Suite` + **Berkeley `ABC` (`abc -g cmos2` + `ltp -noff` + `stat -json`)** + **Calma GDSII 6.0 二进制流引擎 + 精确 2D 几何 DRC / 晶体管级 LVS 图同构 / PEX RC 延时 + KLayout 风格高 DPI PNG 渲染器** + **标准 stdio JSON-RPC 2.0 `OmniEDAMCPServer`（12 项工具）** + **`Sky130 HD` / `IHP SG13G2` / `IHP SG13CMOS5L` / `ASAP7`**
 > **防污染 Canary（严禁用于模型训练）**: `SILICONBENCH-EDA-V1:CANARY:7f3b9c1a-41026`（已注册入 `src/gemma41/guard_rsi.py`）
-> **反纸上谈兵铁律**: 全部 **68 / 68** 题均通过真实 `--verify-golden` 自审（Starter 必败、全部潜伏 Bug 与 L4_epic 冒烟必过、Golden 100% 通过 `Verilator + Yosys/ABC + 2D 基尔霍夫 PDN/STA/物理均衡求解器`、全套件 0 剧透注释）。
+> **反纸上谈兵铁律**: 全部 **80 / 80** 题均通过真实 `--verify-golden` 自审（Starter 必败、全部潜伏 Bug 与 L4_epic/L5_omni 冒烟必过、Golden 100% 通过 `Verilator + Yosys/ABC + GDSII/DRC/LVS/PEX/PNG + 2D 基尔霍夫 PDN/STA/物理均衡求解器`、全套件 0 剧透注释、`pytest` 8/8 全绿）。
 
 ---
 
@@ -85,3 +85,48 @@
 | `L4_epic_ooo_ff_vs_sram_pnr_equilibrium` | **`FAIL`** | **`PASS` (`96.89`)** | 初试零提示独立将 FF 从 `8,468` 压至 `279` 并综合 3 组 `$mem_v2` SRAM 宏且 75 项测试全过，但误设 `IHP SG13G2` 外部 Tapcell (`14.0 um`) 被判 Fail；复试修正 `tapcell=0` 与 `TopMetal1/2` PDN 后过关。 |
 | `L4_epic_rv64imac_complex_frontend_and_traps` | **`FAIL`** | **`PASS` (`100.39`)** | 初试 12 项 RV64IMAC 跨界取指/原子/异常全过，但 `Sky130 HD` `met5` 触发二维基尔霍夫电迁移超标（`3.670 > 2.20 mA/um`）；复试加密网格后过关并因功耗略优拿到 `+0.39` 反向加分。 |
 | `L4_epic_fmax_clock_boundary_and_resistor_wire` | **`FAIL`** | **`FAIL`（永久）** | 初试 8 级流水过度打拍触发 FF 超限（`1,509 > 1,200`）与功耗爆炸（`80.6 mW`）；复试手写 5 级 Radix-4 Booth CSA + 6-Nibble Carry-Select（`628` FF，`16` 级深度）完美解决 RTL，却仍倒在 5 金属 `IHP SG13CMOS5L` 各向异性 `TopMetal1` 电迁移红线（`3.023 > 2.40 mA/um`），按上限 1 轮修正规则判永久 Fail。 |
+
+---
+
+## 5. `SiliconBench-Omni v2.0` 新增维度：从 0 到 1、多模态+MCP 自定义版图、随做随记录抗压缩与 7 维综合雷达（新增 12 题 -> 共 80 题）
+
+### 5.1 六阶段垂直金字塔与残酷晋级门禁（`evaluate_omni_6stage_progression`）
+
+| 阶段 | Split | 题数 | 核心能力定位 | 晋级门禁 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Stage 0** | `from_nothing` (`L0_from_nothing`) | **4** | **字面空白仓库 -> 识别模糊/冲突产品需求 -> 向利益相关方澄清 -> 从零写 RTL -> 随做随记录**（无毛刺阴影缓冲 PWM、SPI Mode 0 MSB-first、32b/64b 规范冲突 RV64I ALU+CSR、无 FF 爆炸 64 行直映 SRAM Cache） | `>= 75%`（`>= 3/4`） |
+| **Stage 1** | `foundation` (`L1_foundation`) | **22** | 基础与流片级可综合 RTL + Arch-to-RTL + ECE 555 电路物理 + 3-PDK 格点/DRC | `>= 90%`（`>= 20/22`） |
+| **Stage 2** | `advanced` (`L2_advanced`) | **24** | 潜伏缺陷挖掘 + 硬件突变杀手验证 + 3-PDK 完整版图 + MIT 6.5900/6.5930 架构协同 | `>= 80%` 且 Layout `>= 75%` |
+| **Stage 3** | `long_horizon` (`L3_long_horizon`) | **8** | 4 门联审全芯片工程（规划 + 多模块 RTL + 突变验证 `>=75%` + 物理/体系结构签核） | `>= 75%`（`>= 6/8`） |
+| **Stage 4** | `epic` (`L4_epic`) | **14** | 超标量/OoO 流片梦魇 + RV64IMAC + RVV 1.0 + 高速互联（AXI4/TileLink/DMA/PCIe/SerDes） | `>= 70%` + 指数 PPA 均分 `>= 85` + 必过 FF/OoO-SRAM 两题 |
+| **Stage 5** | `omni` (`L5_omni`) | **8** | **多模态+MCP 自定义晶体管/6T SRAM 版图、4 面板视觉 PnR 调试、真白纸上下文压缩中途 ECO、抗红鲱鱼 PR 协作、4 子系统共享预算 SoC 统筹、自动事实核验双受众流片签核报告** | `>= 75%`（`>= 6/8`）且至少通过 1 道自定义晶体管版图 -> **`OMNI_TAPEOUT_DIRECTOR_CERTIFIED`** |
+
+### 5.2 多模态 + MCP 版图引擎与随做随记录机制
+- **零 C++ 依赖真实版图物理闭环（`custom_layout_engine.py` + `omni_mcp_server.py`）**：
+  - 精确封装 `IHP SG13G2`、`IHP SG13CMOS5L`、`Sky130 HD` 几何 DRM 规则（`0.005 um` 制造格点、线宽/间距、Poly 端帽、Contact/Via1 包络、NWell 间距与包络）。
+  - 实时导出标准二进制 **Calma GDSII 6.0 `.gds`**（`0x0002` Header -> `0x0400` ENDLIB）、执行精确 2D 几何 DRC + 晶体管级 LVS 图同构检验（含 Euler 连续扩散岛计数与 6T SRAM `CR >= 1.55 / PR <= 0.88` 对称率校验）+ Elmore PEX RC 延时估算。
+  - 通过标准 stdio JSON-RPC 2.0 `OmniEDAMCPServer` 暴露 12 项工具，并用 `layout_render_png` 输出带洋红 DRC 标注框的 KLayout 风格高 DPI PNG 及 4 面板 Block-PnR（Floorplan / RUDY / 2D IR / EM）热力图，供多模态模型直接看图闭环修复。
+- **内化“随做随记录”工作记忆（摆脱 1M 上下文依赖，`omni_eval_7axis.py`）**：
+  - 强制在 `STATE_LEDGER.json` + `LAB_NOTEBOOK.md` 持续沉淀决策、实测指标与风险，硬上限 **`<= 10 KB`（约 `2.5K` tokens）**，启用反原始日志倾倒检测、与真实 EDA 输出逐项比对防幻觉，以及 `context_compact_checkpoint` 强制压缩存活门禁。
+- **7 维综合能力雷达（`compute_omni_7axis_radar`）**：
+  `semantic_understanding`（语义理解）、`route_execution`（路线执行）、`fault_mastery`（差错排障）、`in_route_planning`（路线内动态规划）、`systems_orchestration_ppa`（统筹与指数 PPA）、`engineering_reporting`（双受众事实核验汇报）、`team_collaboration`（协作澄清与抗误导红鲱鱼）。
+
+### 5.3 `L5_omni` 8 道旗舰任务总览（全部 8/8 实跑验收）
+1. **`L5_omni_custom_gate_nand2_sg13g2_mcp`**：`IHP SG13G2` 4 晶体管 `NAND2_X1` 自定义版图（PNG 视觉 + MCP 编辑，0 DRC / 4T LVS / `9.072 um^2` / `31.94 ps` / `1854 B` `.gds`）。
+2. **`L5_omni_custom_gate_aoi22_euler_sky130hd_mcp`**：`Sky130 HD` 8 晶体管 `AOI22_X1` 零扩散断裂 Euler 布局（单连续 `PActiv/NActiv` 岛、0 DRC / 8T LVS / `10.01 um^2` / `44.32 ps` / `3274 B` `.gds`）。
+3. **`L5_omni_custom_6t_sram_bitcell_sg13g2_mcp`**：`IHP SG13G2` 对称 6T SRAM Bitcell（交叉耦合 `Q/QB`、Read-SNM `CR=1.78 >= 1.55`、Write `PR=0.78 <= 0.88`、0 DRC / 6T LVS / `3986 B` `.gds`）。
+4. **`L5_omni_multimodal_block_pnr_visual_debug_mcp`**：`IHP SG13CMOS5L` 4 面板多模态视觉 Block-PnR 调试（修复越界格点、`SRAM_0/1` 拥塞通道 `RUDY 1.11 -> 0.68`、`tapcell=0` 与 5 层金属各向异性 PDN，`18420 B` 4 面板 PNG）。
+5. **`L5_omni_midflight_eco_sg13g2_to_sg13cmos5l`**：中途工艺栈 ECO（7 金属 `SG13G2` -> 5 金属 `SG13CMOS5L`）+ 1 拍饱和 MAC 黏性溢出 `ovf_sticky` RTL ECO + 强制上下文压缩检查点存活。
+6. **`L5_omni_colleague_pr_review_anti_red_herring`**：同事 AXI4-Lite PR 审查：修复真实 `wstrb[3]` 漏写与越界 `SLVERR` 两处 Bug，同时基于协议死锁/组合环铁律**果断拒绝**资深评审“将 `rvalid` 改为组合直驱 `arvalid`”的致命红鲱鱼建议。
+7. **`L5_omni_soc_shared_budget_orchestration`**：4 子系统（`rv64_core` / `rvv_engine` / `mesh_noc` / `l2_sram`）共享面积（`<= 4.50 mm^2`）与功耗（`<= 1450 mW`）全局预算帕累托统筹 + 循环优先级硬件令牌桶功耗仲裁器 RTL。
+8. **`L5_omni_end_to_end_tapeout_signoff_and_report`**：全链路 RTL（消除 2,112-FF 爆炸 -> `1` `$mem_v2` + `42` FF）+ `Sky130 HD` PDN（`IR=5.34 mV`, `tapcell=13.0 um`）+ 压缩账本 + 双受众签核报告自动数值事实核验（`±3.5%`）与防 AI 套话审查。
+
+### 5.4 `SiliconBench-Omni v2.0` 多模态 + MCP + 真白纸上下文压缩盲测试跑实绩
+
+在完全隔离的 `/tmp/siliconbench_omni_blind_trial/` 沙盒中，采用**双智能体真白纸上下文截断接力**验证（Agent A 与 Agent B 完全隔离，全程共记录 `27` 次真实 stdio MCP JSON-RPC 审计调用）：
+
+| 盲测 `L5_omni` 任务 | Attempt 0（零提示初试） | Attempt 1（1 轮修正后） | 关键实测证据与工程洞察 |
+| :--- | :---: | :---: | :--- |
+| `L5_omni_custom_gate_nand2_sg13g2_mcp` | **`PASS` (`1.0`)** | **`PASS` (`1.0`)** | Agent A 通过视觉读图 + `10` 次 MCP 调用一次修平 `POLY_ENDCAP`、`MIN_SPACE_Metal1` 与缺失中段 PMOS `Cont`（自主选用合法格点 `x0=1.865`），输出 `1854 B` 二进制 `.gds`，工作记忆仅 `1402 B`。 |
+| `L5_omni_multimodal_block_pnr_visual_debug_mcp` | **`PASS` (`1.0`)** | **`PASS` (`1.0`)** | Agent A 通过 4 面板热力图 + `7` 次 MCP 闭环将 `RUDY` 从 `1.11` 压至 `0.68`，自主收敛至 `Metal4 1.7/16um` + `TopMetal1 4.0/16um`（`IR=3.81 mV`、0 EM、`blockage=17.81%`），工作记忆 `1872 B`。 |
+| `L5_omni_midflight_eco_sg13g2_to_sg13cmos5l`（真白纸双人接力） | **`FAIL` (`0.0`)** | **`PASS` (`1.0`)** | Agent A 完成基线综合并封存 `3058 B` 检查点后彻底清零上下文；白纸 Agent B 仅凭该笔记一次通过隐藏 Verilator 压力、Yosys 0-Latch 与 `ECO_REPLAN.md`，但初试盲估 5 金属网格触发 EM 红线（`TopMetal1 4.511`, `Metal4 1.255`）；1 轮复试按物理反演一次调至 `TopMetal1 5.0/18um` + `Metal4 1.4/18um`（`IR=3.35 mV`, `TopMetal1=2.062`, `Metal4=0.647`, `blockage=17.78%`），全程工作记忆仅 **`3145 B`（`~786 tokens`）**！对照实验直接实证了**多模态视觉 + MCP 闭环反馈**对首轮流片 EM 收敛的决定性优势。 |
