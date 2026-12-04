@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T02:58:00-06:00",
+  "updated_at": "2026-12-04T10:39:30-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -232,8 +232,8 @@
     }
   },
   "colab_v6_inkling_loop_campaign": {
-    "status": "stage1_synced_running_stage2_on_colab_g4_96gb",
-    "compute_host": "School Colab G4 RTX PRO 6000 Blackwell 96GB (endpoint gpu-g4-s-use5c0-22y9pj9hg2iwo, 100% HBM 30/30 layers, 600W); Stage 1 completed on 192.168.8.235 Dual-Blackwell",
+    "status": "completed_all_3_rounds_and_20step_polish_sealed_to_v6_b",
+    "compute_host": "School Colab G4 RTX PRO 6000 Blackwell 96GB (endpoint gpu-g4-s-use5c0-22y9pj9hg2iwo, finished & shut down; 0.00 CU remaining)",
     "warmstart": "slot_colab_v5_omni_rsi (TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v5-a, step=7, immutable)",
     "pingpong_repos": [
       "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
@@ -262,6 +262,28 @@
         "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-a",
         "uploaded_full_26b": true,
         "verified_files": 6
+      },
+      "v6_inkling_loop_complete": {
+        "cursor_step": 4,
+        "sealed_at_utc": "2026-12-04T12:08:16Z",
+        "synced_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-b",
+        "hf_commit_sha": "9c0ba840bb6a6c557a3e031e3088b4b61c0f0985",
+        "uploaded_full_26b": true,
+        "verified_files": 7,
+        "backbone_bytes": 5936021512,
+        "experts_bytes": 28551099920,
+        "middle_loop_adapter_bytes": 22788,
+        "guard_rsi_rounds_completed": 3,
+        "cumulative_distilled_trajectories": 519,
+        "distill_final_loss": 1.16247,
+        "active_rules_count": 11,
+        "pinned_rules_count": 4,
+        "post_rsi_polish_steps": 20,
+        "loop_alpha_abs_mean": 0.085852,
+        "loop_alpha_abs_max": 0.242616,
+        "loop_tanh_gate_rms": 0.100862,
+        "loop_beta_inject": 0.529683,
+        "loop_norm_weight_mean": 1.009225
       }
     },
     "schedule": {
@@ -272,7 +294,7 @@
       "distill_steps_per_round": 32,
       "post_rsi_polish_steps": 20
     },
-    "school_colab_cu_preserved": 230.86
+    "school_colab_cu_preserved": 0.0
   },
   "v6_1_interdisciplinary_architecture_roadmap": {
     "status": "implemented_and_dual_blackwell_gpu_verified_46_of_46",
@@ -393,10 +415,10 @@
         }
       },
       "colab_g4_v61_stage2_live": {
-        "status": "running_with_fixed_cached_block_mask_and_v61_interdisciplinary_rsi",
-        "endpoint": "gpu-g4-s-use5c0-22y9pj9hg2iwo",
-        "gpu": "NVIDIA RTX PRO 6000 Blackwell 96 GB (128/128 experts, GDDR7 KV, 184.87 CU balance)",
-        "rounds": "3 rounds x (blind repo/container + live web research + UW-Madison two-turn redline + multimodal 1024x1024 OKLCH chip layout + GUARD + distill) + 20-step polish -> ping-pong sync to v6-a/v6-b"
+        "status": "completed_and_sealed_to_v6_b",
+        "endpoint": "gpu-g4-s-use5c0-22y9pj9hg2iwo (finished cleanly, 0.00 CU remaining)",
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell 96 GB (128/128 experts, GDDR7 KV)",
+        "sealed_repo": "TassP0lar/Gemma-4.1-26B-A4B-NVFP4-v6-b (sha 9c0ba840bb6a6c557a3e031e3088b4b61c0f0985, step=4, 519 verified distill trajectories, 20-step polish)"
       },
       "interdisciplinary_rsi_runner": {
         "script": "scripts/run_v61_interdisciplinary_rsi.py",
