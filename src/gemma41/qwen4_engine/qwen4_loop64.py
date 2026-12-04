@@ -46,8 +46,11 @@ class Qwen4Loop64Config:
     num_experts: int = 256
     router_adapter_rank: int = 32
     spec_rank: int = 128
-    # Empirically probed Math/Physics super-block (inclusive [mp_start, mp_end] within [12, 35]); None until probed
-    math_physics_subloop: tuple[int, int] | None = None
+    # Empirically probed Math/Physics super-blocks (inclusive within [12, 35], Q27.2 calibrated on Qwen4-35B-A3B):
+    # Primary: SB8 [32, 35] (#1 absolute Math/Physics knockout +0.5724, L35 QSA +0.7648 NLL gain)
+    # Optional Formulation: SB3 [12, 15] (#1 selectivity 4.68x, L14 GDN +0.3515 curvature peak, 0 chat damage)
+    math_physics_subloop: tuple[int, int] | None = (32, 35)
+    mp_formulation_subloop: tuple[int, int] | None = (12, 15)
     mp_trigger_threshold: float = 0.55
     mord_skip_threshold: float = 0.35
     sinkhorn_iters: int = 16
@@ -204,11 +207,16 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             rank=self.cfg.spec_rank,
             eps=self.cfg.eps,
         )
-        # Optional conditional Math/Physics sub-loop bridge & router adapters
+        # Optional conditional Math/Physics Dual-Anchor sub-loops (`SB8 [32,35]` verify + `SB3 [12,15]` formulate)
         self.bridge_mp: Qwen4SinkhornMHCMixer | None = None
         self.mp_routers: nn.ModuleDict | None = None
+        self.bridge_mp_form: Qwen4SinkhornMHCMixer | None = None
+        self.mp_form_routers: nn.ModuleDict | None = None
+        self.mp_form_gate: nn.Sequential | None = None
         if self.cfg.math_physics_subloop is not None:
             self.attach_math_physics_subloop(*self.cfg.math_physics_subloop)
+        if self.cfg.mp_formulation_subloop is not None:
+            self.attach_mp_formulation_subloop(*self.cfg.mp_formulation_subloop)
 
     def attach_math_physics_subloop(self, mp_start: int, mp_end: int) -> None:
         assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end, (
@@ -228,6 +236,40 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             for li in range(mp_start, mp_end + 1)
         })
 
+    def attach_mp_formulation_subloop(self, mp_start: int, mp_end: int) -> None:
+        assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end, (
+            f"Math/Physics formulation sub-loop [{mp_start}, {mp_end}] must lie within Core [{self.cfg.loop_start}, {self.cfg.loop_end}]"
+        )
+        self.cfg = Qwen4Loop64Config(
+            **{**self.cfg.__dict__, "mp_formulation_subloop": (int(mp_start), int(mp_end))}
+        )
+        self.bridge_mp_form = Qwen4SinkhornMHCMixer(
+            hidden_size=self.cfg.hidden_size,
+            hc_count=self.cfg.hc_count,
+            sinkhorn_iters=self.cfg.sinkhorn_iters,
+            eps=self.cfg.eps,
+        )
+        self.mp_form_routers = nn.ModuleDict({
+            str(li): Qwen4PassRouterAdapter(self.cfg.hidden_size, self.cfg.num_experts, self.cfg.router_adapter_rank)
+            for li in range(mp_start, mp_end + 1)
+        })
+        self.mp_form_gate = nn.Sequential(
+            nn.Linear(self.cfg.stream_dim, 64),
+            nn.SiLU(),
+            nn.Linear(64, 1),
+        )
+
+    def get_router_adapter(self, layer_idx: int, pass_idx: int) -> nn.Module | None:
+        """Return the zero-init pass-specific router adapter for `(layer_idx, pass_idx)` (`1`=base, `2`=Pass2, `3`=MP-Verify, `4`=MP-Form)."""
+        key = str(layer_idx)
+        if pass_idx == 2 and key in self.pass2_routers:
+            return self.pass2_routers[key]
+        if pass_idx == 3 and self.mp_routers is not None and key in self.mp_routers:
+            return self.mp_routers[key]
+        if pass_idx == 4 and self.mp_form_routers is not None and key in self.mp_form_routers:
+            return self.mp_form_routers[key]
+        return None
+
     def forward_layers(
         self,
         layers: nn.ModuleList,
@@ -236,10 +278,11 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         *,
         use_mord_spec: bool = False,
         enable_mp_subloop: bool = True,
+        enable_mp_formulation: bool = True,
         force_mp_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Execute `Prelude [0..11] -> Core [12..35] Pass-1 -> Core [12..35] Pass-2 (optional MoRD)
-        -> Conditional Math/Physics Sub-Loop L_MP -> Coda [36..39]`.
+        """Execute `Prelude [0..11] -> Core [12..35] Pass-1 (+ optional SB3 MP-Form) -> Core [12..35] Pass-2 (optional MoRD)
+        -> Conditional SB8 Math/Physics Verification Sub-Loop -> Coda [36..39]`.
         `layer_call_fn(layer_idx, layer_mod, h, pass_idx)` isolates cache & pass-specific routing cleanly.
         """
         cfg = self.cfg
@@ -247,6 +290,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             "effective_main_layers": cfg.effective_main_layers,
             "mord_skip_ratio": 0.0,
             "mp_trigger_ratio": 0.0,
+            "mp_form_trigger_ratio": 0.0,
             "taps": {},
         }
 
@@ -257,12 +301,35 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         h_entry = h
         telemetry["taps"]["L11"] = h_entry
 
-        # 2. Core Pass-1 L12..L35 (24L)
+        # 2. Core Pass-1 L12..L35 (24L) + optional SB3 [12, 15] Symbolic Formulation micro-loop
         h_mp_entry_p1: torch.Tensor | None = None
+        h_mp_form_entry: torch.Tensor | None = None
         for li in range(cfg.loop_start, cfg.loop_end + 1):
             if cfg.math_physics_subloop is not None and li == cfg.math_physics_subloop[0]:
                 h_mp_entry_p1 = h
+            if cfg.mp_formulation_subloop is not None and li == cfg.mp_formulation_subloop[0]:
+                h_mp_form_entry = h
             h = layer_call_fn(li, layers[li], h, 1)
+            if (
+                enable_mp_subloop
+                and enable_mp_formulation
+                and cfg.mp_formulation_subloop is not None
+                and self.bridge_mp_form is not None
+                and self.mp_form_gate is not None
+                and li == cfg.mp_formulation_subloop[1]
+            ):
+                mf_s, mf_e = cfg.mp_formulation_subloop
+                anchor_f = h_mp_form_entry if h_mp_form_entry is not None else h_entry
+                s_form = torch.sigmoid(self.mp_form_gate((h - anchor_f).detach().to(self.mp_form_gate[0].weight.dtype)).float()).squeeze(-1)
+                mf_mask = force_mp_mask if force_mp_mask is not None else (s_form >= cfg.mp_trigger_threshold)
+                telemetry["mp_form_trigger_ratio"] = float(mf_mask.float().mean().item())
+                if self.training or bool(mf_mask.any()):
+                    h_mf_in = self.bridge_mp_form.prepare_reentry(anchor_f, h)
+                    h_mf_run = h_mf_in
+                    for mli in range(mf_s, mf_e + 1):
+                        h_mf_run = layer_call_fn(mli, layers[mli], h_mf_run, 4)
+                    h_mf_merged = self.bridge_mp_form.merge_output(h, h_mf_run)
+                    h = h_mf_merged if (self.training and force_mp_mask is None) else torch.where(mf_mask.unsqueeze(-1), h_mf_merged, h)
             if li == 23:
                 telemetry["taps"]["L23_p1"] = h
         h_pass1 = h
