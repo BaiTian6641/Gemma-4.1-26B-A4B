@@ -324,6 +324,7 @@ class Qwen4SurgicalMoEBank(nn.Module):
         global_clip_scale: float = 1.0,
         grad_scale: float = 1.0,
         refresh_packed_cache: bool = True,
+        compute_device: torch.device | None = None,
     ) -> int:
         """Apply deferred APOLLO step ONLY to hit trainable specialist `Block16FP8MasterMatrix` weights."""
         if not self._pending_grads:
@@ -337,6 +338,7 @@ class Qwen4SurgicalMoEBank(nn.Module):
         touched_eids: set[int] = set()
         updated_matrices = 0
         eff_scale = float(global_clip_scale) * float(grad_scale)
+        cdev = compute_device or (self.residency_device if self.residency_device.type == "cuda" else None)
 
         for (eid, proj), grad in list(self._pending_grads.items()):
             if eid not in self.active_masters or eid not in self.trainable_specialist_ids:
@@ -349,6 +351,7 @@ class Qwen4SurgicalMoEBank(nn.Module):
                 master=master,
                 grad_gpu=scaled_grad,
                 grad_scale=1.0,
+                compute_device=cdev,
             )
             touched_eids.add(eid)
             updated_matrices += 1

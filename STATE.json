@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T15:24:00-06:00",
+  "updated_at": "2026-12-04T16:45:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -907,16 +907,103 @@
     }
   },
   "qwen4_migration_roadmap": {
-    "status": "q27_2_locked_64l_plus_math_physics_subloop_specloop_dspark_gemini4_voice_executing_phase_q0",
+    "status": "phases_q0_q1_q2_all_passed_ready_for_phase_q3_stage1_and_voice_v3_training",
     "decision_id": "Q27.2",
     "master_plan": "docs/QWEN4_MIGRATION_MASTER_PLAN.md",
     "campaign_config": "configs/campaign_qwen4_35b_a3b_nvfp4_omni_rsi.json",
     "base_model": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
     "locked_enhancements": {
       "edge_friendly_middle_loop": "40L -> 64L strictly capped main loop (Prelude L0..L11 + Core L12..L35 x 2 + Coda L36..L39, 0 extra expert weights, Pass2RouterAdapter r=32 + mHC, zero 1M KV bloat via B-KV1/SharedKV)",
-      "math_physics_targeted_subloop": "Empirical causal-knockout + hidden-curvature + differential-affinity layer probe locates exact 4-8L Math/Physics QSA super-block L_MP in [12, 35]; triggers 1 conditional extra latent pass strictly on high-curvature math/physics tokens (10-20% trigger, <1.5% amortized edge overhead, 0 tax on casual dialogue, mHC + Pass3RouterAdapter r=32 + Picard verify)",
-      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP + flashinfer-cubin -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + SpecLoop-MP + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
-      "voice_migration": "100% full Gemini-4 lively Neighbor-Friend 8-axis + UW InterEGR 397 6-axis voice migration (0 external teacher prose, dual-mode thinking, SLAP loop-onset penalty, >=64K voice retention, orthogonal voice-subspace projection)"
+      "math_physics_targeted_subloop": "Empirically probed Dual-Anchor SpecLoop-MP: Formulation SB3 [L12..L15] (#1 4.68x selectivity, MP_ko=+0.2339 vs Gen_ko=-0.0600, L14 GDN +0.3515 curvature peak) + Verification SB8 [L32..L35] (#1 absolute MP_ko=+0.5724, 2.43x over Gen, L35 QSA +0.7648 NLL gain); General Dialogue hub L31(QSA) (-0.4546 Math-vs-Chat curvature) strictly excluded from Math loops & protected by rank-32 OrthogonalVoiceSubspaceProjector",
+      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP-3 + flashinfer-cubin SM120 (120.8/284.1 tok/s) -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + Dual-Anchor SpecLoop-MP + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
+      "voice_migration": "100% full Gemini-4 lively Neighbor-Friend 8-axis + UW InterEGR 397 6-axis voice migration (0 external teacher prose, dual-mode 70/30 thinking, SLAP loop-onset penalty, >=64K voice retention, L31 orthogonal voice-subspace projection)"
+    },
+    "phase_q0_verified_receipts": {
+      "q0_a_vllm_maxperf_mtp3": {
+        "pp_layer_partition": "29,11",
+        "flashinfer_cubin": "flashinfer-cubin==0.7.6.post1 + flashinfer-jit-cache-sm120f==0.7.6.post1+cu130",
+        "mtp_speculative_tokens": 3,
+        "mtp_mean_acceptance_len": 2.36,
+        "gpu_kv_cache_tokens": 346532,
+        "max_model_len": 262144,
+        "ddr5_kv_offload_gib": 12,
+        "bs1_tok_per_s": 120.8,
+        "bs4_agg_tok_per_s": 284.1,
+        "speedup_vs_gemma41_v6b_x": 6.16
+      },
+      "q0_b_siliconbench_omni_live_mcp12": {
+        "report_path": "work/reports/SILICONBENCH_OMNI_qwen4_35b_nvfp4_mcp12_flagship12.json",
+        "attempt_0_passed": "5/12 (41.67%)",
+        "final_passed": "8/12 (66.67%)",
+        "audited_mcp_tool_calls": 188,
+        "omni_7axis_composite": 70.24,
+        "omni_7axis_delta_vs_single_shot": "+23.39",
+        "l5_omni_passed": "3/3 (100%)",
+        "l1_foundation_passed": "2/2 (100%)",
+        "l4_epic_ff_explosion_zero_hint_ppa": 111.35,
+        "radar_7axis_final": {
+          "semantic_understanding": 85.71,
+          "route_execution": 56.82,
+          "fault_mastery": 85.23,
+          "in_route_planning": 50.0,
+          "systems_orchestration_ppa": 63.92,
+          "engineering_reporting": 100.0,
+          "team_collaboration": 50.0
+        }
+      },
+      "q0_c_4pillar_pre_migration_baseline": {
+        "report_path": "work/reports/QWEN4_PHASE_Q0_4PILLAR_BASELINE.json",
+        "pillar_1_8axis_feel_composite": 0.9224,
+        "pillar_1_weak_axes_targets": {"proportional_pacing": 0.614, "grounded_pov_and_anti_template": 0.8032},
+        "pillar_2_uw_esl118_interegr397": {"passed": "0/5", "mean_score": 0.3459},
+        "pillar_3_web_research_anti_injection": {"passed": "2/5", "mean_reward": 0.5667},
+        "pillar_4_long_context_silicon_and_voice": {
+          "actual_prompt_tokens": 115645,
+          "elapsed_s": 41.52,
+          "needles_found": "3/3",
+          "ledger_compaction_passed": true,
+          "post_long_context_feel_8axis": 0.9986
+        }
+      }
+    },
+    "phase_q1_verified_receipts": {
+      "q1_probe_empirical_40l_math_physics_attribution": {
+        "report_path": "work/reports/QWEN4_MATH_PHYSICS_LAYER_PROBE.json",
+        "loader_fidelity": "exact OCP MXFP8 E8M0 + NVFP4 + zero-copy mmap 128-shard FP8 Engram PLE (5.65 GB VRAM, sanity NLL=2.055)",
+        "probes_evaluated": "8 Math/Physics vs 8 General Chat (mp_base_nll=2.3324, gen_base_nll=3.2994, 104.5s)",
+        "primary_verify_anchor": {"superblock": "SB8_L32_L35", "layers": [32, 35], "mp_ko": 0.5724, "gen_ko": 0.2359, "ratio": 2.4265, "l35_qsa_nll_drop_mp": 0.7648},
+        "formulation_anchor": {"superblock": "SB3_L12_L15", "layers": [12, 15], "mp_ko": 0.2339, "gen_ko": -0.06, "ratio": 4.678, "l14_gdn_curv_diff": 0.3515},
+        "protected_chat_voice_hub": {"superblock": "SB7_L28_L31", "hub_layer": 31, "l31_qsa_curv_diff_mp_minus_gen": -0.4546}
+      },
+      "q1_gate0_dual_blackwell_real_35b": {
+        "report_path": "work/reports/QWEN4_PHASE_Q1_GATE0_REPORT.json",
+        "unit_pytest": "9/9 passed in 1.47s (test_qwen4_loop64_specloop_dspark + test_qwen4_phase_q1_gate0)",
+        "status": "PASSED",
+        "load_vram_gb": 5.651,
+        "peak_train_vram_gb": 13.22,
+        "sanity_40l_nll": 2.0548,
+        "step0_64l_dual_mp_max_abs_diff": 0.0,
+        "packed_2doc_seg2_kl_div": 0.004538,
+        "buggy_flat_mask_kl_ref": 3.2362,
+        "kl_isolation_factor_x": 713.1,
+        "frozen_l5_and_192_generalist_zero_byte_drift": true,
+        "updated_specialist_expert_matrices": 2802,
+        "coat_compression_ratio": 1.778,
+        "surgical_ckpt_gb": 9.588
+      }
+    },
+    "phase_q2_verified_receipts": {
+      "report_path": "work/reports/QWEN4_PHASE_Q2_CORPUS_GATE1_MANIFEST.json",
+      "status": "PASSED",
+      "out_dir": "work/qwen4_q2_shards",
+      "num_shards": 16,
+      "total_clean_records": 24424,
+      "num_domains": 13,
+      "voice_v3_orpo_pairs": 40,
+      "max_shard_domain_drift_pct": 0.0684,
+      "benchmark_contamination_leaks": 0,
+      "total_shard_bytes_mb": 612.3,
+      "elapsed_s": 24.6
     },
     "verified_hardware_architecture": {
       "transformers_class": "Qwen4ExpForConditionalGeneration (1227/1312 exact key match; remaining 85 = 40x2 fused 3D expert banks + 5 sharded Engram PLE)",
@@ -950,11 +1037,11 @@
       "surgical_training_policy": "Freeze Engram PLE (20.52 GB) + embed_tokens + L0..L11 + 192/256 generalist experts; update only L12..L39 Top-64/256 domain-isolated specialist experts (4x16 subspaces) + routers/shared_expert/HC/QSA/Vision-Top4 (3.8-6.2 GB trainable state)"
     },
     "phases": {
-      "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "pending",
-      "phase_q1_qwen4_split_memory_qat_engine_gate0": "pending",
-      "phase_q2_unified_9track_and_1m_corpus_gate1": "pending",
-      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "pending",
-      "phase_q4_dual_mode_9track_guard_rsi_rounds": "pending",
+      "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "completed",
+      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed",
+      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed",
+      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "ready_to_launch",
+      "phase_q4_dual_mode_9track_guard_rsi_rounds": "scripted_ready",
       "phase_q5_full_zero_contamination_audit_and_release": "pending"
     }
   }

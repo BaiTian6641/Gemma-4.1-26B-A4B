@@ -439,9 +439,12 @@ class LoadedQwen4SurgicalBundle:
         exp_sq = self.total_pending_expert_grad_sq_norm() * (grad_scale**2)
         total_norm = math.sqrt(max(0.0, backbone_grad_sq_norm + exp_sq))
         clip_scale = min(1.0, max_grad_norm / (total_norm + 1e-6)) if max_grad_norm > 0 else 1.0
+        step_dev = self.secondary_device if (self.secondary_device is not None and self.secondary_device.type == "cuda") else self.device
         updated = 0
         for bank in self.moe_banks:
-            updated += bank.apply_accumulated_step(lr=lr, global_clip_scale=clip_scale, grad_scale=grad_scale)
+            updated += bank.apply_accumulated_step(
+                lr=lr, global_clip_scale=clip_scale, grad_scale=grad_scale, compute_device=step_dev
+            )
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
 
     def save_surgical_checkpoint(self, slot_dir: Path, *, step: int = 0, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
