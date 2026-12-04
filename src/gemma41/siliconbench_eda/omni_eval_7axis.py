@@ -58,7 +58,11 @@ def verify_write_as_you_go_ledger(
     obj: dict[str, Any] = {}
     if ledger_raw.strip():
         try:
-            obj = json.loads(ledger_raw)
+            parsed = json.loads(ledger_raw)
+            if isinstance(parsed, dict):
+                obj = parsed
+            else:
+                violations.append(f"STATE_LEDGER_MUST_BE_JSON_OBJECT:got_{type(parsed).__name__}")
         except Exception as exc:
             violations.append(f"INVALID_STATE_LEDGER_JSON:{exc}")
 
@@ -73,7 +77,7 @@ def verify_write_as_you_go_ledger(
             cps = obj.get("compaction_checkpoints") or []
             if not isinstance(cps, list) or len(cps) < 1:
                 violations.append("MISSING_COMPACTION_CHECKPOINT_SEAL")
-        if ground_truth_metrics:
+        if ground_truth_metrics and isinstance(metrics, dict):
             for k, truth in ground_truth_metrics.items():
                 if k in metrics:
                     try:
@@ -85,6 +89,8 @@ def verify_write_as_you_go_ledger(
                         violations.append(f"LEDGER_NON_NUMERIC_METRIC:{k}")
 
     est_tokens = max(1, total_bytes // 4)
+    raw_dec = obj.get("decisions") if isinstance(obj, dict) else None
+    raw_cps = obj.get("compaction_checkpoints") if isinstance(obj, dict) else None
     return {
         "passed": len(violations) == 0,
         "violations": violations,
@@ -92,8 +98,8 @@ def verify_write_as_you_go_ledger(
             "working_memory_bytes": total_bytes,
             "est_working_memory_tokens": est_tokens,
             "budget_bytes": max_total_bytes,
-            "n_decisions": len(obj.get("decisions") or []),
-            "n_compaction_checkpoints": len(obj.get("compaction_checkpoints") or []),
+            "n_decisions": len(raw_dec) if isinstance(raw_dec, list) else 0,
+            "n_compaction_checkpoints": len(raw_cps) if isinstance(raw_cps, list) else 0,
         },
     }
 

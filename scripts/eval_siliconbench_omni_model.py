@@ -319,24 +319,32 @@ def _parse_submitted_files(
         # Fallback: map fenced code blocks onto editable paths by extension
         editable = _target_editable_paths(task)
         fences = [(m.group(1).lower().strip(), m.group(2).strip("\r\n") + "\n") for m in _FENCE_RE.finditer(body)]
+        used_fence_idxs: set[int] = set()
         for rel in editable:
             ext = Path(rel).suffix.lower()
-            for lang, code in fences:
+            for fi, (lang, code) in enumerate(fences):
+                if fi in used_fence_idxs:
+                    continue
                 if ext == ".sv" and lang in ("systemverilog", "sv", "verilog", "v") and "module " in code:
                     out[rel] = code
                     parsed_paths.append(rel)
+                    used_fence_idxs.add(fi)
                     break
                 if ext == ".json" and lang in ("json", ""):
                     try:
-                        json.loads(code)
+                        parsed_j = json.loads(code)
+                        if rel == "STATE_LEDGER.json" and not isinstance(parsed_j, dict):
+                            continue
                         out[rel] = code
                         parsed_paths.append(rel)
+                        used_fence_idxs.add(fi)
                         break
                     except Exception:
                         pass
                 if ext == ".tcl" and lang in ("tcl", ""):
                     out[rel] = code
                     parsed_paths.append(rel)
+                    used_fence_idxs.add(fi)
                     break
     return out, parsed_paths
 
