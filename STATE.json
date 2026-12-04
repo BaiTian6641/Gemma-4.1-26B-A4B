@@ -907,14 +907,15 @@
     }
   },
   "qwen4_migration_roadmap": {
-    "status": "q27_1_locked_64l_loop_specloop_dspark_gemini4_voice_executing_phase_q0",
-    "decision_id": "Q27.1",
+    "status": "q27_2_locked_64l_plus_math_physics_subloop_specloop_dspark_gemini4_voice_executing_phase_q0",
+    "decision_id": "Q27.2",
     "master_plan": "docs/QWEN4_MIGRATION_MASTER_PLAN.md",
     "campaign_config": "configs/campaign_qwen4_35b_a3b_nvfp4_omni_rsi.json",
     "base_model": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
     "locked_enhancements": {
-      "edge_friendly_middle_loop": "40L -> 64L strictly capped (Prelude L0..L11 + Core L12..L35 x 2 + Coda L36..L39, 0 extra expert weights, Pass2RouterAdapter r=32 + mHC, zero 1M KV bloat via B-KV1/SharedKV)",
-      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP + flashinfer-cubin -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
+      "edge_friendly_middle_loop": "40L -> 64L strictly capped main loop (Prelude L0..L11 + Core L12..L35 x 2 + Coda L36..L39, 0 extra expert weights, Pass2RouterAdapter r=32 + mHC, zero 1M KV bloat via B-KV1/SharedKV)",
+      "math_physics_targeted_subloop": "Empirical causal-knockout + hidden-curvature + differential-affinity layer probe locates exact 4-8L Math/Physics QSA super-block L_MP in [12, 35]; triggers 1 conditional extra latent pass strictly on high-curvature math/physics tokens (10-20% trigger, <1.5% amortized edge overhead, 0 tax on casual dialogue, mHC + Pass3RouterAdapter r=32 + Picard verify)",
+      "orthogonal_speculation": "Phase Q0 native Qwen4ExpMTP + flashinfer-cubin -> Phase Q1-Q4 SpecLoop (MoRD 80% bypass + SpecLoop-MP + B-KV1 + 28L suffix verify) x DSpark (5L parallel block + rank-256 Markov + FR-Spec 32K FP8 on RTX 5070 Ti)",
       "voice_migration": "100% full Gemini-4 lively Neighbor-Friend 8-axis + UW InterEGR 397 6-axis voice migration (0 external teacher prose, dual-mode thinking, SLAP loop-onset penalty, >=64K voice retention, orthogonal voice-subspace projection)"
     },
     "verified_hardware_architecture": {

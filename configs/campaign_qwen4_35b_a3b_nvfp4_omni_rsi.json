@@ -67,7 +67,18 @@
       "zero_extra_expert_weights_edge_friendly": true,
       "pass2_router_adapter_rank": 32,
       "mhc_non_expansive_sphere_projection": true,
-      "pass2_kv_policy": "b_kv1_rope_commutative_or_shared_kv_zero_1m_bloat"
+      "pass2_kv_policy": "b_kv1_rope_commutative_or_shared_kv_zero_1m_bloat",
+      "math_physics_targeted_subloop": {
+        "enabled": true,
+        "discovery_protocol": "empirical_causal_knockout_delta_nll_plus_hidden_curvature_plus_differential_expert_affinity_on_qwen4_40L",
+        "candidate_anchor_granularity": "1_to_2_qsa_superblocks_4_to_8_layers_within_L12_L35",
+        "extra_latent_passes_on_math_physics_tokens": 1,
+        "conditional_token_trigger_ratio_target": [0.10, 0.20],
+        "zero_overhead_on_general_dialogue": true,
+        "amortized_edge_compute_overhead_pct_max": 1.5,
+        "pass3_router_adapter_rank": 32,
+        "parallel_picard_verify": true
+      }
     },
     "orthogonal_speculation": {
       "phase_q0_vllm_native_mtp": true,
