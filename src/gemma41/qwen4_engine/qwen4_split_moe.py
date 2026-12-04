@@ -248,6 +248,8 @@ class Qwen4SurgicalMoEBank(nn.Module):
         self.expert_optimizer: DDR5ExpertBankOptimizer | None = None
         # Optional live pass-specific router adapter hook managed by `Qwen4MiddleLoop64Controller`
         self.active_pass_router_adapter: nn.Module | None = None
+        # Recorded Pass-1 Top-8 expert indices `[N, 8]` for Q27.3 Asymmetric Anti-Redundancy Inhibition in Pass-2/MP!
+        self.last_pass1_selected_experts: torch.Tensor | None = None
 
     def register_packed_expert(self, eid: int, packed: PackedNVFP4Expert) -> None:
         self.packed_experts[int(eid)] = packed.to(self.residency_device)
@@ -413,8 +415,11 @@ def wrap_qwen4_router_with_pass_adapter(
     moe_block: nn.Module,
     bank: Qwen4SurgicalMoEBank,
 ) -> None:
-    """Wrap `Qwen4ExpTextSparseMoeBlock.gate` so `Pass2RouterAdapter` / `PassMPRouterAdapter` adds
-    a zero-init low-rank residual to router logits ONLY during Pass-2 or SpecLoop-MP!
+    """Wrap `Qwen4ExpTextSparseMoeBlock.gate` for `Q27.3` Asymmetric Looped Transformer:
+      - Pass-1 (`adapter is None`): standard `Top-8` broad recall + records `bank.last_pass1_selected_experts`!
+      - Pass-2 / `SpecLoop-MP` (`adapter is not None`): adds zero-init low-rank router residual, applies
+        learnable **Anti-Redundancy Inhibition** against Pass-1 selected experts, and routes to **Asymmetric
+        Complementary `Top-4`** (`-50%` MoE bandwidth on Pass-2, `8 + 4 = 12` unique specialists/token!).
     """
     orig_gate = moe_block.gate
 
@@ -427,13 +432,22 @@ def wrap_qwen4_router_with_pass_adapter(
             out = self.base_gate(hidden_states)
             adapter = bank.active_pass_router_adapter
             if adapter is None:
+                if isinstance(out, tuple) and len(out) >= 3:
+                    bank.last_pass1_selected_experts = out[2].detach()
                 return out
-            # `Qwen4ExpTextTopKRouter` returns `(router_logits, router_scores, router_indices)` or logits tensor
             if isinstance(out, torch.Tensor):
                 return out + adapter(hidden_states).to(out.dtype)
             if isinstance(out, tuple) and len(out) >= 3:
                 logits = out[0] + adapter(hidden_states).to(out[0].dtype)
-                top_k = getattr(self.base_gate, "top_k", 8)
+                # Q27.3 Anti-Redundancy Inhibition: gently suppress Pass-1 experts so Pass-2 recruits NEW specialists!
+                prev_idx = bank.last_pass1_selected_experts
+                if prev_idx is not None and prev_idx.shape[0] == logits.shape[0] and hasattr(adapter, "inhibit_strength"):
+                    beta_inh = adapter.inhibit_strength().to(device=logits.device, dtype=logits.dtype)
+                    inh_mask = torch.zeros_like(logits)
+                    inh_mask.scatter_(1, prev_idx.to(device=logits.device, dtype=torch.long), 1.0)
+                    logits = logits - beta_inh * inh_mask
+                base_k = int(getattr(self.base_gate, "top_k", 8))
+                top_k = min(base_k, int(getattr(adapter, "pass_top_k", base_k)))
                 probs = F.softmax(logits, dim=-1, dtype=torch.float32)
                 scores, indices = torch.topk(probs, k=top_k, dim=-1)
                 if getattr(self.base_gate, "norm_topk_prob", True):

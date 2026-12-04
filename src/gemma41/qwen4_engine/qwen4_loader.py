@@ -56,6 +56,7 @@ PROTECT_EXACT_ADAMW_PATTERNS: tuple[str, ...] = (
     "scale",
     "bridge_pass2",
     "bridge_mp",
+    "asym_skip_bridges",
     "pass2_routers",
     "mp_routers",
     "mp_form_routers",

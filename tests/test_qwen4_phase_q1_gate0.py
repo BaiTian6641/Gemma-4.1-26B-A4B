@@ -143,8 +143,14 @@ def test_dual_anchor_specloop_mp_zero_step0_diff_and_zero_chat_tax() -> None:
     h_loop, tel = ctrl.forward_layers(layers, x, _call, force_mp_mask=torch.ones(1, 6, dtype=torch.bool))
     assert float((h_loop - h_ref).abs().max().item()) == 0.0
     assert any(p == 4 for _, p in calls) and any(p == 3 for _, p in calls)
-    assert ctrl.get_router_adapter(14, 4) is not None
-    assert ctrl.get_router_adapter(35, 3) is not None
+    # Q27.3 Asymmetric Topology check: SB4 [16..19] and L31 Voice Hub MUST be skipped in Pass-2!
+    p2_layers_called = {li for li, p in calls if p == 2}
+    assert len(p2_layers_called) == 19 and all(sk not in p2_layers_called for sk in (16, 17, 18, 19, 31))
+    assert cfg.effective_main_layers == 59 <= 64
+    assert ctrl.bridge_pass2.beta_inject.tolist() == [0.15000000596046448, 0.15000000596046448, 0.8500000238418579, 0.8500000238418579]
+    assert ctrl.get_router_adapter(14, 4) is not None and ctrl.get_router_adapter(14, 4).pass_top_k == 4
+    assert ctrl.get_router_adapter(35, 3) is not None and ctrl.get_router_adapter(35, 3).pass_top_k == 4
+    assert ctrl.get_router_adapter(31, 2) is None  # L31 Voice Hub strictly protected!
 
     # Casual dialogue (force_mp_mask=all-False) -> ZERO pass-3 or pass-4 calls!
     calls.clear()

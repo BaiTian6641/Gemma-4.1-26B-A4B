@@ -46,6 +46,17 @@ class Qwen4Loop64Config:
     num_experts: int = 256
     router_adapter_rank: int = 32
     spec_rank: int = 128
+    # Q27.3 Asymmetric Looped Transformer (`AsymLoop-64`) controls:
+    # 1. Asymmetric Topology: skip empirically flat SB4 [16..19] (0.83x) & protect L31 Voice Hub (-0.4546) in Pass-2
+    asymmetric_loop_enabled: bool = True
+    pass2_skip_layers: tuple[int, ...] = (16, 17, 18, 19, 31)
+    # 2. Asymmetric Expert Width: Top-8 broad recall in Pass-1 -> complementary Top-4 (-50% MoE BW!) in Pass-2/MP
+    pass1_top_k: int = 8
+    pass2_top_k: int = 4
+    mp_top_k: int = 4
+    anti_redundancy_beta_init: float = 0.5
+    # 3. Asymmetric 4-Stream mHC: streams [0,1] invariant lexical/voice highway vs [2,3] deep latent scratchpad
+    stream_beta_init: tuple[float, float, float, float] = (0.15, 0.15, 0.85, 0.85)
     # Empirically probed Math/Physics super-blocks (inclusive within [12, 35], Q27.2 calibrated on Qwen4-35B-A3B):
     # Primary: SB8 [32, 35] (#1 absolute Math/Physics knockout +0.5724, L35 QSA +0.7648 NLL gain)
     # Optional Formulation: SB3 [12, 15] (#1 selectivity 4.68x, L14 GDN +0.3515 curvature peak, 0 chat damage)
@@ -57,9 +68,13 @@ class Qwen4Loop64Config:
     eps: float = 1e-6
 
     @property
+    def pass2_active_layers(self) -> tuple[int, ...]:
+        skip = set(self.pass2_skip_layers) if self.asymmetric_loop_enabled else set()
+        return tuple(li for li in range(self.loop_start, self.loop_end + 1) if li not in skip)
+
+    @property
     def effective_main_layers(self) -> int:
-        core_len = self.loop_end - self.loop_start + 1
-        return self.num_physical_layers + core_len * (self.loop_passes - 1)
+        return self.num_physical_layers + len(self.pass2_active_layers) * (self.loop_passes - 1)
 
     @property
     def stream_dim(self) -> int:
@@ -76,7 +91,14 @@ def sinkhorn_knopp_birkhoff(logits: torch.Tensor, iters: int = 16, eps: float = 
 
 
 class Qwen4SinkhornMHCMixer(nn.Module):
-    """4-Stream Manifold-Constrained Hyper-Connection Re-Entry Bridge (FP32 exact, non-expansive)."""
+    """Asymmetric 4-Stream Manifold-Constrained Hyper-Connection Re-Entry Bridge (FP32 exact, non-expansive).
+
+    Asymmetric Stream Partition (`Q27.3`):
+      - Streams `[0, 1]` (Fast/Invariant Anchor): carry syntax, 1M retrieved facts, and Gemini-4 Voice with strong
+        diagonal retention (`+10.0` logit bias) and conservative injection (`beta=0.15`).
+      - Streams `[2, 3]` (Deep Iterative Latent Scratchpad): allow controlled cross-stream synthesis (`+4.0/+1.2`)
+        and high displacement injection (`beta=0.85`) for multi-step latent reasoning.
+    """
 
     def __init__(
         self,
@@ -85,17 +107,30 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         hc_count: int = 4,
         sinkhorn_iters: int = 16,
         eps: float = 1e-6,
+        stream_beta_init: tuple[float, ...] | None = None,
+        asymmetric_streams: bool = True,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.hc_count = hc_count
         self.sinkhorn_iters = sinkhorn_iters
         self.eps = eps
-        # Initialize strongly diagonal (+8*I) so step-0 Birkhoff matrix == Identity (0 shock)
-        init_logits = torch.eye(hc_count, dtype=torch.float32) * 8.0
+        if asymmetric_streams and hc_count == 4:
+            init_logits = torch.eye(hc_count, dtype=torch.float32) * 8.0
+            # Fast/Voice highway streams [0, 1] strongly diagonal; Deep scratchpad streams [2, 3] cross-coupled
+            init_logits[0, 0] = 10.0
+            init_logits[1, 1] = 10.0
+            init_logits[2, 2] = 4.0
+            init_logits[3, 3] = 4.0
+            init_logits[2, 3] = 1.2
+            init_logits[3, 2] = 1.2
+            beta_vals = list(stream_beta_init) if (stream_beta_init and len(stream_beta_init) == 4) else [0.15, 0.15, 0.85, 0.85]
+        else:
+            init_logits = torch.eye(hc_count, dtype=torch.float32) * 8.0
+            beta_vals = [0.5] * hc_count
         self.mix_logits = nn.Parameter(init_logits)
         self.norm_delta_w = nn.Parameter(torch.ones(hc_count, hidden_size, dtype=torch.float32))
-        self.beta_inject = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+        self.beta_inject = nn.Parameter(torch.tensor(beta_vals, dtype=torch.float32))  # [hc_count]
         # Zero-init exit gate guarantees exact 0.0 step-0 forward diff vs native 40L
         self.alpha_gate = nn.Parameter(torch.zeros(hc_count * hidden_size, dtype=torch.float32))
 
@@ -109,15 +144,16 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         e4 = h_entry.float().view(bsz, seq, self.hc_count, self.hidden_size)
         d4 = h_prev.float().view(bsz, seq, self.hc_count, self.hidden_size) - e4
 
-        # Birkhoff doubly-stochastic cross-stream mixing on anchor streams
+        # Birkhoff doubly-stochastic asymmetric cross-stream mixing on anchor streams
         p_mat = self.birkhoff_matrix()  # [4, 4]
         e_mix = torch.einsum("ij,btjd->btid", p_mat, e4)
 
-        # Per-stream RMSNorm on displacement
+        # Per-stream RMSNorm + asymmetric per-stream injection gain `beta_inject [4]`
         rms_d = torch.rsqrt(d4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         d_norm = d4 * rms_d * self.norm_delta_w.view(1, 1, self.hc_count, self.hidden_size)
+        beta_v = self.beta_inject.view(1, 1, self.hc_count, 1)
 
-        h_in = e_mix + self.beta_inject * d_norm
+        h_in = e_mix + beta_v * d_norm
         # Loop60 M3 non-expansive spherical clamp: RMS(h_in) <= RMS(h_entry)
         rms_entry = torch.sqrt(e4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         rms_in = torch.sqrt(h_in.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -134,14 +170,30 @@ class Qwen4SinkhornMHCMixer(nn.Module):
 
 
 class Qwen4PassRouterAdapter(nn.Module):
-    """Loop60-proven (+6.8 sigma) zero-init low-rank cross-pass router residual (`2048 -> 32 -> 256`)."""
+    """Loop60-proven (+6.8 sigma) zero-init low-rank cross-pass router residual (`2048 -> 32 -> 256`)
+    with `Q27.3` Asymmetric Width (`pass_top_k=4`) and Learnable Anti-Redundancy Inhibition against Pass-1 experts!
+    """
 
-    def __init__(self, hidden_size: int = 2048, num_experts: int = 256, rank: int = 32) -> None:
+    def __init__(
+        self,
+        hidden_size: int = 2048,
+        num_experts: int = 256,
+        rank: int = 32,
+        *,
+        pass_top_k: int = 4,
+        anti_redundancy_beta: float = 0.5,
+    ) -> None:
         super().__init__()
+        self.pass_top_k = int(pass_top_k)
         self.down = nn.Linear(hidden_size, rank, bias=False)
         self.up = nn.Linear(rank, num_experts, bias=False)
+        # Learnable softplus inhibition strength suppressing Pass-1 experts so Pass-2 recruits complementary specialists
+        self.inhibit_raw = nn.Parameter(torch.tensor(float(anti_redundancy_beta), dtype=torch.float32))
         nn.init.normal_(self.down.weight, std=1.0 / math.sqrt(hidden_size))
         nn.init.zeros_(self.up.weight)
+
+    def inhibit_strength(self) -> torch.Tensor:
+        return F.softplus(self.inhibit_raw)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w_dtype = self.down.weight.dtype
@@ -191,19 +243,40 @@ class Qwen4MiddleLoop64Controller(nn.Module):
     def __init__(self, cfg: Qwen4Loop64Config | None = None) -> None:
         super().__init__()
         self.cfg = cfg or Qwen4Loop64Config()
-        assert self.cfg.effective_main_layers == 64, (
-            f"Locked Q27.1 rule: main loop must cap strictly at 64 layers, got {self.cfg.effective_main_layers}"
+        assert self.cfg.effective_main_layers <= 64, (
+            f"Locked Q27.1/Q27.3 rule: main loop must cap <= 64 layers, got {self.cfg.effective_main_layers}"
         )
         self.bridge_pass2 = Qwen4SinkhornMHCMixer(
             hidden_size=self.cfg.hidden_size,
             hc_count=self.cfg.hc_count,
             sinkhorn_iters=self.cfg.sinkhorn_iters,
             eps=self.cfg.eps,
+            stream_beta_init=self.cfg.stream_beta_init,
+            asymmetric_streams=self.cfg.asymmetric_loop_enabled,
         )
         self.pass2_routers = nn.ModuleDict({
-            str(li): Qwen4PassRouterAdapter(self.cfg.hidden_size, self.cfg.num_experts, self.cfg.router_adapter_rank)
-            for li in range(self.cfg.loop_start, self.cfg.loop_end + 1)
+            str(li): Qwen4PassRouterAdapter(
+                self.cfg.hidden_size,
+                self.cfg.num_experts,
+                self.cfg.router_adapter_rank,
+                pass_top_k=self.cfg.pass2_top_k if self.cfg.asymmetric_loop_enabled else self.cfg.pass1_top_k,
+                anti_redundancy_beta=self.cfg.anti_redundancy_beta_init,
+            )
+            for li in self.cfg.pass2_active_layers
         })
+        # Lightweight zero-init skip-gap alignment bridges whenever Pass-2 jumps over skipped layers (e.g. L15->L20, L30->L32)
+        self.asym_skip_bridges = nn.ModuleDict()
+        p2_layers = self.cfg.pass2_active_layers
+        for prev_l, next_l in zip(p2_layers[:-1], p2_layers[1:]):
+            if next_l > prev_l + 1:
+                self.asym_skip_bridges[f"{prev_l}_to_{next_l}"] = Qwen4SinkhornMHCMixer(
+                    hidden_size=self.cfg.hidden_size,
+                    hc_count=self.cfg.hc_count,
+                    sinkhorn_iters=self.cfg.sinkhorn_iters,
+                    eps=self.cfg.eps,
+                    stream_beta_init=self.cfg.stream_beta_init,
+                    asymmetric_streams=True,
+                )
         self.speculator = Qwen4LatentDeltaSpeculator(
             stream_dim=self.cfg.stream_dim,
             rank=self.cfg.spec_rank,
@@ -232,9 +305,17 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             hc_count=self.cfg.hc_count,
             sinkhorn_iters=self.cfg.sinkhorn_iters,
             eps=self.cfg.eps,
+            stream_beta_init=self.cfg.stream_beta_init,
+            asymmetric_streams=self.cfg.asymmetric_loop_enabled,
         )
         self.mp_routers = nn.ModuleDict({
-            str(li): Qwen4PassRouterAdapter(self.cfg.hidden_size, self.cfg.num_experts, self.cfg.router_adapter_rank)
+            str(li): Qwen4PassRouterAdapter(
+                self.cfg.hidden_size,
+                self.cfg.num_experts,
+                self.cfg.router_adapter_rank,
+                pass_top_k=self.cfg.mp_top_k if self.cfg.asymmetric_loop_enabled else self.cfg.pass1_top_k,
+                anti_redundancy_beta=self.cfg.anti_redundancy_beta_init,
+            )
             for li in range(mp_start, mp_end + 1)
         })
 
@@ -250,9 +331,17 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             hc_count=self.cfg.hc_count,
             sinkhorn_iters=self.cfg.sinkhorn_iters,
             eps=self.cfg.eps,
+            stream_beta_init=self.cfg.stream_beta_init,
+            asymmetric_streams=self.cfg.asymmetric_loop_enabled,
         )
         self.mp_form_routers = nn.ModuleDict({
-            str(li): Qwen4PassRouterAdapter(self.cfg.hidden_size, self.cfg.num_experts, self.cfg.router_adapter_rank)
+            str(li): Qwen4PassRouterAdapter(
+                self.cfg.hidden_size,
+                self.cfg.num_experts,
+                self.cfg.router_adapter_rank,
+                pass_top_k=self.cfg.mp_top_k if self.cfg.asymmetric_loop_enabled else self.cfg.pass1_top_k,
+                anti_redundancy_beta=self.cfg.anti_redundancy_beta_init,
+            )
             for li in range(mp_start, mp_end + 1)
         })
         self.mp_form_gate = nn.Sequential(
@@ -337,7 +426,23 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         h_pass1 = h
         telemetry["taps"]["L35_p1"] = h_pass1
 
-        # 3. Core Pass-2 L12..L35 (24L -> 64L total), with optional SpecLoop MoRD token bypass
+        # 3. Asymmetric Core Pass-2 (`pass2_active_layers`, skipping flat SB4 & protecting L31 Voice Hub!),
+        #    with optional SpecLoop MoRD token bypass & zero-init skip-gap alignment bridges
+        def _run_pass2_spine(h_start: torch.Tensor) -> torch.Tensor:
+            h_cur = h_start
+            p2_list = cfg.pass2_active_layers
+            prev_li: int | None = None
+            for li in p2_list:
+                if prev_li is not None and li > prev_li + 1:
+                    b_key = f"{prev_li}_to_{li}"
+                    if b_key in self.asym_skip_bridges:
+                        h_cur = self.asym_skip_bridges[b_key].merge_output(
+                            h_cur, self.asym_skip_bridges[b_key].prepare_reentry(h_entry, h_cur)
+                        )
+                h_cur = layer_call_fn(li, layers[li], h_cur, 2)
+                prev_li = li
+            return h_cur
+
         delta_pred, s_mord, s_mp = self.speculator(h_entry, h_pass1)
         if use_mord_spec and not self.training:
             active_mask = s_mord >= cfg.mord_skip_threshold  # [B, T]
@@ -346,17 +451,13 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
             else:
                 h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1)
-                h_p2_run = h_p2_in
-                for li in range(cfg.loop_start, cfg.loop_end + 1):
-                    h_p2_run = layer_call_fn(li, layers[li], h_p2_run, 2)
+                h_p2_run = _run_pass2_spine(h_p2_in)
                 h_exact = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
                 h_approx = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
                 h_after_p2 = torch.where(active_mask.unsqueeze(-1), h_exact, h_approx)
         else:
             h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1)
-            h_p2_run = h_p2_in
-            for li in range(cfg.loop_start, cfg.loop_end + 1):
-                h_p2_run = layer_call_fn(li, layers[li], h_p2_run, 2)
+            h_p2_run = _run_pass2_spine(h_p2_in)
             h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
 
         telemetry["taps"]["L35_p2_delta"] = h_after_p2 - h_pass1

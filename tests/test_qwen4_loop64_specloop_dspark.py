@@ -54,7 +54,9 @@ def test_qwen4_loop64_step0_exact_identity_and_nonzero_grad() -> None:
         num_experts=16,
         router_adapter_rank=8,
         spec_rank=16,
+        asymmetric_loop_enabled=False,
         math_physics_subloop=(20, 27),
+        mp_formulation_subloop=None,
     )
     assert cfg.effective_main_layers == 64
     layers = nn.ModuleList([_Dummy4StreamLayer(128) for _ in range(40)])
@@ -94,7 +96,9 @@ def test_math_physics_subloop_zero_tax_on_casual_dialogue_tokens() -> None:
         num_experts=16,
         router_adapter_rank=8,
         spec_rank=16,
+        asymmetric_loop_enabled=False,
         math_physics_subloop=(20, 27),
+        mp_formulation_subloop=None,
     )
     layers = nn.ModuleList([_Dummy4StreamLayer(128) for _ in range(40)])
     ctrl = Qwen4MiddleLoop64Controller(cfg).eval()

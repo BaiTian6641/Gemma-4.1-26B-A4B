@@ -69,6 +69,16 @@
       "loop_passes": 2,
       "coda_layers": [36, 39],
       "max_effective_layers_cap": 64,
+      "asymmetric_loop_architecture_q27_3": {
+        "enabled": true,
+        "pass2_skip_layers": [16, 17, 18, 19, 31],
+        "effective_asymmetric_main_layers": 59,
+        "pass1_expert_top_k": 8,
+        "pass2_and_mp_complementary_top_k": 4,
+        "anti_redundancy_pass1_inhibition": true,
+        "asymmetric_4stream_mhc_beta_init": [0.15, 0.15, 0.85, 0.85],
+        "asymmetric_skip_gap_bridges": ["15_to_20", "30_to_32"]
+      },
       "zero_extra_expert_weights_edge_friendly": true,
       "pass2_router_adapter_rank": 32,
       "mhc_non_expansive_sphere_projection": true,
