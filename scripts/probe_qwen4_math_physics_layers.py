@@ -77,13 +77,68 @@ def _dequant_nvfp4_weight(q_u8: torch.Tensor, ws_fp8: torch.Tensor, ws2: torch.T
 
 
 def _dequant_mxfp8_weight(q_fp8: torch.Tensor, ws: torch.Tensor) -> torch.Tensor:
-    """Dequantize MXFP8 (group_size=32) or per-tensor FP8 weight -> BF16."""
+    """Exact OCP MXFP8 (uint8 E8M0 exponent, group_size=32) or float scale -> BF16."""
     w = q_fp8.float()
-    s = ws.float()
+    if ws.dtype == torch.uint8:
+        # OCP E8M0: exponent-only unsigned byte representing 2^(ws - 127), exact IEEE754 f32 bit-shift.
+        s = (ws.to(torch.int32) << 23).view(torch.float32)
+    else:
+        s = ws.float()
     if s.ndim == 2 and s.shape[1] != w.shape[1]:
         rep = w.shape[1] // s.shape[1]
         s = s.repeat_interleave(rep, dim=-1)
     return (w * s).to(torch.bfloat16)
+
+
+class MmapShardedFP8NGramEmbedding(torch.nn.Module):
+    """Zero-VRAM / zero-RAM mmap lookup over Qwen4's 128 sharded FP8 Engram PLE tables."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        weight_map: dict[str, str],
+        shard_handles: dict[str, Any],
+        prefix: str,
+        weight_scale: float,
+        num_shards: int = 128,
+        shard_size: int = 1250028,
+        embed_dim: int = 128,
+    ) -> None:
+        super().__init__()
+        self.model_dir = model_dir
+        self.weight_map = weight_map
+        self.shard_handles = shard_handles
+        self.prefix = prefix
+        self.weight_scale = float(weight_scale)
+        self.num_shards = int(num_shards)
+        self.shard_size = int(shard_size)
+        self.embed_dim = int(embed_dim)
+        # Dummy meta-free 1-element CPU buffer so `self.ngram_embedding.weight.device` resolves to CPU
+        self.register_buffer("weight", torch.zeros(1, dtype=torch.bfloat16), persistent=False)
+
+    def _get_slice(self, shard_idx: int) -> Any:
+        key = f"{self.prefix}.shard_{shard_idx}.weight"
+        fn = self.weight_map[key]
+        if fn not in self.shard_handles:
+            from safetensors import safe_open
+            self.shard_handles[fn] = safe_open(str(self.model_dir / fn), framework="pt", device="cpu")
+        return self.shard_handles[fn].get_slice(key)
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        orig_shape = indices.shape
+        flat_ids = indices.reshape(-1).to("cpu", dtype=torch.long)
+        out = torch.empty((flat_ids.numel(), self.embed_dim), dtype=torch.bfloat16)
+        shard_ids = flat_ids // self.shard_size
+        local_ids = flat_ids % self.shard_size
+        for sid in torch.unique(shard_ids).tolist():
+            mask = shard_ids == sid
+            pos = torch.where(mask)[0]
+            sl = self._get_slice(int(sid))
+            rows = local_ids[pos].tolist()
+            # Slice per unique local index cleanly from zero-copy mmap
+            fetched = torch.stack([sl[int(r)] for r in rows], dim=0)
+            out[pos] = fetched.to(torch.bfloat16) * self.weight_scale
+        return out.reshape(*orig_shape, self.embed_dim)
 
 
 def main() -> None:
@@ -112,23 +167,12 @@ def main() -> None:
     idx_obj = json.loads((args.model_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
     wm: dict[str, str] = idx_obj["weight_map"]
 
-    print(f"[Probe] Instantiating Qwen4ExpTextModel + lm_head on {args.device} (streaming NVFP4 experts per layer)...", flush=True)
-    # Build text-only skeleton on meta then materialize non-expert backbone on GPU (~5.4 GB)
+    print(f"[Probe] Instantiating Qwen4ExpTextModel + lm_head on {args.device} (exact MXFP8 E8M0 + NVFP4 + mmap Engram PLE)...", flush=True)
     with torch.device("meta"):
         full_m = Qwen4ExpForConditionalGeneration(qcfg)
     lm = full_m.model.language_model
     lm_head = full_m.lm_head
 
-    # Strip 38 GiB Engram table & 64 GiB BF16 dense expert shells BEFORE `to_empty(cuda:0)`
-    # so GPU allocation is strictly ~5.4 GB for the non-expert backbone!
-    for lyr in lm.layers:
-        if getattr(lyr, "ple", None) is not None:
-            lyr.ple = None
-        if hasattr(lyr, "mlp") and hasattr(lyr.mlp, "experts"):
-            lyr.mlp.experts.gate_up_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
-            lyr.mlp.experts.down_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
-
-    # Group non-expert keys by shard file
     shard_handles: dict[str, Any] = {}
     def _get_tensor(k: str, dev: str = "cpu") -> torch.Tensor:
         fn = wm[k]
@@ -136,11 +180,35 @@ def main() -> None:
             shard_handles[fn] = safe_open(str(args.model_dir / fn), framework="pt", device="cpu")
         return shard_handles[fn].get_tensor(k).to(dev)
 
-    # Materialize backbone parameters (excluding 256 routed experts & sharded Engram ngram table)
+    # Replace ONLY the 20.5 GB sharded Engram table & 64 GB dense BF16 expert shells BEFORE `to_empty(cuda:0)`,
+    # keeping `layers[1].ple` projections (~35 MB) intact on GPU for 100% exact forward fidelity!
+    ple_mmap_holders: list[tuple[Any, MmapShardedFP8NGramEmbedding]] = []
+    for li, lyr in enumerate(lm.layers):
+        if getattr(lyr, "ple", None) is not None:
+            ple_prefix = f"model.language_model.layers.{li}.ple.ple_embedding.ngram_embedding"
+            ws_val = float(_get_tensor(f"{ple_prefix}.weight_scale", "cpu").float().item())
+            mmap_emb = MmapShardedFP8NGramEmbedding(
+                model_dir=args.model_dir,
+                weight_map=wm,
+                shard_handles=shard_handles,
+                prefix=ple_prefix,
+                weight_scale=ws_val,
+                num_shards=int(getattr(qcfg.text_config, "split_ngram_parts", 128)),
+                shard_size=1250028,
+                embed_dim=128,
+            )
+            # Temporarily strip giant meta table so `lm.to_empty(cuda:0)` skips it, then attach mmap_emb on CPU
+            lyr.ple.ple_embedding.ngram_embedding = torch.nn.Identity()
+            ple_mmap_holders.append((lyr.ple.ple_embedding, mmap_emb))
+        if hasattr(lyr, "mlp") and hasattr(lyr.mlp, "experts"):
+            lyr.mlp.experts.gate_up_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+            lyr.mlp.experts.down_proj = torch.nn.Parameter(torch.empty(0), requires_grad=False)
+
+    # Materialize backbone parameters (including layers[1].ple GPU projections & exact E8M0 MXFP8!)
     base_params: dict[str, torch.Tensor] = {}
     for name, _ in list(lm.named_parameters()) + list(lm.named_buffers()):
         full_k = f"model.language_model.{name}"
-        if ".mlp.experts." in full_k or "ngram_embedding" in full_k or ".ple." in full_k:
+        if ".mlp.experts." in full_k or "ngram_embedding" in full_k:
             continue
         if full_k in wm:
             t = _get_tensor(full_k, args.device)
@@ -154,18 +222,43 @@ def main() -> None:
 
     lm.to_empty(device=args.device)
     lm.load_state_dict(base_params, strict=False, assign=True)
-    # Re-initialize non-persistent RoPE inv_freq cleanly (never leave uninitialized garbage after to_empty!)
+    # Attach zero-copy CPU mmap Engram PLE lookup tables
+    for ple_emb_mod, mmap_emb in ple_mmap_holders:
+        ple_emb_mod.ngram_embedding = mmap_emb
+    # Re-initialize non-persistent RoPE inv_freq cleanly
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
     lm.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=qcfg.text_config).to(args.device)
     lm_head.to_empty(device=args.device)
     lm_head.weight = torch.nn.Parameter(_get_tensor("lm_head.weight", args.device).to(torch.bfloat16), requires_grad=False)
     lm.eval()
     lm_head.eval()
-    print(f"[Probe] Loaded backbone cleanly! cuda:0 allocated={torch.cuda.memory_allocated(args.device)/1e9:.2f} GB", flush=True)
+    print(f"[Probe] Loaded exact backbone + mmap Engram PLE cleanly! cuda:0 allocated={torch.cuda.memory_allocated(args.device)/1e9:.2f} GB", flush=True)
+
+    # In-memory CPU cache of hit packed NVFP4 experts (zero re-reads during superblock knockout!)
+    expert_cpu_cache: dict[tuple[int, int], tuple[torch.Tensor, ...]] = {}
+
+    def _get_expert_packed(layer_idx: int, eid: int) -> tuple[torch.Tensor, ...]:
+        key = (layer_idx, eid)
+        cached = expert_cpu_cache.get(key)
+        if cached is not None:
+            return cached
+        prefix = f"model.language_model.layers.{layer_idx}.mlp.experts.{eid}"
+        tup = (
+            _get_tensor(f"{prefix}.gate_proj.weight", "cpu"),
+            _get_tensor(f"{prefix}.gate_proj.weight_scale", "cpu"),
+            _get_tensor(f"{prefix}.gate_proj.weight_scale_2", "cpu"),
+            _get_tensor(f"{prefix}.up_proj.weight", "cpu"),
+            _get_tensor(f"{prefix}.up_proj.weight_scale", "cpu"),
+            _get_tensor(f"{prefix}.up_proj.weight_scale_2", "cpu"),
+            _get_tensor(f"{prefix}.down_proj.weight", "cpu"),
+            _get_tensor(f"{prefix}.down_proj.weight_scale", "cpu"),
+            _get_tensor(f"{prefix}.down_proj.weight_scale_2", "cpu"),
+        )
+        expert_cpu_cache[key] = tup
+        return tup
 
     def _run_layer_streaming_experts(layer_idx: int, lyr: torch.nn.Module, h: torch.Tensor, **kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run one layer while loading ONLY the routed experts hit by tokens in `h` (ultra-low VRAM, exact NVFP4!)."""
-        # Monkey-patch experts.forward for this layer to load ONLY hit experts from safetensors on the fly!
+        """Run one layer while loading ONLY the routed experts hit by tokens in `h` (exact NVFP4!)."""
         exp_mod = lyr.mlp.experts
         hit_counts = torch.zeros(256, dtype=torch.float32)
 
@@ -178,22 +271,10 @@ def main() -> None:
                 mask = top_k_index == eid
                 tok_pos, k_pos = torch.where(mask)
                 hit_counts[eid] += float(tok_pos.numel())
-                prefix = f"model.language_model.layers.{layer_idx}.mlp.experts.{eid}"
-                gw = _dequant_nvfp4_weight(
-                    _get_tensor(f"{prefix}.gate_proj.weight", args.device),
-                    _get_tensor(f"{prefix}.gate_proj.weight_scale", args.device),
-                    _get_tensor(f"{prefix}.gate_proj.weight_scale_2", args.device),
-                )
-                uw = _dequant_nvfp4_weight(
-                    _get_tensor(f"{prefix}.up_proj.weight", args.device),
-                    _get_tensor(f"{prefix}.up_proj.weight_scale", args.device),
-                    _get_tensor(f"{prefix}.up_proj.weight_scale_2", args.device),
-                )
-                dw = _dequant_nvfp4_weight(
-                    _get_tensor(f"{prefix}.down_proj.weight", args.device),
-                    _get_tensor(f"{prefix}.down_proj.weight_scale", args.device),
-                    _get_tensor(f"{prefix}.down_proj.weight_scale_2", args.device),
-                )
+                gw_q, gw_s, gw_s2, uw_q, uw_s, uw_s2, dw_q, dw_s, dw_s2 = _get_expert_packed(layer_idx, eid)
+                gw = _dequant_nvfp4_weight(gw_q.to(args.device), gw_s.to(args.device), gw_s2.to(args.device))
+                uw = _dequant_nvfp4_weight(uw_q.to(args.device), uw_s.to(args.device), uw_s2.to(args.device))
+                dw = _dequant_nvfp4_weight(dw_q.to(args.device), dw_s.to(args.device), dw_s2.to(args.device))
                 x_e = hidden_flat[tok_pos]
                 act = F.silu(F.linear(x_e, gw)) * F.linear(x_e, uw)
                 y_e = F.linear(act, dw) * top_k_weights[tok_pos, k_pos, None].to(act.dtype)
@@ -207,6 +288,30 @@ def main() -> None:
         finally:
             exp_mod.forward = orig_fwd  # type: ignore[method-assign]
         return h_out, hit_counts
+
+    # Strict End-to-End Fidelity Sanity Check BEFORE probing (catches any dequant/scale bug immediately!)
+    with torch.no_grad():
+        from transformers.masking_utils import create_causal_mask
+        sanity_text = "The derivative of x^3 with respect to x is"
+        s_ids = tok(sanity_text, return_tensors="pt").input_ids.to(args.device)
+        s_emb = lm.embed_tokens(s_ids)
+        s_pos_1d = torch.arange(s_ids.shape[1], device=args.device).unsqueeze(0)
+        s_pos_3d = s_pos_1d.unsqueeze(0).expand(3, 1, -1)
+        s_pos_emb = lm.rotary_emb(s_emb, s_pos_3d)
+        s_cmask = create_causal_mask(config=lm.config, inputs_embeds=s_emb, attention_mask=None, cache=None, position_ids=s_pos_1d, allow_is_causal_skip=False)
+        s_h = s_emb.repeat(1, 1, lm.config.hc_count)
+        for li in range(qcfg.text_config.num_hidden_layers):
+            s_h, _ = _run_layer_streaming_experts(
+                li, lm.layers[li], s_h,
+                position_embeddings=s_pos_emb, attention_mask=s_cmask, conv_mask=None, cache=None, ple_input_ids=s_ids,
+            )
+        s_logits = lm_head(lm.hyper_connection_mixer(s_h)).float()
+        s_nll = F.cross_entropy(s_logits[:, :-1, :].reshape(-1, s_logits.shape[-1]), s_ids[:, 1:].reshape(-1)).item()
+        top5_ids = torch.topk(s_logits[0, -1], 5).indices.tolist()
+        top5_toks = [tok.decode([tid]) for tid in top5_ids]
+        print(f"[SanityCheck] '{sanity_text}' -> NLL={s_nll:.3f}, top5_next={top5_toks}", flush=True)
+        if s_nll > 6.0:
+            raise RuntimeError(f"Loader fidelity check FAILED: sanity NLL={s_nll:.3f} > 6.0 (expected ~1.0-3.5)!")
 
     @torch.no_grad()
     def _probe_corpus(prompts: list[str], label: str) -> dict[str, Any]:
@@ -234,7 +339,10 @@ def main() -> None:
             prev_nll = None
             for li in range(n_layers):
                 h_prev = h
-                h, hc = _run_layer_streaming_experts(li, lm.layers[li], h, position_embeddings=pos_emb, attention_mask=cmask, conv_mask=None, cache=None)
+                h, hc = _run_layer_streaming_experts(
+                    li, lm.layers[li], h,
+                    position_embeddings=pos_emb, attention_mask=cmask, conv_mask=None, cache=None, ple_input_ids=ids,
+                )
                 layer_h.append(h)
                 expert_hits[li] += hc
                 curv = ((h.float() - h_prev.float()).norm(dim=-1) / (h_prev.float().norm(dim=-1) + 1e-6)).mean().item()
@@ -255,7 +363,10 @@ def main() -> None:
             for sb_name, sb_s, sb_e in CORE_SUPERBLOCKS:
                 h_ko = layer_h[sb_s]  # Input to sb_s, skipping [sb_s .. sb_e] completely!
                 for li in range(sb_e + 1, n_layers):
-                    h_ko, _ = _run_layer_streaming_experts(li, lm.layers[li], h_ko, position_embeddings=pos_emb, attention_mask=cmask, conv_mask=None, cache=None)
+                    h_ko, _ = _run_layer_streaming_experts(
+                        li, lm.layers[li], h_ko,
+                        position_embeddings=pos_emb, attention_mask=cmask, conv_mask=None, cache=None, ple_input_ids=ids,
+                    )
                 logits_ko = lm_head(lm.hyper_connection_mixer(h_ko))[:, :-1, :].float()
                 nll_ko = F.cross_entropy(logits_ko.reshape(-1, logits_ko.shape[-1]), ids[:, 1:].reshape(-1)).item()
                 sb_knockout_delta[sb_name] += (nll_ko - base_nll)
