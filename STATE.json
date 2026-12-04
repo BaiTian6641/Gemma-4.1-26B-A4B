@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T14:53:00-06:00",
+  "updated_at": "2026-12-04T15:24:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -904,6 +904,52 @@
       "audited_mcp_jsonrpc_calls": 27,
       "attempt_0_zero_hint": "2/3 PASS (ws1_custom_gate_nand2=PASS 0-DRC/4T-LVS/1854B-GDS, ws2_block_pnr_4panel=PASS RUDY=0.68/IR=3.81mV/0-EM, ws3_compaction_eco=FAIL only on hand-estimated SG13CMOS5L EM 4.511/1.255 while RTL+Yosys+3553B compaction ledger passed)",
       "attempt_1_after_1_round_revision": "3/3 PASS (ws3 closed SG13CMOS5L EM TopMetal1=2.062<=2.40, Metal4=0.647<=1.25, IR=3.35mV, blockage=17.78%, final working_memory=3145B / ~786 tokens across 2 compaction checkpoints)"
+    }
+  },
+  "qwen4_migration_roadmap": {
+    "status": "architecture_verified_and_blueprint_locked_ready_for_phase_q0",
+    "decision_id": "Q27",
+    "master_plan": "docs/QWEN4_MIGRATION_MASTER_PLAN.md",
+    "campaign_config": "configs/campaign_qwen4_35b_a3b_nvfp4_omni_rsi.json",
+    "base_model": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
+    "verified_hardware_architecture": {
+      "transformers_class": "Qwen4ExpForConditionalGeneration (1227/1312 exact key match; remaining 85 = 40x2 fused 3D expert banks + 5 sharded Engram PLE)",
+      "vllm_registered_classes": ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"],
+      "total_disk_gb": 45.62,
+      "storage_ledger_gb": {
+        "engram_ple_L2_cpu_frozen": 20.52,
+        "moe_experts_256x40_nvfp4": 19.73,
+        "non_expert_gpu_backbone_total": 5.37,
+        "embed_and_lm_head_bf16": 2.03,
+        "linear_attn_30L_mxfp8": 1.05,
+        "vision_encoder_27L_bf16": 0.89,
+        "hyper_connections_4stream_bf16": 0.69,
+        "shared_expert_and_router_bf16": 0.29,
+        "full_attn_10L_mxfp8": 0.28,
+        "mtp_spec_head_bf16": 0.11,
+        "sparse_indexer_10L_bf16": 0.03
+      },
+      "native_1m_context_kv_gib_fp8": {
+        "linear_attn_30L_state": 0.06,
+        "full_attn_10L_kv_1m": 10.0,
+        "qsa_indexer_10L_kv_1m": 0.31,
+        "total_1m_state_gib": 10.37,
+        "vllm_native_cpu_kv_offload_flag": "--kv-offloading-size 12 --kv-offloading-backend native"
+      }
+    },
+    "reuse_audit": {
+      "zero_rewrite_modules": 39,
+      "targeted_engine_ports": 7,
+      "unified_rsi_tracks": 9,
+      "surgical_training_policy": "Freeze Engram PLE (20.52 GB) + embed_tokens + L0..L11 + 192/256 generalist experts; update only L12..L39 Top-64/256 domain-isolated specialist experts (4x16 subspaces) + routers/shared_expert/HC/QSA/Vision-Top4 (3.8-6.2 GB trainable state)"
+    },
+    "phases": {
+      "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "pending",
+      "phase_q1_qwen4_split_memory_qat_engine_gate0": "pending",
+      "phase_q2_unified_9track_and_1m_corpus_gate1": "pending",
+      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "pending",
+      "phase_q4_dual_mode_9track_guard_rsi_rounds": "pending",
+      "phase_q5_full_zero_contamination_audit_and_release": "pending"
     }
   }
 }
