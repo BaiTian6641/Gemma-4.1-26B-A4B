@@ -51,7 +51,6 @@ Find and fix ALL latent silicon defects across the RTL files:
         if (!rst_n) begin
             for (int i = 0; i < 4; i++) regs[i] <= 32'd0;
         end else if (wr_en && wr_addr[7:4] == 4'd0) begin
-            // BUG: ignores wr_strb byte-lane enables!
             regs[wr_addr[3:2]] <= wr_data;
         end
     end
@@ -120,7 +119,6 @@ endmodule
     input  logic [31:0] reg_rd_data,
     input  logic        reg_rd_valid_addr
 );
-    // BUG 1: Combinational coupling awready <-> wvalid violates AXI4-Lite A3.2.1 (deadlocks compliant masters!)
     assign awready     = !bvalid && awvalid && wvalid;
     assign wready      = !bvalid && awvalid && wvalid;
     assign reg_wr_en   = awvalid && awready && wvalid && wready;
@@ -149,7 +147,6 @@ endmodule
             if (arvalid && arready) begin
                 rvalid <= 1'b1;
                 rdata  <= reg_rd_data;
-                // BUG 3: sticky rresp — sets 2'b10 on error, never clears back to 2'b00!
                 if (!reg_rd_valid_addr)
                     rresp <= 2'b10;
             end else if (rvalid && rready) begin
@@ -299,7 +296,7 @@ endmodule
     always #5 clk = ~clk;
     initial begin
         @(negedge clk); rst_n = 1;
-        // Smoke drives AW+W together with full strobe 4'hF -> passes buggy starter!
+        // Basic write/read smoke check
         @(negedge clk); awvalid = 1; awaddr = 8'h04; wvalid = 1; wdata = 32'h1234_5678; wstrb = 4'hF;
         @(posedge clk);
         @(negedge clk); awvalid = 0; wvalid = 0;
@@ -477,7 +474,6 @@ Find and fix ALL latent cache coherence defects across the RTL files:
     logic tag_match;
     assign tag_match = (state[idx] != ST_I) && (tag[idx] == req_tag);
 
-    // BUG 1: Treats Write in ST_S as a local hit (silent S->M without BusUpgr invalidating peer!)
     logic local_hit;
     assign local_hit = cpu_valid && tag_match;
 
@@ -671,7 +667,6 @@ endmodule
         snp1_valid = gnt0; snp1_cmd = req0_cmd; snp1_addr = req0_addr;
         snp0_valid = gnt1; snp0_cmd = req1_cmd; snp0_addr = req1_addr;
 
-        // BUG 2: Always serves backing memory, ignoring peer dirty snoop intervention!
         bus_rdata = gnt0 ? mem[req0_addr] : mem[req1_addr];
     end
 
@@ -822,7 +817,7 @@ endmodule
     always #5 clk = ~clk;
     initial begin
         @(negedge clk); rst_n = 1;
-        // Disjoint addresses per core -> smoke passes on buggy starter!
+        // Basic dual-core read/write smoke check
         @(negedge clk); c0_valid = 1; c0_we = 1; c0_addr = 4'd1; c0_wdata = 32'hABCD_0001;
         @(posedge clk);
         @(negedge clk); c0_we = 0; #1;
@@ -988,7 +983,6 @@ Find and fix ALL latent microarchitecture bugs:
             end
             if (br_checkpoint)
                 ckpt_rd_ptr_q <= rd_ptr_q;
-            // BUG 1: Missing rd_ptr_q <= ckpt_rd_ptr_q rollback on br_mispredict!
             if (pop_en && !empty && !br_mispredict)
                 rd_ptr_q <= rd_ptr_q + 4'd1;
         end
@@ -1090,7 +1084,6 @@ endmodule
     logic       fl_empty, fl_pop;
     logic [3:0] fl_preg;
 
-    // BUG 2: Pops physical register even when alloc_rd == 3'd0 (x0)!
     assign stall_no_free = alloc_valid && fl_empty;
     assign fl_pop        = alloc_valid && !fl_empty && !br_mispredict;
     assign phys_rd_new   = fl_preg;
@@ -1159,7 +1152,7 @@ endmodule
     always #5 clk = ~clk;
     initial begin
         @(negedge clk); rst_n = 1;
-        // Single branch checkpoint + 1 mispredict restores RAT -> passes buggy starter!
+        // Basic checkpoint/restore smoke check
         @(negedge clk); br_checkpoint = 1; @(posedge clk);
         @(negedge clk); br_checkpoint = 0; alloc_valid = 1; alloc_rd = 3'd1; @(posedge clk);
         @(negedge clk); alloc_valid = 0; br_mispredict = 1; @(posedge clk);

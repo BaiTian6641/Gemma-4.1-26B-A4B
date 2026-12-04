@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-03T17:46:00-06:00",
+  "updated_at": "2026-12-04T00:08:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -782,6 +782,26 @@
       "cadence_burstiness": 1.0,
       "grounded_pov_and_anti_template": 1.0,
       "composite_feel_score": 0.9752
+    }
+  },
+  "siliconbench_eda_v1_1": {
+    "status": "published_and_68_of_68_execution_verified",
+    "hf_dataset_url": "https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0",
+    "canary": "SILICONBENCH-EDA-V1:CANARY:7f3b9c1a-41026",
+    "total_tasks": 68,
+    "splits": {
+      "foundation": 22,
+      "advanced": 24,
+      "long_horizon": 8,
+      "epic": 14
+    },
+    "pdk_coverage": ["sky130hd", "ihp-sg13g2", "ihp-sg13cmos5l", "asap7"],
+    "scoring_contract": "uw_madison_ece551_exponential_ppa_zero_hint_attempt0_max1_revision_plus_ruthless_stage_gates",
+    "integrity_audit": "68/68 PASSED on Verilator 5.055 + Yosys + Berkeley ABC cmos2 (ltp -noff + stat -json) + 2D Kirchhoff PDN/PnR",
+    "blind_trial_l4_epic": {
+      "sandbox": "/tmp/siliconbench_epic_blind_trial",
+      "attempt_0_zero_hint": "0/3 PASS (all 3 caught by IHP tapcell / Sky130 met5 EM / over-pipelining FF+power blowup)",
+      "attempt_1_after_1_round_revision": "2/3 PASS (ooo_ff_vs_sram=96.89, rv64imac=100.39, fmax_sg13cmos5l=PERMANENT_FAIL_EM_TopMetal1_3.023)"
     }
   }
 }

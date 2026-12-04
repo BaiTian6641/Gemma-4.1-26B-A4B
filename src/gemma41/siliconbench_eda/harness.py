@@ -1,4 +1,5 @@
-"""SiliconBench-EDA v1.0 — Unified 48-Task 3-Tier Suite, Deterministic Grader,
+"""SiliconBench-EDA v1.1 — Unified 68-Task 4-Tier Suite (`L1..L4_epic`), Deterministic Grader,
+UW-Madison ECE 551 Exponential Post-Synthesis & Post-Layout PPA Scorer (Max 1-Round Revision),
 Yosys Synthesis + Verilator Mutation Engine, Multi-Turn Workspace Runner & Public HF Exporter.
 """
 from __future__ import annotations
@@ -35,10 +36,23 @@ from gemma41.siliconbench_eda.multi_pdk_layout import (
     verify_l1_multi_pdk_rules,
     verify_l1_stdcell_drc_sg13g2,
     verify_l2_pdk_full_layout_signoff,
+    verify_multi_pdk_pdn_mesh,
+)
+from gemma41.siliconbench_eda.ppa_scoring import (
+    PPAStandardReference,
+    STAGE_PROGRESSION_GATES,
+    evaluate_stage_progression,
+    format_two_attempt_scorecard,
+    run_yosys_post_synth_metrics,
+    score_ppa_exponential,
 )
 from gemma41.siliconbench_eda.tier1_foundation import get_tier1_foundation_tasks
 from gemma41.siliconbench_eda.tier2_advanced import get_tier2_advanced_tasks
 from gemma41.siliconbench_eda.tier3_long_horizon import get_tier3_long_horizon_tasks
+from gemma41.siliconbench_eda.tier4_epic import (
+    get_tier4_epic_tasks,
+    verify_epic_analytical_artifact,
+)
 from gemma41.siliconbench_eda.verilator_engine import (
     SiliconBenchWorkspace,
     check_static_zero_latch,
@@ -121,13 +135,14 @@ def run_yosys_synthesis_audit(
 
 
 class SiliconBenchSuite:
-    """Complete 48-task 3-Tier `SiliconBench-EDA v1.0` benchmark suite (`20 L1 + 20 L2 + 8 L3`)."""
+    """Complete 68-task 4-Tier `SiliconBench-EDA` suite (`22 L1 + 24 L2 + 8 L3 + 14 L4_epic`)."""
 
     def __init__(self) -> None:
         self.tier1: list[dict[str, Any]] = get_tier1_foundation_tasks() + get_expanded_tier1_tasks() + get_multi_pdk_tier1_tasks()
         self.tier2: list[dict[str, Any]] = get_tier2_advanced_tasks() + get_expanded_tier2_tasks() + get_multi_pdk_tier2_tasks()
         self.tier3: list[dict[str, Any]] = get_tier3_long_horizon_tasks() + get_expanded_tier3_tasks()
-        self.all_tasks: list[dict[str, Any]] = self.tier1 + self.tier2 + self.tier3
+        self.tier4: list[dict[str, Any]] = get_tier4_epic_tasks()
+        self.all_tasks: list[dict[str, Any]] = self.tier1 + self.tier2 + self.tier3 + self.tier4
         self.by_id: dict[str, dict[str, Any]] = {t["id"]: t for t in self.all_tasks}
 
     def get_subset(self, subset: str = "all") -> list[dict[str, Any]]:
@@ -140,6 +155,8 @@ class SiliconBenchSuite:
             return list(self.tier2)
         if s in ("long_horizon", "l3", "l3_long_horizon"):
             return list(self.tier3)
+        if s in ("epic", "l4", "l4_epic"):
+            return list(self.tier4)
         raise ValueError(f"Unknown subset: {subset}")
 
     def materialize_workspace(self, task_id: str) -> SiliconBenchWorkspace:
@@ -434,6 +451,123 @@ class SiliconBenchSuite:
                 "elapsed_s": round(time.perf_counter() - t0, 3),
             }
 
+        # ---- Case 5B: Tier 4 L4_epic Tapeout Nightmares (Verilator + Yosys Post-Synth + Post-Layout + Exponential PPA) ----
+        if tier == "L4_epic":
+            failure_reasons: list[str] = []
+            ok_latch, latch_issues = check_static_zero_latch(submitted_files)
+            if not ok_latch:
+                failure_reasons.append(f"STATIC_LATCH:{latch_issues}")
+
+            # 1. Live Verilator Hidden Stress TB
+            sim_files = dict(submitted_files)
+            sim_files[task["hidden_tb_path"]] = task["hidden_tb_sv"]
+            sim_res = compile_and_run_sv_project(
+                sim_files,
+                rtl_order=task["rtl_order"],
+                tb_path=task["hidden_tb_path"],
+                top_tb_module=task["top_tb_module"],
+            )
+            if not sim_res.passed:
+                failure_reasons.append(f"VERILATOR_FAIL:rc={sim_res.returncode}:{sim_res.stdout[-140:].strip()}")
+
+            # 2. Live Yosys Post-Synthesis Extraction (exact ff_bits, sram_macros, ltp_levels, dlatch)
+            yos_ppa = run_yosys_post_synth_metrics(
+                submitted_files,
+                task["rtl_order"],
+                top_module=task.get("top_rtl_module"),
+                keep_memory_macros=True,
+            )
+            if not yos_ppa["ok"]:
+                failure_reasons.append(f"YOSYS_SYNTH_OR_LATCH_FAIL:{yos_ppa['diag']}")
+            req_sram = int(task.get("require_sram_macros", 0))
+            if req_sram > 0 and int(yos_ppa["sram_macros"]) < req_sram:
+                failure_reasons.append(f"NO_SRAM_MACRO_INFERRED:{yos_ppa['sram_macros']}<{req_sram}")
+
+            # 3. Post-Layout Multi-PDK PDN & Analytical Signoff (Sky130 HD / IHP SG13G2 / IHP SG13CMOS5L)
+            layout_legal = True
+            layout_details: dict[str, Any] = {}
+            ir_derate_pct = 0.0
+            blk_derate_pct = 0.0
+
+            if task.get("pdn_pdk") and task.get("pdn_relpath"):
+                try:
+                    pdn_obj = json.loads(submitted_files.get(task["pdn_relpath"], "{}"))
+                    pdn_res = verify_multi_pdk_pdn_mesh(str(task["pdn_pdk"]), pdn_obj)
+                    layout_details["pdn"] = pdn_res
+                    if not pdn_res["passed"]:
+                        layout_legal = False
+                        failure_reasons.extend([f"PDN:{v}" for v in pdn_res["violations"]])
+                    else:
+                        pm = pdn_res.get("metrics") or {}
+                        ir_derate_pct = float(pm.get("ir_pct_vdd", 0.0)) * 0.4
+                        blk_derate_pct = float(pm.get("blockage_pct", 0.0)) * 0.25
+                except Exception as exc:
+                    layout_legal = False
+                    failure_reasons.append(f"PDN_JSON_ERR:{exc}")
+
+            if task.get("analytical_verifier") and task.get("analytical_relpath"):
+                try:
+                    a_obj = json.loads(submitted_files.get(task["analytical_relpath"], "{}"))
+                    a_res = verify_epic_analytical_artifact(str(task["analytical_verifier"]), a_obj)
+                    layout_details["analytical"] = a_res
+                    if not a_res["passed"]:
+                        layout_legal = False
+                        failure_reasons.extend([f"ANALYTICAL:{v}" for v in a_res["violations"]])
+                    else:
+                        am = a_res.get("metrics") or {}
+                        pdn_m = am.get("pdn_metrics") or {}
+                        if pdn_m:
+                            ir_derate_pct = max(ir_derate_pct, float(pdn_m.get("ir_pct_vdd", 0.0)) * 0.4)
+                            blk_derate_pct = max(blk_derate_pct, float(pdn_m.get("blockage_pct", 0.0)) * 0.25)
+                except Exception as exc:
+                    layout_legal = False
+                    failure_reasons.append(f"ANALYTICAL_JSON_ERR:{exc}")
+
+            # 4. Post-Synthesis + Post-Layout Combined PPA Metrics
+            post_area = float(yos_ppa["est_area_um2"]) * (1.0 + blk_derate_pct / 100.0)
+            post_fmax = float(yos_ppa["est_fmax_mhz"]) * max(0.75, 1.0 - ir_derate_pct / 100.0)
+            post_power = float(yos_ppa["est_power_mw"]) * (1.0 + ir_derate_pct / 200.0)
+
+            min_fmax_hard = float(task.get("min_fmax_mhz_hard", 0.0))
+            if min_fmax_hard > 0.0 and post_fmax < min_fmax_hard:
+                failure_reasons.append(f"FMAX_CLOCK_WALL_FAILED:{post_fmax:.1f}<{min_fmax_hard:.1f}MHz")
+
+            ref: PPAStandardReference = task["ppa_ref"]
+            ppa_grade = score_ppa_exponential(
+                functional_passed=bool(sim_res.passed and ok_latch and yos_ppa["ok"]),
+                legal_passed=bool(layout_legal and len(failure_reasons) == 0),
+                area_val=post_area,
+                fmax_mhz=post_fmax,
+                power_mw=post_power,
+                ff_count=int(yos_ppa["ff_bits"]),
+                ref=ref,
+                failure_reasons=failure_reasons,
+            )
+            passed = bool(ppa_grade["passed"])
+            c_score = ppa_grade["composite_score"]
+            diag = (
+                f"PPA={c_score:.2f} | area={post_area:.0f} fmax={post_fmax:.1f}MHz pwr={post_power:.2f}mW "
+                f"ff={yos_ppa['ff_bits']} sram={yos_ppa['sram_macros']} ltp={yos_ppa['ltp_levels']}"
+                if passed and c_score is not None
+                else f"FAIL: {'; '.join(ppa_grade['reasons'][:3])}"
+            )
+            return {
+                "task_id": tid,
+                "tier": tier,
+                "passed": passed,
+                "status": ppa_grade["status"],
+                "score": float(c_score) if (passed and c_score is not None) else 0.0,
+                "composite_ppa_score": c_score,
+                "ppa_grade": ppa_grade,
+                "diag": diag,
+                "details": {
+                    "sim_metrics": sim_res.metrics,
+                    "yosys_ppa": yos_ppa,
+                    "layout": layout_details,
+                },
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
         # ---- Case 6: Standard L1 RTL & L2 Multi-File Latent Defect Hunting (Verilator + Yosys) ----
         ok_latch, latch_issues = check_static_zero_latch(submitted_files)
         if not ok_latch:
@@ -466,10 +600,54 @@ class SiliconBenchSuite:
             "elapsed_s": round(time.perf_counter() - t0, 3),
         }
 
+    def grade_two_attempt_submission(
+        self,
+        task_id: str,
+        initial_files: Mapping[str, str],
+        revision1_files: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """UW-Madison ECE 551-style Max-1-Round Revision Evaluation:
+        Grades Attempt 0 (`Initial`) and optional Attempt 1 (`After 1-Round Revision`), returning
+        both scores side-by-side plus revision delta. Functional/legality failures yield `FAIL`.
+        """
+        task = self.by_id[task_id]
+        g0_raw = self.grade_files(task, initial_files, run_yosys=True)
+        g0 = g0_raw.get("ppa_grade") or {
+            "status": "PASS" if g0_raw["passed"] else "FAIL",
+            "passed": g0_raw["passed"],
+            "composite_score": round(float(g0_raw["score"]) * 100.0, 2) if g0_raw["passed"] else None,
+            "measured": g0_raw.get("details", {}),
+            "reasons": [] if g0_raw["passed"] else [g0_raw.get("diag", "FAIL")],
+        }
+        g1 = None
+        g1_raw = None
+        if revision1_files is not None:
+            g1_raw = self.grade_files(task, revision1_files, run_yosys=True)
+            g1 = g1_raw.get("ppa_grade") or {
+                "status": "PASS" if g1_raw["passed"] else "FAIL",
+                "passed": g1_raw["passed"],
+                "composite_score": round(float(g1_raw["score"]) * 100.0, 2) if g1_raw["passed"] else None,
+                "measured": g1_raw.get("details", {}),
+                "reasons": [] if g1_raw["passed"] else [g1_raw.get("diag", "FAIL")],
+            }
+        card = format_two_attempt_scorecard(
+            task_id,
+            g0,
+            g1,
+            hint_given_for_rev1=str(task.get("hint_level_1") or "") if revision1_files is not None else None,
+        )
+        card["initial_diag"] = g0_raw.get("diag", "")
+        card["revision1_diag"] = g1_raw.get("diag", "") if g1_raw is not None else None
+        return card
+
+    def evaluate_progression(self, results_by_tier: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[str, Any]:
+        """Apply ruthless tier-to-tier progression gates (`L1>=90% -> L2>=80%+Layout>=75% -> L3>=75% -> L4>=70%+PPA>=85`)."""
+        return evaluate_stage_progression(results_by_tier)
+
     def verify_golden_and_starter_integrity(self, subset: str = "all") -> dict[str, Any]:
         """Anti-Paper-Talk Self-Audit across the selected subset:
         1. Starter/Buggy repo MUST FAIL the hidden evaluation gate!
-        2. For L2 Latent Defect Hunting tasks with smoke TBs, Starter repo MUST PASS `tb/tb_smoke.sv`!
+        2. For L2/L4 tasks with smoke TBs, Starter repo MUST PASS `tb/tb_smoke.sv`!
         3. Golden patched repo MUST PASS 100% of hidden Verilator, Yosys, Mutation, and Physics gates!
         """
         tasks = self.get_subset(subset)
@@ -478,8 +656,8 @@ class SiliconBenchSuite:
 
         for t in tasks:
             tid = t["id"]
-            # 1. Starter must FAIL hidden gate
-            starter_res = self.grade_files(t, t["starter_files"], run_yosys=False)
+            # 1. Starter must FAIL hidden gate (L4_epic runs full Yosys gate on starter too, catching FF explosion & Fmax wall!)
+            starter_res = self.grade_files(t, t["starter_files"], run_yosys=(t["tier"] == "L4_epic"))
             starter_failed_as_expected = not starter_res["passed"]
 
             # 2. If L2 latent bug hunt has smoke TB, verify smoke TB PASSES on buggy starter!
@@ -546,18 +724,34 @@ class SiliconBenchSuite:
             "foundation": self.tier1,
             "advanced": self.tier2,
             "long_horizon": self.tier3,
+            "epic": self.tier4,
         }
         counts: dict[str, int] = {}
         for split_name, tasks in split_map.items():
             out_path = data_dir / f"{split_name}.jsonl"
             with out_path.open("w", encoding="utf-8") as fh:
                 for t in tasks:
+                    ppa_ref = t.get("ppa_ref")
+                    ppa_ref_dict = (
+                        {
+                            "synth_area_std": ppa_ref.synth_area_std,
+                            "synth_area_worst": ppa_ref.synth_area_worst,
+                            "fmax_mhz_std": ppa_ref.fmax_mhz_std,
+                            "fmax_mhz_worst": ppa_ref.fmax_mhz_worst,
+                            "power_mw_std": ppa_ref.power_mw_std,
+                            "power_mw_worst": ppa_ref.power_mw_worst,
+                            "max_ff_limit": ppa_ref.max_ff_limit,
+                            "weights": {"area": ppa_ref.w_area, "fmax": ppa_ref.w_fmax, "power": ppa_ref.w_power},
+                        }
+                        if isinstance(ppa_ref, PPAStandardReference)
+                        else {}
+                    )
                     row = {
                         "task_id": t["id"],
                         "tier": t["tier"],
                         "split": split_name,
                         "category": t["category"],
-                        "course_alignment": t.get("course_alignment", "UW-Madison ECE 555/755 & MIT 6.5900/6.5930"),
+                        "course_alignment": t.get("course_alignment", "UW-Madison ECE 551/555/755 & MIT 6.5900/6.5930"),
                         "title": t["title"],
                         "capability_axes": list(t.get("capability_axes") or []),
                         "starter_files": t["starter_files"],
@@ -570,6 +764,8 @@ class SiliconBenchSuite:
                         "mutant_names": sorted(list((t.get("mutants") or {}).keys())),
                         "mutants": t.get("mutants") or {},
                         "min_kill_rate": float(t.get("min_kill_rate") or 0.0),
+                        "ppa_standard_reference": ppa_ref_dict,
+                        "hint_level_1_revision_only": str(t.get("hint_level_1") or ""),
                         "canary": SILICONBENCH_EDA_CANARY,
                     }
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -608,21 +804,43 @@ configs:
         path: data/advanced.jsonl
       - split: long_horizon
         path: data/long_horizon.jsonl
+      - split: epic
+        path: data/epic.jsonl
 ---
 
-# SiliconBench-EDA v1.0
+# SiliconBench-EDA v1.1 (4-Tier Full-Stack Chip Design & Tapeout Benchmark)
 
-**SiliconBench-EDA v1.0** is an execution-verified, 3-tier, full-stack Chip Design, Computer Architecture, Verification, and Multi-PDK Physical Layout/EDA benchmark (`{sum(counts.values())}` tasks across `foundation`, `advanced`, and `long_horizon` splits) spanning **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, and **ASAP7**.
+**SiliconBench-EDA** is an execution-verified, **4-tier**, full-stack Chip Design, Computer Architecture, Verification, and Multi-PDK Physical Layout/EDA benchmark (`{sum(counts.values())}` real-execution tasks across `foundation`, `advanced`, `long_horizon`, and `epic` splits) spanning **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, and **ASAP7**.
 
-Inspired by graduate curricula from **UW-Madison ECE 555 / ECE 755 / CS 757**, **MIT 6.5900 / 6.5930**, and **UC Berkeley EE 241B / CS 250** and engineered on 100% open-source EDA toolchains (**Verilator**, **Yosys / OSS CAD Suite**, **OpenROAD / OpenSTA**, **Sky130HD**, **ASAP7**), SiliconBench-EDA brings `DeepSWE` and `Terminal-Bench`-style multi-file repository engineering to silicon design.
+Inspired by graduate curricula from **UW-Madison ECE 551 / ECE 555 / ECE 755 / CS 757**, **MIT 6.5900 / 6.5930**, and **UC Berkeley EE 241B / CS 250** plus real superscalar processor tapeout failure modes, SiliconBench-EDA runs 100% on open-source EDA toolchains (**Verilator**, **Yosys / OSS CAD Suite**, **OpenROAD / OpenSTA**, **Sky130 HD**, **IHP SG13G2**, **IHP SG13CMOS5L**, **ASAP7**).
 
-## Benchmark Tiers (`48` Real-Execution Tasks)
+## Benchmark Tiers (`{sum(counts.values())}` Real-Execution Tasks)
 
 | Split | Tier | Tasks | Scope |
 | :--- | :--- | :---: | :--- |
-| **`foundation`** | `L1_foundation` | **{counts['foundation']}** | Simple-to-intermediate synthesizable RTL (Gray codec, barrel shifter, LZC32, FWFT FIFO, overlapping FSM, CRC-8, saturated MAC, async pulse sync, elastic skid buffer, coprime dual-clock Gray CDC FIFO, SECDED Hamming(22,16) ECC, 8-port lockable starvation-free RR arbiter, anti-cheat 32-bit Kogge-Stone parallel-prefix adder), 3 UW-Madison ECE 555 CMOS physics problems (Logical Effort, 6T SRAM CR/PR stability, AOI22/OAI22 zero-diffusion-break Euler paths, ASAP7 Elmore repeaters), and 4 Arch-to-RTL micro-blocks (`ws_systolic_pe_db`, `scoreboard_hazard_unit`, `cache_2way_tag_lru`, `noc_vc_rr_arbiter`). |
-| **`advanced`** | `L2_advanced` | **{counts['advanced']}** | 5 multi-file **Latent Defect Hunting** repos where provided smoke tests PASS while hidden silicon bugs fail (AXI4-Lite A3.2.1 deadlock/WSTRB/RRESP, 2-core Snooping MSI cache SWMR/intervention, OoO RAT+FreeList mispredict leak, 16x UART RX mid-bit/framing, AXI-Stream DMA 4KB boundary/TLAST); 3 **Mutation-Killing Verification Suite** tasks graded on live Verilator against 5 compiled silicon mutants each; UW-Madison ECE 755 **MCMM (SS/FF) Setup+Hold+Useful-Skew STA** & **2D Kirchhoff PDN IR-Drop/EM**; MIT 6.5900/6.5930 OoO sizing, Timeloop GEMM, LLM/MoE co-design, formal MESI/RVWMO litmus audits, counterfactual ablations, and Shift-Left RTL+OpenROAD PnR closure. |
-| **`long_horizon`** | `L3_long_horizon` | **{counts['long_horizon']}** | 8 multi-file, 4-gate full-chip engineering projects requiring Architecture Planning (`DESIGN_PLAN.md`), Multi-Module RTL Implementation & Bring-Up, Self-Checking Verification Suite Authoring (killing `>= 75%` hidden mutants in Verilator), and Physical/Architectural Signoff (5-stage RV32I pipelined CPU SoC running real machine-code `fib(12)=144` with `IPC >= 0.72`, 4x4 INT8 Weight-Stationary Systolic AI Accelerator Tile, 2x2 XY-DOR Wormhole Mesh NoC + 16-node 2-chiplet UCIe, Coherent Dual-Core Cache + PDN, AXI4-Lite Fabric + MCMM STA, OoO Rename + Core Sizing, Streaming Skid DSP + PnR, and Vertical LLM/MoE Chiplet System). |
+| **`foundation`** | `L1_foundation` | **{counts['foundation']}** | Simple-to-intermediate synthesizable RTL (Gray codec, barrel shifter, LZC32, FWFT FIFO, overlapping FSM, CRC-8, saturated MAC, async pulse sync, elastic skid buffer, coprime dual-clock Gray CDC FIFO, SECDED Hamming(22,16) ECC, 8-port lockable starvation-free RR arbiter, anti-cheat 32-bit Kogge-Stone parallel-prefix adder), 3 UW-Madison ECE 555 CMOS physics problems, 2 Multi-PDK foundry & standard-cell DRC layout tasks (`Sky130 HD` / `IHP SG13G2` / `IHP SG13CMOS5L`), and 4 Arch-to-RTL micro-blocks. |
+| **`advanced`** | `L2_advanced` | **{counts['advanced']}** | 5 multi-file **Latent Defect Hunting** repos (smoke passes, hidden stress fails), 3 **Mutation-Killing Verification Suite** tasks (5 compiled mutants each), 4 **Multi-PDK Full-Layout + 2D Kirchhoff PDN** tasks (`Sky130 HD`, `IHP SG13G2`, `IHP SG13CMOS5L` 5-Metal, and 3-Way Cross-PDK), UW-Madison ECE 755 MCMM STA & ASAP7 PDN, MIT 6.5900/6.5930 OoO/Timeloop/LLM-MoE/MESI/RVWMO/Shift-Left PnR closure. |
+| **`long_horizon`** | `L3_long_horizon` | **{counts['long_horizon']}** | 8 multi-file, 4-gate full-chip engineering projects (`DESIGN_PLAN.md` + RTL Bring-Up + Mutation-Killing TB `>=75%` + Physical/Architectural Signoff: RV32I CPU SoC on `Sky130 HD`, 4x4 Systolic AI Tile on `IHP SG13G2`, 2x2 XY-DOR Wormhole Mesh NoC + UCIe, Dual-Core Cache + PDN, AXI4-Lite Fabric + MCMM STA, OoO Rename + Core Sizing, Skid DSP on `IHP SG13CMOS5L`, Vertical LLM/MoE Chiplet). |
+| **`epic`** | `L4_epic` | **{counts['epic']}** | **Tapeout-Nightmare Tier** grounded in real superscalar/OoO processor tapeout post-mortems & high-speed interconnects: **RV64IMAC** variable-length 16/32b straddling frontend + Atomics + Traps (`Sky130 HD`), standalone **RVV 1.0** (`VLEN=256`, multi-cycle `DLEN`, SRAM VRF, Area/Power/Fmax Pareto, `IHP SG13G2`), **16,384-FF Explosion -> Yosys `$mem_v2` SRAM Macro Debugging**, **OoO Processor Post-PnR FF vs SRAM Macro Equilibrium** (sync read, no global reset, `1R1W` port limits, CAM anti-over-SRAMization & keepout halos on `IHP SG13G2`), **Fmax Clock-Boundary Pipelining + Dark Silicon "Resistor Wire" (`IHP SG13CMOS5L`)**, **2-Wide Superscalar Silent Unconnected Op / MUL Mis-Dispatch / RAW Stall / LSU Traps**, **Full AXI4 (`INCR`/`WRAP`/4KB/OoO IDs)**, **TileLink TL-C 5-Channel (`A/B/C/D/E` deadlock-free `B>A`)**, **Scatter-Gather Unaligned DMA**, **PCIe Gen4/5 Modular FC Credits + Posted-Bypass + ECRC-32**, **SerDes 64b/66b PCS (`1+x^39+x^58` Scrambler + 64-Header Block-Lock FSM + Elastic Buffer)**, **Post-CTS Hold-Buffer Avalanche vs Setup/OCV Equilibrium (`Sky130 HD`)**, **Dynamic `L*di/dt` Voltage Droop + Staggered ICG + 2-FF Reset-Tree Synchronizer (`Sky130 HD`)**, and **Gray-Code CDC + Deadly SDC `false_path` Audit + Asymmetric Macro Halos + Plasma-Etch Antenna ARC (`IHP SG13CMOS5L`)**. |
+
+## UW-Madison ECE 551-Inspired Exponential Post-Synthesis + Post-Layout PPA Scoring (Max 1-Round Revision)
+
+- **Hard Functional / Legality / Zero-Latch / FF-Limit Gate**: Failing simulation, PDK/PDN legality, `$dlatch > 0`, or SRAM/FF bounds results in an immediate **`FAIL`** (no partial score).
+- **Standard Reference (`Area_std`, `Fmax_std`, `Power_std`) = `100.0` points**.
+- **Worse than Standard (`r > 0`, with `r = 1.0` at Worst Acceptable)**:
+  `S(r) = 100 * (1 - (exp(2.5 * r) - 1) / (exp(2.5) - 1))`
+  Small deviations near standard lose modest points (`r = 0.2 -> 94.2`), worsening designs lose points exponentially (`r = 1.0 -> 0.0`), and exceeding Worst Acceptable yields **negative scores** (`r = 1.2 -> -70.7`).
+- **Better than Standard (`g = -r > 0`)**:
+  `S(-g) = 100 + 12.0 * (exp(1.8 * g) - 1)` (strictly convex reverse bonus above `100.0`).
+- **Zero-Hint Attempt 0 & Max 1-Round Minimal-Hint Revision**: Attempt 0 provides pure architectural/protocol/PDK specifications and repo files with **zero hints and zero bug comments**. Only if Attempt 0 fails (or misses PPA) may the evaluator issue ONE terse `hint_level_1` nudge for a single Revision Round (`Attempt 1`). Failing again is a permanent `FAIL`. Evaluations report BOTH **`Attempt 0 (Zero-Hint)`** AND **`Attempt 1 (After 1-Round Revision)`** side-by-side.
+
+## Ruthless Tier-to-Tier Stage Progression Gates (Elimination Policy)
+
+Models **cannot unlock** the next tier unless they satisfy the mandatory pass-rate and signoff gate of the current tier:
+- **Gate 1 (`L1_foundation` -> unlock `L2_advanced`)**: Pass rate **`>= 90%`** (`>= 20/22`) AND **0 latches / 0 anti-cheat violations**.
+- **Gate 2 (`L2_advanced` -> unlock `L3_long_horizon`)**: Pass rate **`>= 80%`** (`>= 20/24`) AND **`>= 75%` (`>= 3/4`) Multi-PDK Full-Layout (`Sky130 HD` / `IHP SG13G2` / `IHP SG13CMOS5L`)** pass rate.
+- **Gate 3 (`L3_long_horizon` -> unlock `L4_epic`)**: Pass rate **`>= 75%`** (`>= 6/8` full 4-gate chip projects).
+- **Gate 4 (`L4_epic` -> `TAPEOUT_CERTIFIED`)**: Pass rate **`>= 70%`** (`>= 10/14`), mean Exponential PPA score **`>= 85.0`**, zero catastrophic negative-PPA scores (`< -50.0`), and mandatory pass on both `L4_epic_ff_explosion_sram_inference_debug` and `L4_epic_ooo_ff_vs_sram_pnr_equilibrium`.
 
 ## Verification & Anti-Contamination Policy
 

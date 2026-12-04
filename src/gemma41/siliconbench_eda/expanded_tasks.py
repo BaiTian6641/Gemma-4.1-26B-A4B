@@ -742,7 +742,6 @@ def _l2_bug_uart_rx() -> dict[str, Any]:
                         if (!rx_in) begin st_q <= START; tick_q <= 4'd0; end
                     end
                     START: begin
-                        // BUG 1: transitions at tick_q == 13 (late bit edge) instead of mid-bit tick_q == 7!
                         if (tick_q == 4'd13) begin
                             st_q <= DATA; tick_q <= 4'd0; bit_q <= 3'd0;
                         end else tick_q <= tick_q + 4'd1;
@@ -757,7 +756,6 @@ def _l2_bug_uart_rx() -> dict[str, Any]:
                     end
                     STOP: begin
                         if (tick_q == 4'd15) begin
-                            // BUG 2: ignores rx_in == 0 framing error and always emits rx_valid!
                             rx_valid <= 1'b1;
                             rx_data  <= sh_q;
                             st_q     <= IDLE;
@@ -844,7 +842,7 @@ endmodule
     endtask
     initial begin
         @(negedge clk); rst_n = 1; repeat (4) @(posedge clk);
-        // Ideal 16 ticks/bit with valid stop bit -> passes buggy starter!
+        // Basic nominal 16 ticks/bit smoke check
         send_bit(0, 16);
         for (int i = 0; i < 8; i++) send_bit(1'((8'hA5 >> i) & 1), 16);
         send_bit(1, 20);
@@ -934,9 +932,7 @@ def _l2_bug_dma_burst() -> dict[str, Any]:
     assign cmd_ready        = !busy_q;
     assign m_tvalid         = busy_q;
     assign m_addr           = addr_q;
-    // BUG 1: compares rem_q == 0 instead of rem_q == 1 -> off-by-one beat count & single-beat wrap!
     assign m_tlast          = busy_q && (rem_q == 8'd0);
-    // BUG 2: never flags 4KB boundary crossing!
     assign m_boundary_split = 1'b0;
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -1012,7 +1008,7 @@ endmodule
     int beats = 0;
     initial begin
         @(negedge clk); rst_n = 1;
-        // Aligned 4-beat burst starting at 0x0100 -> passes buggy starter!
+        // Basic aligned 4-beat burst smoke check
         @(negedge clk); cv = 1; ca = 16'h0100; cb = 8'd4; @(posedge clk);
         @(negedge clk); cv = 0;
         for (int c = 0; c < 10; c++) begin
