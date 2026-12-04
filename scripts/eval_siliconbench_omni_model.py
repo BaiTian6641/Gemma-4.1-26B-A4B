@@ -174,20 +174,21 @@ def _parse_submitted_files(
     reply_text: str,
     task: Mapping[str, Any],
     base_files: Mapping[str, str],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], list[str]]:
     """Extract `<file path="...">...</file>` blocks (with clean fenced fallback) merged over `base_files`."""
     _, body = strip_think_block(reply_text)
     out = dict(base_files)
-    found_any = False
+    parsed_paths: list[str] = []
 
     for m in _FILE_TAG_RE.finditer(body):
         rel = m.group(1).strip().lstrip("./")
         content = m.group(2).strip("\r\n") + "\n"
         if rel:
             out[rel] = content
-            found_any = True
+            if rel not in parsed_paths:
+                parsed_paths.append(rel)
 
-    if not found_any:
+    if not parsed_paths:
         # Fallback: map fenced code blocks onto editable paths by extension
         editable = _target_editable_paths(task)
         fences = [(m.group(1).lower().strip(), m.group(2).strip("\r\n") + "\n") for m in _FENCE_RE.finditer(body)]
@@ -196,21 +197,21 @@ def _parse_submitted_files(
             for lang, code in fences:
                 if ext == ".sv" and lang in ("systemverilog", "sv", "verilog", "v") and "module " in code:
                     out[rel] = code
-                    found_any = True
+                    parsed_paths.append(rel)
                     break
                 if ext == ".json" and lang in ("json", ""):
                     try:
                         json.loads(code)
                         out[rel] = code
-                        found_any = True
+                        parsed_paths.append(rel)
                         break
                     except Exception:
                         pass
                 if ext == ".tcl" and lang in ("tcl", ""):
                     out[rel] = code
-                    found_any = True
+                    parsed_paths.append(rel)
                     break
-    return out
+    return out, parsed_paths
 
 
 def _evaluate_single_task(
@@ -267,12 +268,13 @@ def _evaluate_single_task(
         max_new_tokens=max_new_tokens,
         temperature=0.0,
     )
-    sub0 = _parse_submitted_files(reply0, task, base_files)
+    sub0, parsed0 = _parse_submitted_files(reply0, task, base_files)
     g0 = suite.grade_files(task, sub0, run_yosys=True)
 
     # Attempt 1: Max 1-Round Revision (only if Attempt 0 failed and allow_revision=True)
     g1 = None
     reply1 = ""
+    parsed1: list[str] = []
     if allow_revision and not g0["passed"]:
         hint = str(task.get("hint_level_1") or "").strip()
         img1, vis_note1 = _render_task_visual_image(task, sub0)
@@ -299,7 +301,7 @@ def _evaluate_single_task(
             max_new_tokens=max_new_tokens,
             temperature=0.0,
         )
-        sub1 = _parse_submitted_files(reply1, task, sub0)
+        sub1, parsed1 = _parse_submitted_files(reply1, task, sub0)
         g1 = suite.grade_files(task, sub1, run_yosys=True)
 
     final_g = g1 if g1 is not None else g0
@@ -316,6 +318,7 @@ def _evaluate_single_task(
             "composite_ppa_score": g0.get("composite_ppa_score"),
             "diag": str(g0.get("diag", ""))[:260],
             "reply_chars": len(reply0),
+            "parsed_files": parsed0,
         },
         "attempt_1": (
             {
@@ -324,6 +327,7 @@ def _evaluate_single_task(
                 "composite_ppa_score": g1.get("composite_ppa_score"),
                 "diag": str(g1.get("diag", ""))[:260],
                 "reply_chars": len(reply1),
+                "parsed_files": parsed1,
             }
             if g1 is not None
             else None
@@ -378,6 +382,12 @@ def main() -> None:
     try:
         if args.checkpoint_slot is not None:
             bundle.load_full_split_state(args.checkpoint_slot)
+        # Ensure Gemma 4 Vision Tower & multimodal projector sit on cuda:0 for native multimodal PNG evaluation!
+        inner_m = getattr(bundle.model, "model", bundle.model)
+        for v_attr in ("vision_tower", "embed_vision", "multi_modal_projector"):
+            v_mod = getattr(inner_m, v_attr, None)
+            if v_mod is not None and hasattr(v_mod, "to"):
+                v_mod.to(device=bundle.primary_device, dtype=torch.bfloat16)
         bundle.enable_gpu_nvfp4_eval_cache()
 
         rows: list[dict[str, Any]] = []

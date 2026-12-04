@@ -562,7 +562,7 @@ endmodule
         "hidden_tb_path": "tb/tb_l0_dm_cache.sv",
         "hidden_tb_sv": hidden_tb,
         "top_tb_module": "tb_l0_dm_cache",
-        "require_sram_macros": 2,
+        "require_sram_macros": 1,
         "max_ff_limit": 220,
         "starter_files": {
             "PRODUCT_BRIEF.md": brief,

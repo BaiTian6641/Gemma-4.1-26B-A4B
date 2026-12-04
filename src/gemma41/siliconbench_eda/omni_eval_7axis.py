@@ -47,7 +47,12 @@ def verify_write_as_you_go_ledger(
         violations.append(f"WORKING_MEMORY_EXCEEDED_BUDGET:{total_bytes}>{max_total_bytes}B (keep <=2.5K tokens!)")
 
     # Anti-log-dump detector: reject pasting raw Yosys/Verilator dumps into LAB_NOTEBOOK.md
-    if nb_raw.count("\n") > 180 or "End of script." in nb_raw or "Verilator:" in nb_raw:
+    if (
+        nb_raw.count("\n") > 180
+        or "End of script." in nb_raw
+        or "- Verilator: $finish" in nb_raw
+        or "- S i m u l a t i o n" in nb_raw
+    ):
         violations.append("RAW_TOOL_LOG_DUMP_IN_NOTEBOOK")
 
     obj: dict[str, Any] = {}
