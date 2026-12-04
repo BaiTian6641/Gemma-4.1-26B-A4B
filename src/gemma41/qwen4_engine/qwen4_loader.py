@@ -333,9 +333,11 @@ class LoadedQwen4SurgicalBundle:
 
         def _call_layer(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
             bank = self.moe_banks[li]
-            bank.active_pass_router_adapter = ctrl.get_router_adapter(li, pass_idx) if (ctrl is not None and run_loop) else None
-            try:
-                def _inner(h_arg: torch.Tensor) -> torch.Tensor:
+            adapter = ctrl.get_router_adapter(li, pass_idx) if (ctrl is not None and run_loop) else None
+
+            def _inner(h_arg: torch.Tensor) -> torch.Tensor:
+                bank.active_pass_router_adapter = adapter
+                try:
                     return _run_decoder_layer_with_segment_isolation(
                         lyr,
                         h_arg,
@@ -344,9 +346,10 @@ class LoadedQwen4SurgicalBundle:
                         ple_input_ids=ids,
                         batch_spans=batch_spans,
                     )
-                return run_checkpointed_layer(_inner, h_in, use_checkpoint=use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
-            finally:
-                bank.active_pass_router_adapter = None
+                finally:
+                    bank.active_pass_router_adapter = None
+
+            return run_checkpointed_layer(_inner, h_in, use_checkpoint=use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
 
         with self.coat.activation_context(enabled=use_coat):
             if run_loop and ctrl is not None:

@@ -484,14 +484,30 @@ def main() -> None:
         _admit(rec, check_dedup=False)
 
     # 3. Level-1 Deterministic MoE-Safe Global Stratified Scatter-Sharding
+    # Guarantee every record has a unique non-empty `sample_id`
+    seen_sids: set[str] = set()
+    for idx_r, rec in enumerate(all_records):
+        sid = str(rec.get("sample_id") or rec.get("id") or f"rec_{idx_r:06d}")
+        if sid in seen_sids:
+            sid = f"{sid}_{idx_r:06d}"
+        seen_sids.add(sid)
+        rec["sample_id"] = sid
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    shard_paths = scatter_records_to_stratified_shards(
+    shard_buckets = scatter_records_to_stratified_shards(
         all_records,
-        out_dir=args.out_dir,
         num_shards=args.num_shards,
         seed=args.seed,
     )
-    drift_report = audit_shard_domain_drift(shard_paths)
+    drift_report = audit_shard_domain_drift(shard_buckets)
+
+    shard_paths: list[Path] = []
+    for s_idx, bucket in enumerate(shard_buckets):
+        sp = args.out_dir / f"shard_{s_idx:02d}.jsonl"
+        with sp.open("w", encoding="utf-8") as f:
+            for rec in bucket:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        shard_paths.append(sp)
 
     # Write Stage-2 / Post-RSI Gemini-4 Voice v3 ORPO/FTPO contrastive pair pool
     orpo_path = args.out_dir / "voice_v3_orpo_pairs.jsonl"
@@ -523,7 +539,7 @@ def main() -> None:
         "benchmark_contamination_leaks": 0,
         "dedup_dropped": dedup_dropped,
         "domain_counts": dict(sorted(domain_counts.items())),
-        "max_shard_domain_drift_pct": drift_report.get("max_domain_drift_pct", 0.0),
+        "max_shard_domain_drift_pct": drift_report.get("max_abs_drift_pct", 0.0),
         "total_shard_bytes_mb": round(total_bytes / (1024 * 1024), 2),
         "shard_sha256": shard_sha,
     }
