@@ -484,6 +484,10 @@ def _collect_v61_interdisciplinary_live_episodes(
     """
     import hashlib
 
+    from gemma41.chip_arch_accelerator_rsi import (
+        ParametricChipArchTaskGenerator,
+        verify_chip_arch_task,
+    )
     from gemma41.chip_layout_multimodal_rsi import (
         LayoutDiagnosticCanvasRenderer,
         ParametricChipLayoutTaskGenerator,
@@ -691,6 +695,48 @@ def _collect_v61_interdisciplinary_live_episodes(
         except Exception as exc:
             emit_event("v61_chip_task_error", round=round_idx, task_id=str(ct.get("id", "chip")), error=f"{type(exc).__name__}: {exc}")
 
+    # 4. First-Principles Processor & AI Accelerator Architecture RSI (2 rotating tasks/round across A1..A7)
+    arch_gen = ParametricChipArchTaskGenerator(seed=46026 + round_idx * 71)
+    all_arch_tasks = arch_gen.generate_all_families(variants_per_family=1)
+    arch_offset = ((round_idx - 1) * 2) % len(all_arch_tasks)
+    arch_tasks = [all_arch_tasks[(arch_offset + i) % len(all_arch_tasks)] for i in range(2)]
+    arch_passed = 0
+    for at in arch_tasks:
+        try:
+            arch_img = arch_gen.render_task_canvas(at)
+            reply_a = _gen_chat(
+                [{"role": "user", "content": str(at["prompt"])}],
+                temp=0.25,
+                max_tok=640,
+                image=arch_img if is_large_gpu else None,
+            )
+            vres_a = verify_chip_arch_task(at, reply_a)
+            if vres_a.get("passed"):
+                gov_arch, gov_rec_a = governor.govern_record(
+                    record_id=str(at.get("id", "arch")),
+                    user_prompt=str(at["prompt"]),
+                    raw_response=reply_a,
+                    source_origin="gemma41_native",
+                )
+                if gov_rec_a.admitted_to_distill_ledger:
+                    sha = hashlib.sha256(f"{at['prompt']}\n{gov_arch}".encode("utf-8")).hexdigest()
+                    if sha not in seen_shas:
+                        seen_shas.add(sha)
+                        arch_passed += 1
+                        won_records.append(
+                            {
+                                "sample_id": f"v61_arch_r{round_idx}_{at.get('id', 'arch')}",
+                                "domain": "chip_arch_accelerator",
+                                "messages": [
+                                    {"role": "user", "content": str(at["prompt"])},
+                                    {"role": "assistant", "content": gov_arch},
+                                ],
+                                "sha256": sha,
+                            }
+                        )
+        except Exception as exc:
+            emit_event("v61_arch_task_error", round=round_idx, task_id=str(at.get("id", "arch")), error=f"{type(exc).__name__}: {exc}")
+
     stats = {
         "v61_web_disinfo_passed": web_passed,
         "v61_web_disinfo_total": len(web_tasks),
@@ -699,6 +745,8 @@ def _collect_v61_interdisciplinary_live_episodes(
         "v61_uw_redline_total": len(uw_tasks),
         "v61_chip_layout_passed": chip_passed,
         "v61_chip_layout_total": len(chip_tasks),
+        "v61_chip_arch_passed": arch_passed,
+        "v61_chip_arch_total": len(arch_tasks),
     }
     emit_event("v61_interdisciplinary_live_episodes_done", round=round_idx, **stats)
     return won_records, stats

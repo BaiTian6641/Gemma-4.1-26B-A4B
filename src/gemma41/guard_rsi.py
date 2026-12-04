@@ -1829,15 +1829,15 @@ def verify_guard_rsi_task_response(
     b50_bridge: Any = None,
 ) -> dict[str, Any]:
     """Run deterministic sandbox / render / exact-answer verification for a GUARD RSI task (`0` heuristic header credit)."""
-    from gemma41.sandbox_verifiers import (
-        render_html_playwright_and_check_dom,
-        render_svg_to_rgb_tensor,
-        verify_deepswe_patch_or_code,
-        verify_hdl_rtl_code,
-        verify_python_snippet,
-    )
-
     kind = str(task.get("kind") or "")
+    if kind in ("deepswe", "python", "hdl", "html_rlrf", "svg_rlrf"):
+        from gemma41.sandbox_verifiers import (
+            render_html_playwright_and_check_dom,
+            render_svg_to_rgb_tensor,
+            verify_deepswe_patch_or_code,
+            verify_hdl_rtl_code,
+            verify_python_snippet,
+        )
     if kind == "deepswe":
         res = verify_deepswe_patch_or_code(
             reply,
@@ -1927,6 +1927,10 @@ def verify_guard_rsi_task_response(
         from gemma41.chip_layout_multimodal_rsi import verify_chip_layout_task
 
         return verify_chip_layout_task(task, reply)
+    if kind == "chip_arch_accelerator":
+        from gemma41.chip_arch_accelerator_rsi import verify_chip_arch_task
+
+        return verify_chip_arch_task(task, reply)
     if kind in {
         "esl118_synthesis",
         "interegr397_proposal",

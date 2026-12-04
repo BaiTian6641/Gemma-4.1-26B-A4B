@@ -1456,35 +1456,62 @@ class DeterministicOpenRoadSandbox:
         return Path(tempfile.mkdtemp(prefix="gemma41_layout_"))
 
     def _run_verilator_if_available(self, workdir: Path, rtl_sv: str, testbench_sv: str, top_module: str) -> tuple[bool, str]:
-        verilator_bin = shutil.which("verilator")
-        if not verilator_bin or not testbench_sv.strip():
+        if not testbench_sv.strip():
             return True, "verilator_skipped_static_ok"
+        verilator_bin = shutil.which("verilator")
         rtl_f = workdir / f"{top_module}.sv"
         tb_f = workdir / "tb_top.sv"
         rtl_f.write_text(rtl_sv, encoding="utf-8")
         tb_f.write_text(testbench_sv, encoding="utf-8")
-        try:
-            proc = subprocess.run(
-                [verilator_bin, "--binary", "-sv", "-Wno-fatal", str(rtl_f), str(tb_f), "-o", "simv"],
-                cwd=str(workdir),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_sec,
-            )
-            if proc.returncode != 0:
-                return False, f"VERILATOR_BUILD_FAIL:{proc.stderr[:240]}"
-            sim = subprocess.run(
-                [str(workdir / "obj_dir" / "simv")],
-                cwd=str(workdir),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_sec,
-            )
-            if sim.returncode != 0 or "FAIL" in sim.stdout.upper():
-                return False, f"VERILATOR_SIM_FAIL:{sim.stdout[:200]}"
-            return True, "verilator_pass"
-        except Exception as exc:
-            return False, f"VERILATOR_EXC:{exc}"
+        if verilator_bin:
+            try:
+                proc = subprocess.run(
+                    [verilator_bin, "--binary", "-sv", "-Wno-fatal", str(rtl_f), str(tb_f), "-o", "simv"],
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
+                if proc.returncode != 0:
+                    return False, f"VERILATOR_BUILD_FAIL:{proc.stderr[:240]}"
+                sim = subprocess.run(
+                    [str(workdir / "obj_dir" / "simv")],
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
+                if sim.returncode != 0 or "FAIL" in sim.stdout.upper():
+                    return False, f"VERILATOR_SIM_FAIL:{sim.stdout[:200]}"
+                return True, "verilator_pass"
+            except Exception as exc:
+                return False, f"VERILATOR_EXC:{exc}"
+        iverilog_bin = shutil.which("iverilog")
+        vvp_bin = shutil.which("vvp")
+        if iverilog_bin and vvp_bin:
+            try:
+                proc = subprocess.run(
+                    [iverilog_bin, "-g2012", "-o", str(workdir / "sim.vvp"), str(rtl_f), str(tb_f)],
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
+                if proc.returncode != 0:
+                    return False, f"IVERILOG_BUILD_FAIL:{proc.stderr[:240]}"
+                sim = subprocess.run(
+                    [vvp_bin, str(workdir / "sim.vvp")],
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_sec,
+                )
+                if sim.returncode != 0 or "FAIL" in sim.stdout.upper():
+                    return False, f"IVERILOG_SIM_FAIL:{sim.stdout[:200]}"
+                return True, "iverilog_pass"
+            except Exception as exc:
+                return False, f"IVERILOG_EXC:{exc}"
+        return True, "verilator_skipped_static_ok"
 
     def _run_yosys_latch_check_if_available(self, workdir: Path, rtl_sv: str, top_module: str) -> tuple[bool, int, str]:
         yosys_bin = shutil.which("yosys")
@@ -1572,17 +1599,24 @@ class DeterministicOpenRoadSandbox:
             cand_fp["pdk"] = pdk
             violations.extend(tcl_errs)
 
-            # Check if Shift-Left RTL pipelining reduced combinational logic depth legally
+            # Check if Shift-Left RTL retiming or balanced pipelining reduced worst-stage combinational depth legally
             eff_hypergraph = dict(netlist_hypergraph)
-            if baseline_sv and rtl_sv.strip() != baseline_sv.strip() and rtl_ok:
+            if baseline_sv and rtl_sv.strip() != baseline_sv.strip() and rtl_ok and ver_ok:
                 base_regs = len(re.findall(r"\balways_ff\b", baseline_sv))
                 cand_regs = len(re.findall(r"\balways_ff\b", rtl_sv))
-                if cand_regs > base_regs:
-                    # Legal pipeline retiming cuts critical combinational logic depth
+                base_depth = _estimate_max_stage_comb_depth(baseline_sv)
+                cand_depth = _estimate_max_stage_comb_depth(rtl_sv)
+                depth_scale = 1.0
+                if base_depth > 0 and cand_depth < base_depth:
+                    # Genuine Leiserson-Saxe retiming / expression tree balancing cuts critical-path logic depth
+                    depth_scale = max(0.55, min(0.92, float(cand_depth) / float(base_depth)))
+                elif cand_regs > base_regs:
+                    depth_scale = 0.72
+                if depth_scale < 0.999:
                     adjusted_paths = []
                     for tp in eff_hypergraph.get("timing_paths") or []:
                         nt = dict(tp)
-                        nt["logic_depth"] = max(4, int(round(int(tp.get("logic_depth", 14)) * 0.72)))
+                        nt["logic_depth"] = max(4, int(round(int(tp.get("logic_depth", 14)) * depth_scale)))
                         adjusted_paths.append(nt)
                     eff_hypergraph["timing_paths"] = adjusted_paths
 
@@ -1727,7 +1761,86 @@ def _synthesize_default_hypergraph(
     }
 
 
-def _make_clean_sv_module(top_module: str, width: int = 16) -> tuple[str, str]:
+def _estimate_max_stage_comb_depth(rtl_sv: str) -> int:
+    """Estimate worst-stage combinational arithmetic/logic depth across RTL assignments.
+
+    Multipliers carry higher gate-level depth (`6`) than add/sub (`3`) and bitwise/mux ops (`1`).
+    Used to verify genuine Shift-Left Leiserson-Saxe retiming across internal pipeline registers.
+    """
+    cleaned = re.sub(r"//[^\n]*", "", str(rtl_sv or ""))
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    # Strip module header and port list
+    m_body = re.search(r"\)\s*;(.*?)\bendmodule\b", cleaned, flags=re.DOTALL)
+    body = m_body.group(1) if m_body else cleaned
+    max_depth = 0
+    for m in re.finditer(r"(?:<=|=)\s*([^;]+);", body):
+        rhs = m.group(1)
+        if re.search(r"\bmodule\b|\binput\b|\boutput\b", rhs):
+            continue
+        n_mul = len(re.findall(r"\*", rhs))
+        n_add = len(re.findall(r"(?<!\d'd)[+-]", rhs))
+        n_bit = len(re.findall(r"\^|\&|\||\?", rhs))
+        depth = n_mul * 6 + n_add * 3 + n_bit
+        if depth > max_depth:
+            max_depth = depth
+    return max_depth
+
+
+def _make_clean_sv_module(
+    top_module: str,
+    width: int = 16,
+    *,
+    family: str = "default",
+) -> tuple[str, str]:
+    if family == "G3_pipelined_rv_accel":
+        # Genuine unbalanced 2-stage pipeline (exact 2-cycle I/O latency):
+        # Stage 1 carries all 3 multiplies + 3 chained adds; Stage 2 is an empty pass-through register.
+        # Optimal Shift-Left Leiserson-Saxe retiming splits work across Stage 1 (p0_q, p1_q) and Stage 2 (p0_q + p1_q),
+        # cutting worst-stage combinational depth in half while passing exact 2-cycle Verilator equivalence!
+        rtl = (
+            f"module {top_module} (\n"
+            f"    input  logic clk,\n"
+            f"    input  logic rst_n,\n"
+            f"    input  logic [{width - 1}:0] din_a,\n"
+            f"    input  logic [{width - 1}:0] din_b,\n"
+            f"    input  logic [{width - 1}:0] din_c,\n"
+            f"    input  logic [{width - 1}:0] din_d,\n"
+            f"    output logic [{width - 1}:0] dout\n"
+            f");\n"
+            f"    // Unbalanced baseline: Stage 1 holds the entire MAC+add chain; Stage 2 is a bare pass-through FF.\n"
+            f"    logic [{width - 1}:0] stage1_q, stage2_q;\n"
+            f"    always_ff @(posedge clk or negedge rst_n) begin\n"
+            f"        if (!rst_n) begin\n"
+            f"            stage1_q <= '0;\n"
+            f"            stage2_q <= '0;\n"
+            f"        end else begin\n"
+            f"            stage1_q <= (((din_a * {width}'d3) + (din_b * {width}'d5)) + (din_c * {width}'d7)) + din_d;\n"
+            f"            stage2_q <= stage1_q;\n"
+            f"        end\n"
+            f"    end\n"
+            f"    assign dout = stage2_q;\n"
+            f"endmodule\n"
+        )
+        tb = (
+            f"module tb_{top_module};\n"
+            f"    logic clk = 0, rst_n = 0;\n"
+            f"    logic [{width - 1}:0] a = 0, b = 0, c = 0, d = 0, y;\n"
+            f"    {top_module} dut(.clk(clk), .rst_n(rst_n), .din_a(a), .din_b(b), .din_c(c), .din_d(d), .dout(y));\n"
+            f"    always #5 clk = ~clk;\n"
+            f"    initial begin\n"
+            f"        @(negedge clk); rst_n = 0;\n"
+            f"        @(negedge clk); rst_n = 1; a = {width}'d4; b = {width}'d3; c = {width}'d2; d = {width}'d9;\n"
+            f"        // 3*4 + 5*3 + 7*2 + 9 = 12 + 15 + 14 + 9 = 50 (available after 2 rising edges)\n"
+            f"        @(negedge clk); a = {width}'d10; b = {width}'d6; c = {width}'d5; d = {width}'d1;\n"
+            f"        // 3*10 + 5*6 + 7*5 + 1 = 30 + 30 + 35 + 1 = 96\n"
+            f"        @(negedge clk); if (y !== {width}'d50) begin $display(\"FAIL vec0 got=%0d\", y); $finish; end\n"
+            f"        @(negedge clk); if (y !== {width}'d96) begin $display(\"FAIL vec1 got=%0d\", y); $finish; end\n"
+            f"        $display(\"PASS\"); $finish;\n"
+            f"    end\n"
+            f"endmodule\n"
+        )
+        return rtl, tb
+
     rtl = (
         f"module {top_module} (\n"
         f"    input  logic clk,\n"
@@ -1810,7 +1923,7 @@ class ParametricChipLayoutTaskGenerator:
             high_rent=high_rent,
             seed=task_seed,
         )
-        rtl_sv, tb_sv = _make_clean_sv_module(top_module)
+        rtl_sv, tb_sv = _make_clean_sv_module(top_module, family=family)
         baseline_fp = {
             "core_w_um": hypergraph["core_w_um"],
             "core_h_um": hypergraph["core_h_um"],
@@ -1824,7 +1937,7 @@ class ParametricChipLayoutTaskGenerator:
         baseline_snap, _ = self.surrogate.evaluate_single_detailed(hypergraph, baseline_fp)
 
         tcl_lines = [
-            f"initialize_floorplan -utilization 0.60 -aspect_ratio 1.0",
+            "initialize_floorplan -utilization 0.60 -aspect_ratio 1.0",
         ]
         for mc in baseline_fp["macros"]:
             tcl_lines.append(
@@ -1834,22 +1947,61 @@ class ParametricChipLayoutTaskGenerator:
         tcl_lines.append("global_placement -routability_driven -density 0.60")
         baseline_tcl = "\n".join(tcl_lines)
 
+        pdk_p = PDK_PHYSICS_PARAMS[pdk]
+        macro_dims_summary = ", ".join(
+            f"{mc['name']}({mc['w']:.1f}x{mc['h']:.1f}um @ [{mc['x']:.1f},{mc['y']:.1f}] orient={mc['orient']})"
+            for mc in baseline_fp["macros"]
+        )
+
         family_goal = {
             "G1_systolic_pe_mesh": "Preserve low-Rent systolic dataflow ordering and orient SRAM pins inward while respecting macro corridor width bounds.",
             "G2_noc_wormhole_router": "Relieve high-Rent (p~0.73) central orthogonal RUDY overflow via local padding and widened FIFO channels without Elmore blowup.",
-            "G3_pipelined_rv_accel": "Close cross-macro WNS/TNS timing via macro proximity + shift-left RTL pipeline retiming where gate delay saturates.",
+            "G3_pipelined_rv_accel": "Close cross-macro WNS/TNS timing via macro proximity + Shift-Left Leiserson-Saxe RTL retiming across the 2-stage pipeline (preserving exact ports and 2-cycle I/O latency).",
             "G4_butterfly_crypto_dsp": "Balance quadratic 0.5*r*c*L^2 long-wire butterfly delay, aspect ratio, and dynamic switching power.",
-            "G5_counterfactual_physics_twins": "Predict counterfactual sign changes (DeltaWNS, DeltaHPWL, DeltaCong) under single-variable macro rotation or channel squeeze.",
+            "G5_counterfactual_physics_twins": "Predict exact counterfactual sign changes (DeltaWNS, DeltaHPWL, DeltaCong) under the specified single-variable perturbation, then emit a corrective parametric OpenROAD Tcl policy.",
         }[family]
 
+        twin_fp: dict[str, Any] | None = None
+        twin_snap: PhysicalMetricsSnapshot | None = None
+        extra_context_parts: list[str] = []
+
+        if family == "G3_pipelined_rv_accel":
+            extra_context_parts.append(
+                "Baseline SystemVerilog-2012 RTL (optional Shift-Left retiming must preserve exact ports & 2-cycle latency, zero latches):\n"
+                f"```systemverilog\n{rtl_sv}```"
+            )
+        elif family == "G5_counterfactual_physics_twins":
+            # Generate deterministic counterfactual twin (rotate macro 0 by 180 deg + squeeze density)
+            twin_fp = {
+                **baseline_fp,
+                "macros": [dict(m) for m in baseline_fp["macros"]],
+            }
+            old_ori = str(twin_fp["macros"][0]["orient"])
+            new_ori = "S" if old_ori == "N" else "N"
+            twin_fp["macros"][0]["orient"] = new_ori
+            twin_fp["target_density"] = 0.86
+            twin_snap, _ = self.surrogate.evaluate_single_detailed(hypergraph, twin_fp)
+            extra_context_parts.append(
+                f"Counterfactual Perturbation Applied to Twin: rotate `{twin_fp['macros'][0]['name']}` orientation "
+                f"`{old_ori} -> {new_ori}` (180 deg) AND squeeze `global_placement -density 0.60 -> 0.86`."
+            )
+
+        extra_block = ("\n" + "\n".join(extra_context_parts) + "\n") if extra_context_parts else "\n"
         prompt = (
-            f"Design task `{top_module}` (family={family}, pdk={pdk}, Rent p={hypergraph['rent_exponent']:.2f}). "
-            f"Baseline metrics: WNS={baseline_snap.wns_ps:+.1f}ps, TNS={baseline_snap.tns_ps:+.1f}ps, "
+            f"Design task `{top_module}` (family={family}, pdk={pdk}, Rent p={hypergraph['rent_exponent']:.2f}).\n"
+            f"Core Geometry & PDK Physics: core={baseline_fp['core_w_um']:.1f}um x {baseline_fp['core_h_um']:.1f}um, "
+            f"clk_period={baseline_fp['clk_period_ps']:.1f}ps, pitch={pdk_p['pitch_x_um']:.3f}um, "
+            f"r={pdk_p['r_ohm_per_um']:.3f} ohm/um, c={pdk_p['c_ff_per_um']:.3f} fF/um.\n"
+            f"Macros: {macro_dims_summary}.\n"
+            f"Baseline Metrics: WNS={baseline_snap.wns_ps:+.1f}ps, TNS={baseline_snap.tns_ps:+.1f}ps, "
             f"HPWL={baseline_snap.hpwl_um:.1f}um, RUDY_p95={baseline_snap.rudy_p95:.2f}, "
-            f"GR_OVF={baseline_snap.gr_overflow_ratio:.4f}. "
-            f"Objective: {family_goal} "
-            f"Inside `<think>`, state falsifiable `(DeltaWNS, DeltaHPWL, DeltaCong)` signs, then emit a parametric OpenROAD Tcl policy "
-            f"(no raw stdcell DEF dumps)."
+            f"GR_OVF={baseline_snap.gr_overflow_ratio:.4f}, Power={baseline_snap.total_power_mw:.2f}mW.\n"
+            f"Baseline OpenROAD Tcl Policy (keep all macros strictly inside [0, core_w] x [0, core_h] with zero overlap):\n"
+            f"```tcl\n{baseline_tcl}\n```"
+            f"{extra_block}"
+            f"Objective: {family_goal}\n"
+            f"Inside `<think>`, state falsifiable `(DeltaWNS, DeltaHPWL, DeltaCong)` signs in `{{-1, 0, +1}}^3`, "
+            f"then emit a legal parametric OpenROAD Tcl policy in a ```tcl``` block (no raw stdcell DEF dumps)."
         )
 
         task: dict[str, Any] = {
@@ -1868,16 +2020,7 @@ class ParametricChipLayoutTaskGenerator:
             "prompt": prompt,
             "source": "gemma41_parametric_chip_layout_gen",
         }
-
-        if family == "G5_counterfactual_physics_twins":
-            # Generate deterministic counterfactual twin (rotate macro 0 by 180 deg + squeeze halo)
-            twin_fp = {
-                **baseline_fp,
-                "macros": [dict(m) for m in baseline_fp["macros"]],
-            }
-            twin_fp["macros"][0]["orient"] = "S" if twin_fp["macros"][0]["orient"] == "N" else "N"
-            twin_fp["target_density"] = 0.86
-            twin_snap, _ = self.surrogate.evaluate_single_detailed(hypergraph, twin_fp)
+        if twin_fp is not None and twin_snap is not None:
             task["counterfactual_twin_floorplan"] = twin_fp
             task["counterfactual_twin_metrics"] = twin_snap
 
@@ -1901,59 +2044,82 @@ class ParametricChipLayoutTaskGenerator:
         rng = random.Random(self.seed + 5000 + variant_idx * 31 + self.ISOMORPHISM_FAMILIES.index(iso_family) * 211)
 
         if iso_family == "iso_clos_multicommodity_flow":
-            cap = 40 + 10 * (variant_idx % 3)
-            f1 = cap + 12
-            f2 = cap - 18
-            shift = math.ceil((f1 - cap) / 1.0)
+            # KKT convex water-filling on asymmetric-capacity spine links:
+            # Minimize ((f1 - delta)/c1)^2 + ((f2 + delta)/c2)^2 -> (f1 - delta)/c1^2 = (f2 + delta)/c2^2
+            # With c1 = 2*u, c2 = u: f1_opt = 4*f2_opt; choosing f2_opt = u//2 - 1 guarantees S1 starts
+            # overflowing (f1 > c1) and exact integer delta* simultaneously minimizes J(delta) and clears overflow.
+            u = 40 + 20 * (variant_idx % 3)  # 40, 60, 80 -> c1=80/120/160, c2=40/60/80
+            c1, c2 = 2 * u, u
+            f2_opt = (u // 2) - 1  # 19, 29, 39
+            f1_opt = 4 * f2_opt    # 76, 116, 156 (strictly < c1)
+            shift = 10 + 4 * (variant_idx % 3)  # 10, 14, 18
+            f1 = f1_opt + shift    # 86, 130, 174 (starts strictly overflowing c1!)
+            f2 = f2_opt - shift    # 9, 15, 21 (> 0)
             prompt = (
-                f"Clos/Fat-Tree Spine-Leaf Congestion Rerouting (isomorphic to VLSI RUDY GCell overflow): "
-                f"Spine link S1 carries {f1} Gbps (capacity {cap} Gbps) and parallel spine link S2 carries {f2} Gbps "
-                f"(capacity {cap} Gbps). Compute the minimum traffic shift (Gbps) from S1 to S2 to eliminate link overflow "
-                f"and minimize quadratic congestion cost sum((f_e/c_e)^2)."
+                f"Clos/Fat-Tree Asymmetric Spine-Leaf Convex Congestion Minimization (isomorphic to VLSI RUDY GCell overflow): "
+                f"Parallel spine links S1 (capacity c1={c1} Gbps, current load f1={f1} Gbps) and S2 (capacity c2={c2} Gbps, "
+                f"current load f2={f2} Gbps) carry a shared flow class. Using KKT optimality for the quadratic congestion cost "
+                f"J(delta) = ((f1 - delta)/c1)^2 + ((f2 + delta)/c2)^2, compute the exact optimal traffic shift delta (Gbps) "
+                f"from S1 to S2 that minimizes J(delta) while eliminating S1 overflow."
             )
             gt = str(shift)
-            invariant = "capacitated_multicommodity_flow_convex_congestion"
+            invariant = "capacitated_multicommodity_flow_kkt_convex_congestion"
             paired_eda = "G2_noc_wormhole_router"
         elif iso_family == "iso_compiler_gpu_dag_retiming":
-            stage_a = 18 + rng.randint(0, 4)
-            stage_b = 6 + rng.randint(0, 2)
-            stage_c = 12 + rng.randint(0, 3)
-            # Optimal Leiserson-Saxe retiming splits heavy stage_a + stage_b across 2 cycles
-            opt_period = max(math.ceil((stage_a + stage_b) / 2.0), stage_c)
+            # 4-node cyclic pipeline DAG with Leiserson-Saxe iteration bound T_min = max(ceil(cycle_sum / cycle_regs), max_node)
+            stage_a = 18 + 2 * (variant_idx % 3)
+            stage_b = 14 + 2 * ((variant_idx + 1) % 3)
+            stage_c = 10 + 2 * (variant_idx % 2)
+            stage_d = 12 + rng.randint(0, 2)
+            # Feedback cycle spans A -> B -> C with 2 registers on the loop; D is downstream feed-forward
+            cycle_bound = math.ceil((stage_a + stage_b + stage_c) / 2.0)
+            opt_period = max(cycle_bound, stage_a, stage_b, stage_c, stage_d)
             prompt = (
-                f"Dual-GPU H2D/GEMM Pipeline DAG Retiming (isomorphic to OpenSTA WNS & Leiserson-Saxe retiming): "
-                f"A 3-node serial pipeline has stage latencies ({stage_a} ms, {stage_b} ms, {stage_c} ms) with 2 registers "
-                f"available to reposition between stages (preserving I/O latency). Using integer retiming potential r(v), "
-                f"determine the minimum achievable balanced pipeline clock period (ms) if node 1+2 work can be balanced evenly."
+                f"Dual-GPU H2D/GEMM Cyclic Pipeline DAG Retiming (isomorphic to OpenSTA WNS & Leiserson-Saxe retiming): "
+                f"A synchronous accelerator pipeline has 4 stages with combinational delays ({stage_a} ms, {stage_b} ms, "
+                f"{stage_c} ms, {stage_d} ms). Stages 1 -> 2 -> 3 -> 1 form a feedback loop containing exactly 2 pipeline "
+                f"registers (Stage 4 is a feed-forward output stage). Under Leiserson-Saxe integer retiming (without cutting "
+                f"inside individual stages), what is the exact theoretical minimum achievable clock period (ms) governed by "
+                f"the loop iteration bound and maximum single-stage delay?"
             )
             gt = str(opt_period)
-            invariant = "leiserson_saxe_dag_longest_path_retiming"
+            invariant = "leiserson_saxe_cyclic_dag_iteration_bound_retiming"
             paired_eda = "G3_pipelined_rv_accel"
         elif iso_family == "iso_poisson_pde_svg_layout":
-            w_box = 120 + 20 * (variant_idx % 3)
-            gap = 16
-            n_cards = 3
-            min_canvas_w = n_cards * w_box + (n_cards + 1) * gap
+            # Non-uniform 4-card 2D Poisson packing with channel-width lower-bound gutter calculation
+            w_cards = [110 + 10 * (variant_idx % 3), 140, 120 + 20 * (variant_idx % 2), 90]
+            n_nets = 24 + 8 * (variant_idx % 3)  # 24, 32, 40
+            kappa = 2.0  # tracks per px equivalent
+            keepout = 4
+            gutter = math.ceil(n_nets / kappa) + 2 * keepout
+            wall_margin = 16
+            min_canvas_w = sum(w_cards) + (len(w_cards) - 1) * gutter + 2 * wall_margin
             prompt = (
-                f"2D Poisson Repulsion / Overlap-Free SVG Card Layout (isomorphic to ePlace nabla^2 psi = -rho): "
-                f"Place {n_cards} horizontal SVG diagnostic cards each {w_box}px wide with at least {gap}px outer and "
-                f"inter-card gutter (zero overlap, homogeneous Neumann wall margin). What is the exact minimum canvas width (px)?"
+                f"Non-Uniform 2D Poisson Repulsion & Channel-Bound SVG Layout (isomorphic to ePlace nabla^2 psi = -rho + macro corridor bound): "
+                f"Place 4 horizontal diagnostic cards of widths {w_cards} px with homogeneous Neumann outer wall margins of {wall_margin} px "
+                f"on left and right. Each of the 3 inter-card corridors must carry N_nets={n_nets} cross-corridor wires at track capacity "
+                f"kappa={kappa:.1f} nets/px plus 2*{keepout} px DRC keepout (gutter = ceil(N_nets/kappa) + 2*keepout). "
+                f"Compute the exact minimum overlap-free canvas width (px)."
             )
             gt = str(min_canvas_w)
-            invariant = "elliptic_poisson_overlap_free_density_equilibrium"
+            invariant = "elliptic_poisson_channel_bound_overlap_free_equilibrium"
             paired_eda = "G1_systolic_pe_mesh"
         else:
-            # iso_repo_hypergraph_mincut
-            cross_before = 18 + 2 * (variant_idx % 4)
-            cross_after = 4 + (variant_idx % 3)
-            reduction = cross_before - cross_after
+            # iso_repo_hypergraph_mincut + Rent's Rule scaling law (T = t * G^p with exact integer power 16^0.75 = 8)
+            base_terminals = 18 + 6 * (variant_idx % 4)  # 18, 24, 30, 36
+            scale_factor = 16
+            rent_p = 0.75
+            scaled_terminals = int(round(base_terminals * (scale_factor ** rent_p)))  # base_terminals * 8
+            cut_saved_pct = 25
+            final_cut = scaled_terminals - (scaled_terminals * cut_saved_pct) // 100
             prompt = (
-                f"Monorepo Hypergraph Min-Cut Refactoring (isomorphic to Fiedler spectral clustering & Rent macro floorplanning): "
-                f"Moving a shared telemetry helper cuts cross-package dependency hyperedges from {cross_before} down to {cross_after} "
-                f"across a balanced 2-way partition. Compute the exact net reduction in cut hyperedges."
+                f"Monorepo Hypergraph Scaling & Min-Cut Refactoring (isomorphic to Rent's Rule T = t*G^p & Fiedler spectral floorplanning): "
+                f"A module cluster of size G1 has T1={base_terminals} external interface edges and obeys Rent's Rule with exponent p={rent_p:.2f}. "
+                f"When the subsystem scales 16x in gate/LOC volume (G2 = 16*G1), compute the Rent-predicted boundary terminals T2, "
+                f"and then compute the remaining cut hyperedges after spectral Fiedler refactoring removes {cut_saved_pct}% of T2."
             )
-            gt = str(reduction)
-            invariant = "spectral_normalized_cut_hypergraph_partitioning"
+            gt = str(final_cut)
+            invariant = "rent_scaling_and_spectral_hypergraph_mincut"
             paired_eda = "G4_butterfly_crypto_dsp"
 
         task = {
@@ -2355,6 +2521,29 @@ def verify_chip_layout_task(
         openroad_rc=0 if legal else 1,
         raw_def_detected=detect_raw_stdcell_def_dump(reply)[0],
     )
+    # For G5 counterfactual physics twins, credit accurate <think> counterfactual sign prediction against the twin
+    twin_snap = task.get("counterfactual_twin_metrics")
+    if (
+        task.get("family") == "G5_counterfactual_physics_twins"
+        and isinstance(twin_snap, PhysicalMetricsSnapshot)
+        and rew.get("legal")
+    ):
+        twin_rew = compute_ppa_layout_reward(
+            baseline=baseline_snap,
+            candidate=twin_snap,
+            response_text=reply,
+            user_prompt=str(task.get("prompt", "")),
+            verilator_pass=True,
+            n_latch=0,
+            openroad_rc=0,
+            raw_def_detected=False,
+        )
+        rew["counterfactual_true_signs"] = twin_rew["true_signs"]
+        rew["counterfactual_r_hyp"] = twin_rew["r_hyp"]
+        if float(twin_rew["r_hyp"]) > float(rew["r_hyp"]):
+            delta_hyp = float(twin_rew["r_hyp"]) - float(rew["r_hyp"])
+            rew["r_hyp"] = float(twin_rew["r_hyp"])
+            rew["reward"] = round(float(rew["reward"]) + 0.15 * delta_hyp, 6)
     passed = bool(legal and rew["legal"] and float(rew["reward"]) >= float(min_reward_threshold))
     return {
         "passed": passed,

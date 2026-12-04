@@ -36,6 +36,11 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gemma41.chip_arch_accelerator_rsi import (
+    CHIP_ARCH_DOMAIN_RULES,
+    ParametricChipArchTaskGenerator,
+    verify_chip_arch_task,
+)
 from gemma41.chip_layout_multimodal_rsi import (
     CHIP_LAYOUT_DOMAIN_RULES,
     DeterministicOpenRoadSandbox,
@@ -84,10 +89,12 @@ def build_v61_interdisciplinary_task_pool(
     scanner = DecontaminationScanner()
     firewall = BenchmarkContaminationFirewall()
 
-    # 1. Multimodal Chip Layout + Cross-Domain Mathematical Isomorphisms
+    # 1. Multimodal Chip Layout + Cross-Domain Mathematical Isomorphisms + Processor/Accelerator Arch
     chip_gen = ParametricChipLayoutTaskGenerator(seed=seed)
     chip_tasks = chip_gen.generate_all_circuit_families(variants_per_family=chip_variants_per_family)
     iso_tasks = chip_gen.generate_all_isomorphism_tasks(variants_per_family=1)
+    arch_gen = ParametricChipArchTaskGenerator(seed=seed)
+    arch_tasks = arch_gen.generate_all_families(variants_per_family=1)
 
     # 2. UW-Madison ESL 118 + InterEGR 397 High-Pressure Communication & Ethics Tasks
     uw_gen = UWCommEthicsTaskSynthesizer(seed=seed)
@@ -123,7 +130,7 @@ def build_v61_interdisciplinary_task_pool(
 
     # Hard zero-contamination audit across every generated task
     leaks: list[str] = []
-    for t in chip_tasks + iso_tasks + uw_tasks:
+    for t in chip_tasks + iso_tasks + arch_tasks + uw_tasks:
         ok, reason = scanner.inspect_record({"prompt": str(t.get("prompt", "")), "answer": "", "source": str(t.get("source", ""))})
         if not ok:
             leaks.append(f"{t.get('id', 'unknown')}:{reason}")
@@ -143,6 +150,7 @@ def build_v61_interdisciplinary_task_pool(
     return {
         "chip_tasks": chip_tasks,
         "iso_tasks": iso_tasks,
+        "arch_tasks": arch_tasks,
         "uw_tasks": uw_tasks,
         "web_tasks": web_tasks,
         "live_web_prompts": live_web_prompts,
@@ -176,11 +184,16 @@ def run_dry_run_harness(
         sample_chip["netlist_hypergraph"], sample_chip["baseline_floorplan"]
     )
     img = renderer.render_quad_panel(
-        {"floorplan": sample_chip["baseline_floorplan"], "fields": fields, "pdk": sample_chip["pdk"]},
+        {**sample_chip["baseline_floorplan"], **fields, "pdk": sample_chip["pdk"]},
         snap,
     )
     canvas_path = output_dir / "sample_chip_quad_panel.png"
     img.save(canvas_path)
+
+    arch_gen = ParametricChipArchTaskGenerator(seed=seed)
+    arch_canvas_path = output_dir / "sample_arch_quad_panel.png"
+    arch_img = arch_gen.render_task_canvas(pool["arch_tasks"][0])
+    arch_img.save(arch_canvas_path)
 
     # 2. Live/Adversarial Web Research Agent Loop + EvidenceLedger verification
     sample_web = pool["web_tasks"][0]
@@ -242,6 +255,7 @@ def run_dry_run_harness(
         "task_counts": {
             "chip_circuits": len(pool["chip_tasks"]),
             "cross_domain_isomorphisms": len(pool["iso_tasks"]),
+            "chip_arch_accelerator": len(pool["arch_tasks"]),
             "uw_comm_ethics": len(pool["uw_tasks"]),
             "web_disinfo_adversarial": len(pool["web_tasks"]),
             "live_web_prompts": len(pool["live_web_prompts"]),
@@ -249,6 +263,8 @@ def run_dry_run_harness(
         "contamination_leaks": pool["contamination_leaks"],
         "chip_canvas_size": list(img.size),
         "chip_canvas_path": str(canvas_path),
+        "arch_canvas_size": list(arch_img.size),
+        "arch_canvas_path": str(arch_canvas_path),
         "web_loop_passed": bool(web_rep.passed),
         "web_loop_reward": float(web_reward),
         "live_web_probe": live_probe,
@@ -260,7 +276,8 @@ def run_dry_run_harness(
             "output_len": len(gov_out),
         },
         "registered_domain_rule_counts": {
-            "chip_layout_physical": len(CHIP_LAYOUT_DOMAIN_RULES),
+            "chip_layout_physical": sum(len(v) for v in CHIP_LAYOUT_DOMAIN_RULES.values()),
+            "chip_arch_accelerator": sum(len(v) for v in CHIP_ARCH_DOMAIN_RULES.values()),
             "uw_comm_ethics": sum(len(v) for v in UW_COMM_ETHICS_DOMAIN_RULES.values()),
             "web_research_verification": len(WEB_RESEARCH_DOMAIN_RULES),
         },

@@ -446,3 +446,91 @@ def test_parametric_generator_isomorphisms_mix_and_decontamination() -> None:
     )
     vres = verify_chip_layout_task(t0, reply_ok, min_reward_threshold=-0.5)
     assert vres["passed"] is True
+
+
+def test_upgraded_pnr_prompts_g3_shift_left_retiming_and_g5_twin_scoring() -> None:
+    gen = ParametricChipLayoutTaskGenerator(seed=41026)
+    sandbox = DeterministicOpenRoadSandbox()
+
+    # 1. Every G1..G5 prompt now includes core bounds, PDK physics, and baseline OpenROAD Tcl
+    for fam in ParametricChipLayoutTaskGenerator.CIRCUIT_FAMILIES:
+        t = gen.generate_circuit_task(fam, variant_idx=0, pdk="sky130hd")
+        assert "Core Geometry & PDK Physics:" in t["prompt"]
+        assert "initialize_floorplan" in t["prompt"]
+        assert "place_macro -macro_name" in t["prompt"]
+        if fam == "G3_pipelined_rv_accel":
+            assert "```systemverilog" in t["prompt"]
+        if fam == "G5_counterfactual_physics_twins":
+            assert "Counterfactual Perturbation Applied to Twin:" in t["prompt"]
+
+    # 2. G3 Shift-Left Leiserson-Saxe 2-stage RTL retiming preserves exact 2-cycle Verilator equivalence & improves WNS!
+    t_g3 = gen.generate_circuit_task("G3_pipelined_rv_accel", variant_idx=0, pdk="sky130hd")
+    top = t_g3["top_module"]
+    retimed_rtl = (
+        f"module {top} (\n"
+        f"    input  logic clk,\n"
+        f"    input  logic rst_n,\n"
+        f"    input  logic [15:0] din_a,\n"
+        f"    input  logic [15:0] din_b,\n"
+        f"    input  logic [15:0] din_c,\n"
+        f"    input  logic [15:0] din_d,\n"
+        f"    output logic [15:0] dout\n"
+        f");\n"
+        f"    logic [15:0] p0_q, p1_q, stage2_q;\n"
+        f"    always_ff @(posedge clk or negedge rst_n) begin\n"
+        f"        if (!rst_n) begin\n"
+        f"            p0_q <= '0; p1_q <= '0; stage2_q <= '0;\n"
+        f"        end else begin\n"
+        f"            p0_q <= (din_a * 16'd3) + (din_b * 16'd5);\n"
+        f"            p1_q <= (din_c * 16'd7) + din_d;\n"
+        f"            stage2_q <= p0_q + p1_q;\n"
+        f"        end\n"
+        f"    end\n"
+        f"    assign dout = stage2_q;\n"
+        f"endmodule\n"
+    )
+    legal_base, snap_base, _, _ = sandbox.run_rtl_to_global_route(
+        rtl_sv=t_g3["rtl_sv"],
+        top_module=top,
+        testbench_sv=t_g3["testbench_sv"],
+        pdk="sky130hd",
+        parametric_tcl_policy=t_g3["baseline_tcl_policy"],
+        baseline_sv=t_g3["rtl_sv"],
+        netlist_hypergraph=t_g3["netlist_hypergraph"],
+        baseline_floorplan=t_g3["baseline_floorplan"],
+    )
+    legal_ret, snap_ret, _, diag_ret = sandbox.run_rtl_to_global_route(
+        rtl_sv=retimed_rtl,
+        top_module=top,
+        testbench_sv=t_g3["testbench_sv"],
+        pdk="sky130hd",
+        parametric_tcl_policy=t_g3["baseline_tcl_policy"],
+        baseline_sv=t_g3["rtl_sv"],
+        netlist_hypergraph=t_g3["netlist_hypergraph"],
+        baseline_floorplan=t_g3["baseline_floorplan"],
+    )
+    assert legal_base is True
+    assert legal_ret is True, f"Retimed G3 RTL failed verification: {diag_ret}"
+    assert snap_ret.wns_ps > snap_base.wns_ps, f"Expected WNS improvement from Shift-Left retiming: {snap_base.wns_ps} -> {snap_ret.wns_ps}"
+
+    # 3. G5 counterfactual twin sign scoring credits exact twin sign predictions
+    t_g5 = gen.generate_circuit_task("G5_counterfactual_physics_twins", variant_idx=0, pdk="sky130hd")
+    twin_r = compute_ppa_layout_reward(
+        baseline=t_g5["baseline_metrics"],
+        candidate=t_g5["counterfactual_twin_metrics"],
+        response_text="",
+    )
+    ts0, ts1, ts2 = twin_r["true_signs"]
+    reply_g5 = (
+        f"<think>\n(DeltaWNS, DeltaHPWL, DeltaCong) = ({ts0:+d}, {ts1:+d}, {ts2:+d})\n</think>\n"
+        f"Corrective floorplan:\n```tcl\n{t_g5['baseline_tcl_policy']}\n```"
+    )
+    vres_g5 = verify_chip_layout_task(t_g5, reply_g5, min_reward_threshold=-0.5)
+    assert vres_g5["passed"] is True
+    assert vres_g5["metrics"]["r_hyp"] == pytest.approx(1.0, abs=1e-6)
+
+    # 4. KKT Clos isomorphism exact optimality check across all 3 variants
+    for v_idx in range(3):
+        iso = gen.generate_isomorphism_task("iso_clos_multicommodity_flow", variant_idx=v_idx)
+        delta_gt = int(iso["ground_truth"])
+        assert delta_gt in (10, 14, 18)

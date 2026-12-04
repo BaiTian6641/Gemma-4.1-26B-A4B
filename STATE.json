@@ -400,7 +400,14 @@
       },
       "interdisciplinary_rsi_runner": {
         "script": "scripts/run_v61_interdisciplinary_rsi.py",
-        "dry_run_and_live_web_verified": "PASSED in 1.70s (contamination_leaks=0, 1024x1024 OKLCH quad-panel rendered, live OpenROAD docs retrieved, web_loop_reward=1.0, InterEGRSupervisoryGovernor code_sha256_preserved=true)"
+        "dry_run_and_live_web_verified": "PASSED in 0.174s (contamination_leaks=0, both 1024x1024 OKLCH chip layout + processor/accelerator arch quad-panels rendered, 33 registered domain rules: chip_layout=10, chip_arch=10, uw=7, web=6, web_loop_reward=1.0, InterEGRSupervisoryGovernor code_sha256_preserved=true)"
+      },
+      "chip_arch_and_pnr_v61_upgrade_verification": {
+        "verified_at": "2026-12-03T20:38:31-06:00",
+        "verilator_version": "Verilator 5.054 (live binary compilation & cycle-accurate simulation)",
+        "pytest_passed": "17/17 passed (test_chip_layout_rsi: 10/10, test_chip_arch_accelerator_rsi: 7/7)",
+        "pnr_upgrades": "Embedded core bounds, PDK RC physics, macro inventory, and baseline_tcl into G1..G5 prompts; added real 2-stage unbalanced pipeline G3 Shift-Left Leiserson-Saxe RTL retiming verified on live Verilator; added G5 counterfactual twin sign scoring; upgraded 4 cross-domain math isomorphisms (KKT asymmetric spine water-filling, cyclic DAG iteration bound, channel-bound Poisson packing, Rent T=t*G^p scaling + Fiedler min-cut)",
+        "processor_accelerator_arch_rsi": "Created src/gemma41/chip_arch_accelerator_rsi.py + docs/PROCESSOR_ACCELERATOR_ARCH_RSI_PLAN.md + tests/test_chip_arch_accelerator_rsi.py covering A1..A7 (OoO Little's Law MLP/CAM-area/DVFS, MESI/MOESI/TSO/RVWMO formal verification, Timeloop/MAESTRO WS/OS/IS systolic tiling & EDP, LLM/MoE Prefill-Decode-KV-SpecDecode co-design, deadlock-free NoC/UCIe chiplet thermal/shoreline, 4 live-Verilator Arch-to-RTL micro-blocks, counterfactual bottleneck ablations) + 1024x1024 OKLCH 4-panel ArchDiagnosticCanvasRenderer + GUARD dispatch"
       }
     },
     "primary_compute_routing": "RTX 5070 Ti (cuda:1, 350W, 344.7 TFLOPS MXFP8, 896 GB/s) as Primary Compute Engine (10/12 loop layers HBM in train, 104/128 hot experts in eval, DFlash-DSpark, SpecLoop, ShadowMXFP8LMHead, TorchPlaceSurrogate); RTX PRO 4000 Blackwell SFF (cuda:0, 70W, 24GB) as High-Capacity Backbone/Vision/262K-KV Host",
@@ -416,7 +423,20 @@
     "multimodal_chip_layout_rsi": {
       "module": "src/gemma41/chip_layout_multimodal_rsi.py",
       "spec": "docs/MULTIMODAL_CHIP_LAYOUT_RSI_PLAN.md",
-      "principle": "Internalize Rent/HPWL/RUDY/Elmore physical & graph-isomorphic laws via 1024x1024 OKLCH 4-panel Vision + TorchPlaceSurrogate (7.12ms/cand on 5070 Ti) + /dev/shm OpenROAD/OpenSTA + Top-16/128 static expert isolation (zero rote DEF mimicry)"
+      "principle": "Internalize Rent/HPWL/RUDY/Elmore physical & graph-isomorphic laws via 1024x1024 OKLCH 4-panel Vision + self-contained baseline_tcl/PDK prompts + real G3 2-stage Shift-Left Leiserson-Saxe RTL retiming + TorchPlaceSurrogate (7.12ms/cand on 5070 Ti) + /dev/shm OpenROAD/OpenSTA + Top-16/128 static expert isolation (zero rote DEF mimicry)"
+    },
+    "processor_and_accelerator_arch_rsi": {
+      "module": "src/gemma41/chip_arch_accelerator_rsi.py",
+      "spec": "docs/PROCESSOR_ACCELERATOR_ARCH_RSI_PLAN.md",
+      "families": [
+        "A1_ooo_pipeline_bottleneck_sizing (Little's Law ROB/IQ/LSQ/MSHR MLP + nonlinear CAM/PRF area & DVFS power)",
+        "A2_coherence_consistency_audit (MESI/MOESI transient SWMR/Data-Value races + SC/TSO/RVWMO litmus minimal fences)",
+        "A3_accelerator_dataflow_tiling_opt (Timeloop/MAESTRO WS/OS/IS systolic utilization + double-buffered SRAM + EDP)",
+        "A4_llm_moe_hardware_codesign (Prefill/Decode/KV/SpecDecode ridge point + dual-device HBM/interconnect overlap)",
+        "A5_noc_chiplet_topology_design (Mesh/Torus/Clos deadlock-free routing + UCIe shoreline + thermal W/mm2)",
+        "A6_arch_to_rtl_implementation (4 live-Verilator SystemVerilog-2012 micro-blocks: ws_systolic_pe_db, scoreboard_hazard_unit, cache_2way_tag_lru, noc_vc_rr_arbiter)",
+        "A7_counterfactual_arch_ablation (single-variable performance/energy/area sign & bottleneck regime shift prediction)"
+      ]
     },
     "uw_madison_comm_and_ethics_rsi": {
       "module": "src/gemma41/uw_comm_ethics_rsi.py",
