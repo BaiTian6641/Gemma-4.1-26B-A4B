@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "campaign_id": "qwen4-35b-a3b-nvfp4-omni-rsi-1m-humanfeel",
+  "campaign_id": "qwen4-35b-a3b-loop64-nvfp4-omni-rsi-1m-gemini4voice",
   "base_model_repo": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
   "local_base_model_dir": "work/models/Qwen4-35B-A3B-NVFP4",
   "transformers_model_class": "Qwen4ExpForConditionalGeneration",
@@ -56,6 +56,24 @@
   "training_engine": {
     "mode": "surgical_split_memory_nvfp4_qat_apollo_coat_no_lora",
     "num_hidden_layers": 40,
+    "effective_looped_layers": 64,
+    "loop_architecture": {
+      "enabled_from_phase": "phase_q1",
+      "prelude_layers": [0, 11],
+      "core_loop_layers": [12, 35],
+      "loop_passes": 2,
+      "coda_layers": [36, 39],
+      "max_effective_layers_cap": 64,
+      "zero_extra_expert_weights_edge_friendly": true,
+      "pass2_router_adapter_rank": 32,
+      "mhc_non_expansive_sphere_projection": true,
+      "pass2_kv_policy": "b_kv1_rope_commutative_or_shared_kv_zero_1m_bloat"
+    },
+    "orthogonal_speculation": {
+      "phase_q0_vllm_native_mtp": true,
+      "layer1_depth_axis": "SpecLoop (LatentDeltaSpeculator + MoRD 80pct skip + B-KV1 + 28L causal suffix verify)",
+      "layer2_token_axis": "DSpark (5L parallel block backbone + rank-256 Markov head + survival B_eff + FR-Spec 32K FP8 on RTX 5070 Ti)"
+    },
     "linear_attention_layers": 30,
     "full_qsa_attention_layers": 10,
     "qsa_indexer_budget": 2048,
@@ -107,7 +125,8 @@
     "kl_voice_guard_epsilon_nats": 0.015
   },
   "human_feel_v3_controls": {
-    "voice_profile": "neighbor_friend_8axis_plus_uw_interegr397_6axis_zero_external_prose",
+    "voice_profile": "full_gemini4_calibrated_lively_neighbor_friend_8axis_plus_uw_interegr397_6axis_zero_external_prose",
+    "full_gemini4_conversational_style_migration": true,
     "forbid_external_teacher_prose": true,
     "opencode_code_keep_prose_burn": true,
     "adaptive_dual_mode_thinking_ratio": 0.70,

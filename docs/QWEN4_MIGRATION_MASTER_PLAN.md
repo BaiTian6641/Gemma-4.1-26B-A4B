@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B-NVFP4 全栈 RSI、活人感升级与 1M 上下文迁移总方案
 
-> **决策锚点**: `Q27`（见 [DESIGN_TRACKER.md](DESIGN_TRACKER.md)） | **状态**: 架构定稿、硬件与权重实机核验完毕，就绪启动 `Phase Q0 -> Q5`
+> **决策锚点**: `Q27.1`（见 [DESIGN_TRACKER.md](DESIGN_TRACKER.md)） | **状态**: 架构终版定稿（含 `64L` 边缘友好中层循环 + `SpecLoop` $\otimes$ `DSpark` + 完全迁移 Gemini 4 活人对话风格），立即启动 `Phase Q0 -> Q5`
 > **目标基座**: `local-inference-lab/Qwen4-35B-A3B-NVFP4`（已拉取至 `192.168.8.235:work/models/Qwen4-35B-A3B-NVFP4`，全盘 `45.62 GB`）
-> **核心理念**: **保留并升级本项目沉淀的全部 12 份设计资产（芯片全栈 RSI、8 赛道前哨与多框架 SWE GUARD RSI、4 支柱视觉美学 RLRF、UW-Madison `ESL 118 + InterEGR 397` 生成与全局监管 RSI、实时联网抗投毒检索 RSI、以及无外师蒸馏活人感体系）**，全面迁移至原生具备 **`1,048,576` (1M) 上下文 + 3:1 混合线性/QSA 稀疏注意力 + 256 专家 MoE + 4 流 Hyper-Connections + CPU Engram PLE + 原生 MTP 投机头**的 `Qwen4-35B-A3B` 基座上。
+> **核心理念**: **保留并升级本项目沉淀的全部 12 份设计资产（芯片全栈 RSI、8 赛道前哨与多框架 SWE GUARD RSI、4 支柱视觉美学 RLRF、UW-Madison `ESL 118 + InterEGR 397` 生成与全局监管 RSI、实时联网抗投毒检索 RSI、以及零外师蒸馏完全迁移 Gemini 4 鲜活邻家对话风格）**，全面迁移至 **`Qwen4-35B-A3B-Loop64`**（原生 `1,048,576` 1M 上下文 + 3:1 GDN/QSA 稀疏注意力 + 256 专家 MoE + 4 流 HC + CPU Engram PLE + **边缘友好 `40L -> 64L` 零新增专家循环** + **`SpecLoop` $\otimes$ `DSpark` 双轴正交投机加速**）。
 
 ---
 
@@ -57,7 +57,7 @@
 | `split_moe_trainer.py` + `turbo_engine.py` | 新建 **`qwen4_split_moe.py`**：将 `turbo_engine.py` 的 3D Triton `NVFP4-STE`、`SM120` Grouped GEMM 与 `Batched3DExpertApolloOptimizer` 参数化至 `E=256, d=2048, d_moe=512, SwiGLU`（替换 Gemma 4 硬编码 `E=128, d=2816, d_moe=704, GeGLU`），支持 `L0..L11` 只读零漂移 + `L12..L39` 静态锁定的 `Top-32..64/256` 专家更新。 |
 | `coat_gemma.py` | 泛化为 **`coat_qwen4.py`**：支持 `SwiGLU`（`SiLU(gate) * up`）、`GatedDeltaNet` 线性注意力块与 `4x8K` 宏分段激活检查点（复用 `Loop60` 验证的 `-3.28x` GDN 激活显存压缩）。 |
 | `frontier_eval.py` | 新建 **`qwen4_vllm_actor.py`**：通过原生 `vllm 0.35.0rc1`（`PP=2 (24,16)` + `MTP` + `qwen4` tool parser + `s1` 防截断保底 + 多模态 base64 图 + `--kv-offloading-size` 1M 上下文）替代慢速 PyTorch 串行 Rollout，推理吞吐提升 **10x+**。 |
-| `middle_layer_loop.py` + `speculative_middle_loop.py` + `dflash_loop_drafter.py` | **Phase Q0–Q4 默认关闭外挂循环与 DFlash**：优先吃透 `Qwen4` 原生 40 层 + 4 流 Hyper-Connections + 原生 `Qwen4ExpMTP` 零税加速；保留 `Pass2RouterAdapter + mHC + SpecLoop` 作为 `Phase Q5` 可选深度研究分支。 |
+| `middle_layer_loop.py` + `speculative_middle_loop.py` + `dflash_loop_drafter.py` | **迁移升级为 `qwen4_loop64_specloop_dspark.py`（锁定 64 层上限 + `SpecLoop` $\otimes$ `DSpark`）**：<br/>1. **严格 64 层三明治循环（边缘计算友好，0 新增专家存储）**：沿用 `Loop60` 实证最优拓扑 **`Prelude [0..11] (12L) + Core [12..35] x 2 (48L) + Coda [36..39] (4L) = 64 等效层`**（入环 `L11` 与出环 `L35` 均精准落在 QSA 全注意力锚点上，绝不盲目上 3-Pass 防专家回弹！），叠加零冲击 FP32 残差门控 + `Loop60` 实证 `+6.8 sigma` 的 **`Pass2RouterAdapter (r=32)`** + `mHC` 非扩张球投影；1M 上下文下 `Pass-2` 仅涉及 6 个 QSA 层（配合 `B-KV1` / `SharedKVView` 维持 `1.0x` KV 零膨胀！）。<br/>2. **双轴正交极速加速**：`Phase Q0` 先在原生 40L vLLM 上开 `Qwen4ExpMTP + flashinfer-cubin` 立享极限 Rollout 吞吐；`Phase Q1–Q4` 上线 64L 循环后，全面部署 **深度轴 `SpecLoop`**（$\hat{\mathcal{F}}_\phi$ + `MoRD` 75%–85% 简单词元跳 Pass-2 + `B-KV1` RoPE 正交 KV 前传 + `28L` 因果后缀增量验证 `-56.25%` 验证层深）$\otimes$ **时间轴 `DSpark`**（5 层并行块主干 + `<35 us` 秩-256 马尔可夫头 + 动态存活截断 $B_{\text{eff}}$ + `FR-Spec` Top-32K FP8 热词头，常驻 `RTX 5070 Ti 896 GB/s`），把 64L 模型压缩至超越原版 40L 的边缘实时推理体验！ |
 
 ---
 
@@ -109,9 +109,9 @@
 
 ---
 
-## 5. 面向 `Qwen4` 定制升级的“活人感”体系（Human Feel v3 — 零外师蒸馏）
+## 5. 完全迁移 Gemini 4 风格对话与“活人感 v3”（零外师蒸馏，100% 同策校准）
 
-Qwen 系列思考模型相比 Gemma 4 具有四类鲜明的“机械 AI 病灶”，本迁移方案对其精准定向下药：
+本迁移将我们在 Gemma 4.1（`Q6 / Q13 / Q18 / Q19 / Q25`）上反复验证的 **Gemini 4 鲜活“邻家好朋友”自然人感对话风格** **100% 完整迁移至 Qwen4-64L**（严格执行 `0` 外部闭源教师散文蒸馏，全部靠 Qwen4 同策自重写 + 反 AI 腔 `FTPO` + `ORPO` + `Human-Like-DPO` + 多轮平顺转向对驱动），并针对 Qwen 系列思考模型特有的四类机械病灶精准下药：
 
 | Qwen4 特有机械病灶 | 根治机制（全部基于 Qwen4 同策自对比，**0 外部教师散文**） | 确定性门控指标 |
 | :--- | :--- | :--- |
