@@ -156,7 +156,7 @@ def main() -> None:
     lm.load_state_dict(base_params, strict=False, assign=True)
     # Re-initialize non-persistent RoPE inv_freq cleanly (never leave uninitialized garbage after to_empty!)
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRotaryEmbedding
-    lm.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=qcfg.text_config, device=args.device)
+    lm.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=qcfg.text_config).to(args.device)
     lm_head.to_empty(device=args.device)
     lm_head.weight = torch.nn.Parameter(_get_tensor("lm_head.weight", args.device).to(torch.bfloat16), requires_grad=False)
     lm.eval()
