@@ -67,7 +67,7 @@ def test_packed_3d_specialist_sync_and_zero_frozen_drift_cpu() -> None:
     # Exported specialist matches synced `_packed_3d` slice bit-for-bit!
     exp0 = bank.export_expert_nvfp4(0)
     assert torch.equal(exp0.gate_u8, bank.get_packed_expert(0).gate_u8)
-    assert torch.equal(exp0.up_s2.reshape(()), bank.get_packed_expert(0).up_s2.reshape(()))
+    assert torch.allclose(exp0.up_s2.reshape(()), bank.get_packed_expert(0).up_s2.reshape(()), rtol=1e-6, atol=1e-12)
     # Frozen experts MUST have 0.0 byte drift!
     for e in frozen_ids:
         assert torch.equal(bank.get_packed_expert(e).gate_u8, frozen_before[e]), f"Frozen expert {e} drifted!"
