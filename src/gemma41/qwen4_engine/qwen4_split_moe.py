@@ -1167,10 +1167,12 @@ def wrap_qwen4_router_with_pass_adapter(
                             w_dec = 0.70 ** (n_prev - 1 - m_i)
                             src_w = torch.full(prev_idx.shape, w_dec, dtype=logits.dtype, device=logits.device)
                             sfa_trace.scatter_add_(1, prev_idx.to(device=logits.device, dtype=torch.long), src_w)
-                    if delta_inh is not None and hasattr(adapter, "inhibit_raw"):
-                        kappa_inh = F.softplus(adapter.inhibit_raw.to(device=logits.device, dtype=logits.dtype) + delta_inh)
+                    # Multiplicative thalamic VIP/SST gain symmetric with tau_pv -> exact Step-0 equivalence on warm-load!
+                    base_inh = adapter.inhibit_strength().to(device=logits.device, dtype=logits.dtype)
+                    if delta_inh is not None:
+                        kappa_inh = base_inh * torch.exp(delta_inh.to(device=logits.device, dtype=logits.dtype).clamp(-0.5, 0.5))
                     else:
-                        kappa_inh = adapter.inhibit_strength().to(device=logits.device, dtype=logits.dtype)
+                        kappa_inh = base_inh
                     logits = logits - kappa_inh * sfa_trace
 
                 if tau_pv is not None:

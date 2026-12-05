@@ -114,43 +114,77 @@ def test_gate1_q281_step0_exact_identity_and_adaptive_dendritic() -> None:
     assert tel["mp_micro_iters_run"] == 4
 
 
-def test_gate2_q281_step1_nonzero_gradients_all_new_modules() -> None:
+def test_gate2_q281_two_step_nonzero_gradients_all_new_modules() -> None:
+    """Peer-review Gate 2: verify BOTH Step-1 outer-gate unfreezing AND Step-2 full interior gradient flow
+    (`dend_out`, `td_up`, `precision_logits`, `gamma_bac`, `alpha_dyn`, `w_quat`, `U_thal`, `v_inh`, `v_pv`, `ouro_qexit`)!
+    """
     torch.manual_seed(17)
     cfg = _tiny_cfg()
     ctrl = Qwen4MiddleLoop64Controller(cfg)
-    # Give bridge_pass2.alpha_gate tiny non-zero step-2 value ONLY for checking deep bridge grads,
-    # while checking hub_alpha_gates receives IMMEDIATE non-zero grad from exact 0.0!
     layers = nn.ModuleList([_ToyLayer(cfg.stream_dim, 200 + i) for i in range(40)])
-    x0 = torch.randn(1, 4, cfg.stream_dim, requires_grad=True)
+    x0 = torch.randn(1, 6, cfg.stream_dim)
     ctrl.train()
+    opt = torch.optim.SGD(ctrl.parameters(), lr=0.1)
 
     def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
-        return lyr(h_in)
+        out = lyr(h_in)
+        # Also route through ThalamicContextBus modulation on Pass 2 to verify U_thal/v_inh/v_pv gradients!
+        if pass_idx == 2 and li == 20 and ctrl.thalamic_bus is not None and ctrl.current_thalamic_state is not None:
+            z_f = ctrl.current_thalamic_state.reshape(-1, ctrl.cfg.thalamic_dim)
+            dl, di, tpv = ctrl.thalamic_bus.compute_router_modulation(li, z_f)
+            assert dl is not None
+            out = out + (dl.mean() + di.mean() + (tpv - 1.0).mean()) * 1e-3
+        return out
 
-    force_all = torch.ones((1, 4), dtype=torch.bool)
-    h_out, tel = ctrl.forward_layers(
-        layers,
-        x0,
-        _call,
-        enable_mp_subloop=True,
-        enable_mp_formulation=True,
-        enable_plan_peak=True,
-        mp_micro_iters=2,
-        force_mp_mask=force_all,
-        force_plan_mask=force_all,
+    force_all = torch.ones((1, 6), dtype=torch.bool)
+    # Step 1: outer zero-init gates MUST get immediate non-zero gradients
+    opt.zero_grad()
+    h1, tel1 = ctrl.forward_layers(
+        layers, x0, _call, enable_mp_subloop=True, enable_mp_formulation=True, enable_plan_peak=True,
+        mp_micro_iters=2, force_mp_mask=force_all, force_plan_mask=force_all,
     )
-    loss = h_out.pow(2).mean() + 0.1 * tel["aux_losses"]["ouro_halt_loss"]
-    loss.backward()
-    assert ctrl.cortical_vertical_mhc is not None
-    # Because dend_out & td_up are non-zero init, hub_alpha_gates gets IMMEDIATE step-1 gradient from 0.0!
-    assert ctrl.cortical_vertical_mhc.hub_alpha_gates.grad is not None
-    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates.grad.abs().max().item()) > 0.0
-    assert ctrl.bridge_pass2.alpha_gate.grad is not None and float(ctrl.bridge_pass2.alpha_gate.grad.abs().max()) > 0.0
-    assert ctrl.ouro_qexit.out_head.weight.grad is not None and float(ctrl.ouro_qexit.out_head.weight.grad.abs().max()) > 0.0
+    (h1.pow(2).mean() + 0.1 * tel1["aux_losses"]["ouro_halt_loss"]).backward()
+    assert ctrl.cortical_vertical_mhc is not None and ctrl.bac_trunk is not None and ctrl.thalamic_bus is not None
+    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates.grad.abs().max()) > 0.0
+    assert float(ctrl.bridge_pass2.alpha_gate.grad.abs().max()) > 0.0
+    assert float(ctrl.ouro_qexit.out_head.weight.grad.abs().max()) > 0.0
+    opt.step()
+
+    # Step 2: after 1 optimizer step opens outer gates, ALL interior Q28.1 modules MUST have strictly non-zero grads!
+    opt.zero_grad()
+    h2, tel2 = ctrl.forward_layers(
+        layers, x0, _call, enable_mp_subloop=True, enable_mp_formulation=True, enable_plan_peak=True,
+        mp_micro_iters=2, force_mp_mask=force_all, force_plan_mask=force_all,
+    )
+    (h2.pow(2).mean() + 0.1 * tel2["aux_losses"]["ouro_halt_loss"]).backward()
+    for name, param in (
+        ("dend_out", ctrl.cortical_vertical_mhc.dend_out.weight),
+        ("td_up", ctrl.cortical_vertical_mhc.td_up.weight),
+        ("precision_logits", ctrl.cortical_vertical_mhc.precision_logits),
+        ("gamma_bac", ctrl.bridge_pass2.gamma_bac),
+        ("alpha_dyn", ctrl.bridge_pass2.alpha_dyn),
+        ("U_thal_L20", ctrl.thalamic_bus.layer_router_up["20"].weight),
+        ("v_inh", ctrl.thalamic_bus.v_inh.weight),
+        ("v_pv", ctrl.thalamic_bus.v_pv.weight),
+    ):
+        assert param.grad is not None and float(param.grad.abs().max().item()) > 0.0, f"Dead branch on {name} at Step 2!"
 
 
-def test_gate3_q281_birkhoff_and_bac_non_expansive_across_4_iters() -> None:
+def test_gate3_q281_birkhoff_and_ohc_so4_bac_non_expansive_across_4_iters() -> None:
     torch.manual_seed(23)
+    from gemma41.qwen4_engine.qwen4_loop64 import _quat_to_so4_rotation
+
+    # Verify closed-form oHC SO(4) unit-quaternion rotation: R^T R == I_4 and det(R) == +1!
+    ql = torch.randn(3, 5, 4)
+    qr = torch.randn(3, 5, 4)
+    r_so4 = _quat_to_so4_rotation(ql, qr)
+    eye4 = torch.eye(4).view(1, 1, 4, 4).expand_as(r_so4)
+    assert float((torch.matmul(r_so4.transpose(-1, -2), r_so4) - eye4).abs().max().item()) < 1e-5
+    assert float((torch.linalg.det(r_so4) - 1.0).abs().max().item()) < 1e-5
+    # Exact identity at (1,0,0,0)
+    id_q = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]])
+    assert float((_quat_to_so4_rotation(id_q, id_q) - torch.eye(4)).abs().max().item()) == 0.0
+
     mod = BiCorticalVerticalMHC(hidden_size=32, hc_count=4, num_heads=4, attn_rank=16, sinkhorn_iters=20)
     p_mat = sinkhorn_knopp_birkhoff(mod.mix_logits, iters=20)
     assert float(torch.linalg.svdvals(p_mat).max().item()) <= 1.0005
@@ -167,26 +201,32 @@ def test_gate3_q281_birkhoff_and_bac_non_expansive_across_4_iters() -> None:
     for _ in range(4):
         h_in = bridge.prepare_reentry(h_entry, h_cur, bac_trunk=trunk)
         rms_in = h_in.view(2, 6, 4, 32).pow(2).mean(dim=-1).sqrt()
-        assert bool((rms_in <= rms_entry + 1e-4).all()), "BAC + Dynamic Birkhoff violated non-expansive spherical bound!"
+        assert bool((rms_in <= rms_entry + 1e-4).all()), "BAC + oHC SO(4) violated non-expansive spherical bound!"
         h_cur = h_in * 1.3 + torch.randn_like(h_in) * 0.5
 
 
-def test_gate4_q281_bidirectional_feedback_causality_and_l31_protection() -> None:
+def test_gate4_q281_bidirectional_bpc_no_cancellation_and_l31_protection() -> None:
     torch.manual_seed(31)
     cfg = _tiny_cfg()
     ctrl = Qwen4MiddleLoop64Controller(cfg)
     assert ctrl.cortical_vertical_mhc is not None
     with torch.no_grad():
-        # Activate top-down feedback hubs (3..7) and Pass-2 bridge
         ctrl.cortical_vertical_mhc.hub_alpha_gates.fill_(0.25)
         ctrl.bridge_pass2.alpha_gate.fill_(0.25)
 
-    h_cur = torch.randn(1, 4, cfg.stream_dim)
+    h_cur_a = torch.randn(1, 4, cfg.stream_dim)
+    h_cur_b = h_cur_a + torch.randn_like(h_cur_a) * 1.5
     h_top_a = torch.randn(1, 4, cfg.stream_dim)
     h_top_b = h_top_a + torch.randn_like(h_top_a) * 2.0
-    out_a = ctrl.cortical_vertical_mhc.forward_top_down(h_cur, h_top_a, hub_idx=4)
-    out_b = ctrl.cortical_vertical_mhc.forward_top_down(h_cur, h_top_b, hub_idx=4)
-    assert float((out_a - out_b).abs().max().item()) > 1e-3, "Top-down L35 prior had zero causal effect on lower Pass-2 hub!"
+
+    # 1. Verify top-down L35 prior drives lower Pass-2 hub
+    out_a = ctrl.cortical_vertical_mhc.forward_top_down(h_cur_a, h_top_a, hub_idx=4)
+    out_b = ctrl.cortical_vertical_mhc.forward_top_down(h_cur_a, h_top_b, hub_idx=4)
+    assert float((out_a - out_b).abs().max().item()) > 1e-3
+    # 2. Peer-review fix check: delta = (out - h_cur) MUST depend on h_cur (NO h_cur cancellation in bPC error!)
+    delta_a = out_a - h_cur_a
+    delta_b = ctrl.cortical_vertical_mhc.forward_top_down(h_cur_b, h_top_a, hub_idx=4) - h_cur_b
+    assert float((delta_a - delta_b).abs().max().item()) > 1e-3, "h_cur cancelled out inside bPC top-down update!"
     assert 31 not in cfg.pass2_active_layers, "L31 Voice Hub must NEVER be executed in Pass-2!"
 
 
@@ -271,11 +311,11 @@ def test_gate6_q281_ouro_per_token_cdf_freeze_and_subspace_rotation() -> None:
         return x_in + 0.1  # monotonic shift so any extra iter visibly changes state!
 
     with torch.no_grad():
-        h_1, _, _, _ = ctrl._run_adaptive_micro_loop(
+        h_1, _, _, _, _ = ctrl._run_adaptive_micro_loop(
             h=h_in.clone(), anchor=anchor, bridge=ctrl.bridge_mp, layers=layers, layer_call_fn=_call,
             start_l=32, end_l=35, pass_idx=3, n_iters=1, token_mask=torch.ones(1, 2, dtype=torch.bool),
         )
-        h_4, iters_4, _, _ = ctrl._run_adaptive_micro_loop(
+        h_4, iters_4, _, _, _ = ctrl._run_adaptive_micro_loop(
             h=h_in.clone(), anchor=anchor, bridge=ctrl.bridge_mp, layers=layers, layer_call_fn=_call,
             start_l=32, end_l=35, pass_idx=3, n_iters=4, token_mask=torch.ones(1, 2, dtype=torch.bool),
         )

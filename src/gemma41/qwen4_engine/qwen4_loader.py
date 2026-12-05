@@ -587,6 +587,19 @@ class LoadedQwen4SurgicalBundle:
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
 
     @torch.no_grad()
+    def reset_cls_router_biases(self) -> None:
+        """Reset `CLSRouterBalance` dynamic biases & load counters cleanly on subspace rotation (`Subspace B -> C`)."""
+        if self.loop_controller is None:
+            return
+        for li in range(len(self.moe_banks)):
+            for adapter in self.loop_controller.all_router_adapters_for_layer(li):
+                if hasattr(adapter, "cls_expert_bias"):
+                    adapter.cls_expert_bias.zero_()
+                if hasattr(adapter, "cls_expert_load"):
+                    adapter.cls_expert_load.zero_()
+                    adapter._load_steps = 0
+
+    @torch.no_grad()
     def update_cls_router_biases(self, *, eta: float = 0.002, max_abs: float = 1.5) -> None:
         """Q28.1 CLSRouterBalance: update lossless dynamic router bias strictly on active rotated specialists."""
         if self.loop_controller is None:

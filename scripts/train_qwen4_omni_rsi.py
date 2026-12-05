@@ -274,6 +274,9 @@ def main() -> None:
         meta = _load_surgical_delta_into_bundle(bundle, args.resume_ckpt)
         # Ensure current round's rotated specialists are promoted cleanly while preserving all prior active_masters!
         bundle.configure_domain_specialists(probe_report_path=args.probe_json, subspace_round=args.subspace_round)
+        if args.subspace_round > 0:
+            # Reset CLSRouterBalance biases on subspace rotation so prior round biases never saturate new specialists!
+            bundle.reset_cls_router_biases()
         for bank in bundle.moe_banks:
             if bank.active_masters:
                 sync_dev = bundle.secondary_device if (bundle.secondary_device is not None and bundle.secondary_device.type == "cuda") else bundle.device
@@ -404,9 +407,40 @@ def main() -> None:
                         s_fm = torch.sigmoid(ctrl.mp_form_gate(taps["L15_form_delta"].to(ctrl.mp_form_gate[0].weight.dtype)).float()).squeeze(-1)
                         bce_gates = bce_gates + 0.5 * F.binary_cross_entropy(s_fm.clamp(1e-5, 1.0 - 1e-5), mp_target)
                     aux_loss = 0.05 * mse_delta + 0.05 * bce_gates
-                    ouro_l = (tel.get("aux_losses") or {}).get("ouro_halt_loss")
-                    if ouro_l is not None:
-                        aux_loss = aux_loss + 0.02 * ouro_l.to(device=ce_loss.device, dtype=torch.float32)
+                    # True Ouro CE-Guided Q-Exit on ~8% subsampled tokens (zero-VRAM-overhead; prevents t=1 quitting on hard STEM!)
+                    ouro_subs = tel.get("ouro_subsamples") or []
+                    if ouro_subs:
+                        ouro_ce_terms: list[torch.Tensor] = []
+                        seq_len_b = int(lbl_b.shape[1])
+                        for sub_p in ouro_subs:
+                            s_idx = sub_p["sub_idx"]
+                            # Predict next token `lbl_b[:, s_idx + 1]` strictly for valid non-ignored positions
+                            valid_pos = s_idx < (seq_len_b - 1)
+                            if not bool(valid_pos.any()):
+                                continue
+                            s_idx_v = s_idx[valid_pos]
+                            y_sub = lbl_b[:, s_idx_v + 1].reshape(-1)
+                            non_ign = y_sub != -100
+                            if not bool(non_ign.any()):
+                                continue
+                            q_sub = sub_p["q_sub"][:, valid_pos, :].reshape(-1, len(sub_p["h_snaps"]))[non_ign]  # [N_v, K] LIVE!
+                            ce_cols: list[torch.Tensor] = []
+                            with torch.no_grad():
+                                for k_i, h_snap in enumerate(sub_p["h_snaps"]):
+                                    h_v = h_snap[:, valid_pos, :]
+                                    h_mx = bundle.lm.hyper_connection_mixer(h_v.to(bundle.device))
+                                    lg_v = bundle.lm_head(h_mx).float().reshape(-1, bundle.lm_head.weight.shape[0])[non_ign]
+                                    ce_k = F.cross_entropy(lg_v, y_sub[non_ign], reduction="none").clamp_max(12.0)
+                                    ce_cols.append(ce_k + 0.015 * float(k_i))
+                            ce_mat = torch.stack(ce_cols, dim=-1).detach()  # [N_v, K]
+                            ent_sub = -(q_sub * torch.log(q_sub.clamp_min(1e-6))).sum(dim=-1).mean()
+                            ouro_ce_terms.append((q_sub * ce_mat).sum(dim=-1).mean() - 0.05 * ent_sub)
+                        if ouro_ce_terms:
+                            aux_loss = aux_loss + 0.02 * (sum(ouro_ce_terms) / len(ouro_ce_terms))
+                        elif (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
+                            aux_loss = aux_loss + 0.02 * tel["aux_losses"]["ouro_halt_loss"].to(device=ce_loss.device, dtype=torch.float32)
+                    elif (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
+                        aux_loss = aux_loss + 0.02 * tel["aux_losses"]["ouro_halt_loss"].to(device=ce_loss.device, dtype=torch.float32)
                     spec_aux_sum += float(aux_loss.item())
 
                 ((ce_loss + aux_loss) / args.grad_accum).backward()

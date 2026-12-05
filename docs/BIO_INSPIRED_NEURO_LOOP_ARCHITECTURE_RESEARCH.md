@@ -161,10 +161,10 @@ $$h \mapsto h_{\text{mh}} \in \mathbb{R}^{B \times T \times S \times H \times d_
    $$c_{\text{vert}, m}^{(s, h)} = \sum_{k=1}^{K} \alpha_{m, k}^{(s, h)} \, B_k^{(s, h)}$$
 
 3. **True Top-Down Bidirectional Feedback (`bPC` Precision-Weighted Predictive Coding during Pass-2 & Micro-Loops)**:
-   After Pass-1 finishes at `L35`, we hold the deep semantic state $h_{\text{top}} = h_{35}^{(1)}$. During **Pass-2** at every QSA super-block entry (`L12, L20, L24, L28, L32` — **strictly skipping `L31` Voice Hub!**) and at Peak-1/Peak-2/Peak-3 re-entry, a lightweight shared top-down generative predictor maps $h_{\text{top}}$ into a local layer prediction $\hat{h}_l^{\downarrow}$:
-   $$\hat{h}_l^{\downarrow} = h_{\text{cur}} + W_{\text{td,up}} \operatorname{SiLU}\!\left(W_{\text{td,down}} \operatorname{RMSNorm}(h_{\text{top}}) + e_{\text{hub}}[l]\right)$$
-   Compute the **precision-weighted predictive error** (explaining away already-predicted signal, amplifying surprises):
-   $$e_l^{\text{pc}} = \operatorname{RMSNorm}\!\left(h_{\text{cur}} - c_{\text{ctx}}\right) \odot \sigma(\pi_l)$$
+   After Pass-1 finishes at `L35`, we hold the deep semantic state $h_{\text{top}} = h_{35}^{(1)}$. During **Pass-2** at every QSA super-block entry (`L12, L20, L24, L28, L32` — **strictly skipping `L31` Voice Hub!**) and at Peak-1/Peak-2/Peak-3 re-entry, a lightweight shared top-down generative predictor maps $h_{\text{top}}$ into a local layer prediction $\hat{h}_l^{\downarrow}$ (without adding $h_{\text{cur}}$ so $h_{\text{cur}}$ never cancels out!):
+   $$\hat{h}_l^{\downarrow} = W_{\text{td,up}} \operatorname{SiLU}\!\left(W_{\text{td,down}} \operatorname{RMSNorm}(h_{\text{top}}) + e_{\text{hub}}[l]\right)$$
+   Compute the **normalized-sphere precision-weighted predictive error** (true Rao & Ballard / `bPC` explaining away):
+   $$e_l^{\text{pc}} = \left(\operatorname{RMSNorm}(h_{\text{cur}}) - \operatorname{RMSNorm}(c_{\text{ctx}})\right) \odot \sigma(\pi_l)$$
    where $c_{\text{ctx}} = \hat{h}_l^{\downarrow}$ during top-down feedback calls and $c_{\text{ctx}} = c_{\text{vert}, m}$ during bottom-up `Block-MHAR` hubs. Mix $e_l^{\text{pc}}$ across streams on the Birkhoff polytope $P \in \mathcal{B}_4$, pass through `AdaptiveDendriticActivation` (`SiLU / GELU / ReLU^2`, with **small non-zero `dend_out` init** `std = 0.02 / sqrt(r)` to eliminate the Q28 double-zero-init stall!), and merge via hub-specific **zero-initialized** $\tanh(\gamma_m)$:
    $$h_{\text{out}} = h_{\text{cur}} + \tanh(\gamma_m) \odot \left( 0.25 (c_{\text{ctx}} - h_{\text{cur}}) + \operatorname{Dendritic}(P \, e_l^{\text{pc}}) \right)$$
    Furthermore, as Pass-2 traverses `L15, L23, L27, L35`, each refined QSA output **updates its corresponding slot in the landmark bank** (`landmarks[slot] = quant_fp8(h)`), closing the true bidirectional loop (`Bottom-Up -> Top-Down -> Refined Bottom-Up Readout at L39`)!
@@ -225,7 +225,7 @@ class BiCorticalVerticalMHC(nn.Module):
 ```
 
 #### Exact Cost & Verification
-- **Parameters**: `hub_pseudo_q` (`524K`, or `65.5K` if shared across streams) + `q_proj/k_proj` (`4.1K`!) + `td_down/td_up` (`1.05M`) + `precision_logits` (`65.5K`) + `dend_in/dend_out` (`1.57M`) + `hub_alpha_gates` (`65.5K`) = **`~3.01M` params (`6.0 MB` BF16; `0.0086%` of 35B)**.
+- **Parameters**: `hub_pseudo_q` (`65.5K` for `8` hubs x `4` streams x `8` heads x `256` head_dim) + `q_proj/k_proj` (`4.1K`) + `td_down/td_up` (`1.05M`) + `precision_logits` (`65.5K`) + `dend_in/dend_out` (`1.57M`) + `hub_alpha_gates` (`65.5K`) = **`~2.82M` params (`5.6 MB` BF16; total across all 5 upgrades `~4.0M` params!)**.
 - **VRAM**: `0 MB` on `cuda:1`. On `cuda:0`, FP8 landmark bank cuts existing Q28 landmark memory in half -> **net `-230 MB` VRAM saved at `T=4096` (`-1.8 GB` saved at `T=32768`)**!
 - **FLOPs**: `+0.04%` of a 64L forward pass (`< 0.3 ms` on Blackwell).
 - **Step-0 Diff / Step-1 Grad**: `hub_alpha_gates == 0` guarantees exact `0.000000` forward diff; because `dend_out` and `td_up` are non-zero initialized, `dL/d(hub_alpha_gates)` is non-zero at step 0, and unfreezing happens immediately without second-order lag.
@@ -251,9 +251,10 @@ Given anchor state $h_{\text{entry}}$ and recurrent state $h_{\text{prev}}$ resh
    Apply multiplicatively to the mixed state BEFORE the existing Loop60 spherical norm clamp:
    $$h_{\text{in}} = \left( P(z_{\text{Ca}}) \, h_{\text{entry}} + \beta_{\text{inject}} \odot \operatorname{RMSNorm}(h_{\text{prev}} - h_{\text{entry}}) \right) \odot g_{\text{Ca}}$$
    $$h_{\text{out}} = h_{\text{in}} \cdot \min\!\left(1.0,\; \frac{\operatorname{RMS}(h_{\text{entry}})}{\operatorname{RMS}(h_{\text{in}})}\right)$$
-3. **Token-Dynamic Birkhoff `mHC` Stream Mixing**:
-   $$L_{\text{dyn}}(x) = L_{\text{static}} + \tanh(\alpha_{\text{dyn}}) \cdot \operatorname{reshape}\!\left(W_{\text{mix}} z_{\text{Ca}},\, [4, 4]\right), \qquad P(z_{\text{Ca}}) = \operatorname{Sinkhorn}_{8}(L_{\text{dyn}}(x)) \in \mathcal{B}_4$$
-   With $\alpha_{\text{dyn}} = 0$ at initialization, $P(z_{\text{Ca}}) \equiv P_{\text{static}}$ at step 0; during training, hard symbolic tokens dynamically increase basal <-> apical cross-talk while casual voice tokens remain strictly diagonal (`[0,1]` immune from drift!).
+3. **Closed-Form `oHC` ($SO(4)$ Unit-Quaternion Orthogonal Stream Rotation, `arXiv:2609.02672`)**:
+   Instead of running iterative per-token `Sinkhorn_8` loops (which over-smooth inter-stream variance across 4 micro-iterations and emit many small kernels at `T=32K`), construct an exact $SO(4)$ orthogonal rotation matrix $R(q_L, q_R) = L(q_L)\,R_{\text{mat}}(q_R)$ in closed form from two unit quaternions:
+   $$q_L = \operatorname{normalize}\!\left((1,0,0,0) + \tanh(\alpha_{\text{dyn}})\,\Delta q_L\right), \quad q_R = \operatorname{normalize}\!\left((1,0,0,0) + \tanh(\alpha_{\text{dyn}})\,\Delta q_R\right)$$
+   With $\alpha_{\text{dyn}} = 0$ at Step 0, $q_L = q_R = (1,0,0,0) \implies R(q_L, q_R) \equiv I_4$ (exact `0.000000` step-0 diff), `R^T R === I_4`, `||R||_2 === 1.0`, zero iterations, and zero Basal/Apical variance collapse across 4 micro-loops!
 
 #### Stability Proof
 Because $P(z_{\text{Ca}}) \in \mathcal{B}_4$ is doubly stochastic ($\|P\|_2 \le 1$), $g_{\text{Ca}} \in [0.5, 1.5]$ is strictly bounded (mimicking SST dendritic braking), and the final spherical clamp guarantees $\operatorname{RMS}(h_{\text{out}}^{(s)}) \le \operatorname{RMS}(h_{\text{entry}}^{(s)})$ for every stream $s \in \{0,1,2,3\}$ and every token, the operator is **strictly non-expansive** across arbitrarily many micro-loop iterations (`1..4+`).
