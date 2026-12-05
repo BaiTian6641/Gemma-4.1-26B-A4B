@@ -66,6 +66,17 @@ PROTECT_EXACT_ADAMW_PATTERNS: tuple[str, ...] = (
     "mp_halt_head",
     "mp_iter_phase_emb",
     "cortical_vertical_mhc",
+    "hub_pseudo_q",
+    "hub_alpha_gates",
+    "td_down",
+    "td_up",
+    "td_hub_emb",
+    "precision_logits",
+    "bac_trunk",
+    "gamma_bac",
+    "alpha_dyn",
+    "thalamic_bus",
+    "ouro_qexit",
     "dend_act",
     "dend_in",
     "dend_out",
@@ -366,13 +377,20 @@ class LoadedQwen4SurgicalBundle:
 
         run_loop = (self.loop_enabled if use_loop64 is None else use_loop64) and (self.loop_controller is not None)
         ctrl = self.loop_controller
+        for bank in self.moe_banks:
+            bank.pass_fired_experts.clear()
+            bank.last_pass1_selected_experts = None
 
         def _call_layer(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
             bank = self.moe_banks[li]
             adapter = ctrl.get_router_adapter(li, pass_idx) if (ctrl is not None and run_loop) else None
+            thal_state = ctrl.current_thalamic_state if (ctrl is not None and run_loop and pass_idx >= 2) else None
+            thal_bus = ctrl.thalamic_bus if (ctrl is not None and run_loop and pass_idx >= 2) else None
 
             def _inner(h_arg: torch.Tensor) -> torch.Tensor:
                 bank.active_pass_router_adapter = adapter
+                bank.active_thalamic_state = thal_state
+                bank.active_thalamic_bus = thal_bus
                 try:
                     return _run_decoder_layer_with_segment_isolation(
                         lyr,
@@ -384,6 +402,8 @@ class LoadedQwen4SurgicalBundle:
                     )
                 finally:
                     bank.active_pass_router_adapter = None
+                    bank.active_thalamic_state = None
+                    bank.active_thalamic_bus = None
 
             return run_checkpointed_layer(_inner, h_in, use_checkpoint=use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
 
@@ -565,6 +585,17 @@ class LoadedQwen4SurgicalBundle:
                 compute_device=step_dev,
             )
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
+
+    @torch.no_grad()
+    def update_cls_router_biases(self, *, eta: float = 0.002, max_abs: float = 1.5) -> None:
+        """Q28.1 CLSRouterBalance: update lossless dynamic router bias strictly on active rotated specialists."""
+        if self.loop_controller is None:
+            return
+        for li, bank in enumerate(self.moe_banks):
+            if not bank.trainable_specialist_ids:
+                continue
+            for adapter in self.loop_controller.all_router_adapters_for_layer(li):
+                adapter.step_cls_balance_bias(bank.trainable_specialist_ids, eta=eta, max_abs=max_abs)
 
     def save_surgical_checkpoint(self, slot_dir: Path, *, step: int = 0, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         """Save compact `~5–7 GB` surgical delta checkpoint (trainable backbone + 64 specialists + loop64 + SHA-256)."""

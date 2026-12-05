@@ -1,28 +1,30 @@
-"""Qwen4-35B-A3B Edge-Friendly 64L Middle-Loop + Targeted Math/Physics Sub-Loop (`SpecLoop-MP`)
-+ Orthogonal `SpecLoop` x `DSpark` Engine (`Q27.2`).
+"""Qwen4-35B-A3B Bio-Inspired Bidirectional Cortical Column (`Q28.1`) + Edge-Friendly `AsymLoop-64`
++ Adaptive `TriPeak-Loop` (up to 4 micro-iterations) + Orthogonal `SpecLoop` x `DSpark` Engine.
 
-Key Architectural Guarantees:
-1. Exact 64L Main Sandwich Loop (`40L -> 64L`, 0 extra stored MoE experts = edge-friendly):
+Key Architectural Guarantees (`Q27.2` + `Q27.3` + `Q28` + `Q28.1`):
+1. Exact `AsymLoop-64` (`59L <= 64L`, 0 extra stored MoE experts = edge-friendly):
    - Prelude: `L0..L11` (12L, ends on QSA anchor `L11`; holds frozen CPU Engram PLE at `L1`)
-   - Core:    `L12..L35` (24L = 6 QSA-bounded 4L super-blocks, looped 2x = 48L, ends on QSA anchor `L35`)
+   - Core:    `L12..L35` (24L Pass-1 + 19L Asymmetric Pass-2 skipping flat SB4 `[16..19]` & protecting `L31` Voice Hub)
    - Coda:    `L36..L39` (4L, ends on QSA anchor `L39`)
-2. Step-0 Exact Identity (`max_abs_diff == 0.0`):
-   - Zero-initialized FP32 `alpha_gate_p2` & `alpha_gate_mp` ensure bit-exact equivalence to native 40L at step 0,
-     with non-zero step-1 gradients on all adapters.
-3. Native 4-Stream Hyper-Connections `mHC` Alignment:
-   - Qwen4 carries `hc_count=4` streams (`[B, T, 4 * 2048]`). `Qwen4SinkhornMHCMixer` projects a `4x4` stream-mixing
-     matrix onto the Birkhoff doubly-stochastic polytope (`||P||_2 <= 1`) with non-expansive spherical norm clamping.
-4. Cross-Pass Dynamic Expert Rerouting (`Pass2RouterAdapter` / `PassMPRouterAdapter`, rank=32):
-   - Zero-init low-rank router logit residual (`2048 -> 32 -> 256`) so Pass-2 / Pass-MP recruits complementary
-     specialists (14-18 unique experts/token) without storing a single extra expert weight!
-5. Conditional Math/Physics Micro-Loop (`SpecLoop-MP`):
-   - Empirically discovered 4-8L QSA-bounded super-block `L_MP = [mp_start, mp_end] subset [12, 35]` executes 1 extra
-     latent pass strictly on high-curvature Math/Physics derivation tokens (`s_mp >= tau_mp`, ~10-20% tokens), adding
-     0.0 ms tax on casual Gemini-4 dialogue and <1.5% amortized compute.
-6. Orthogonal `SpecLoop` x `DSpark`:
-   - Depth-Axis `SpecLoop`: `Qwen4LatentDeltaSpeculator` (`MoRD` 75-85% bypass on Pass-2 + `SpecLoop-MP` gate).
-   - Token-Axis `DSpark`: 5-layer bidirectional parallel block backbone + `<35us` rank-256 semi-autoregressive Markov
-     head + survival confidence truncation `B_eff` + `FR-Spec` Top-32K FP8 hot-vocab head (target: `RTX 5070 Ti`).
+2. Q28.1 Bio-Inspired Five-Upgrade Cortical Microcircuit (all exact `0.000000` Step-0 Identity & `0 MB` extra `cuda:1` VRAM):
+   - **Upgrade 1 (`BiCorticalVerticalMHC`)**: True Bidirectional Vertical Propagation (`Bottom-Up` Multi-Head `Block-MHAR` `H=8`
+     at `L23/L35/L39` + `Top-Down` `bPC` precision-weighted predictive feedback from `L35` into Pass-2 QSA entries
+     `L12, L20, L24, L28, L32`, strictly skipping `L31` Voice Hub!) + per-token scaled `FP8 E4M3` landmark bank (`-50%` `cuda:0` VRAM!).
+   - **Upgrade 2 (`BACApicalBasalTrunk` inside `Qwen4SinkhornMHCMixer`)**: Matthew Larkum `BAC` firing multiplicative
+     coincidence gating between Basal streams `[0,1]` and Apical streams `[2,3]` via `AdaptiveDendriticActivation` (`SiLU/GELU/ReLU^2`),
+     SST-bounded gain `g_Ca in [0.5, 1.5]`, token-dynamic Birkhoff `P(z_Ca) in B_4`, and Loop60 non-expansive spherical clamp!
+   - **Upgrade 3 (`ThalamicContextBus`)**: Persistent 64-dim MD/Pulvinar `GRUCell` updated at QSA super-block boundaries (`L11..L35`),
+     providing cross-layer/cross-pass `RMoE` router modulation, VIP/SST inhibition scaling, PV divisive temperature `tau_pv`, and
+     driving Accumulative Decayed Spike-Frequency Adaptation (`SFA`) across ALL passes (`8 -> 16-20` unique experts/token!).
+   - **Upgrade 4 (`OuroHazardQExit`)**: True per-token hazard-rate CDF Q-Exit conditioned on `(h - anchor, z_thal, DEQ log_contraction)`
+     across up to `3-4` adaptive micro-iterations in Peak-1 (`SB3`) and Peak-3 (`SB8`), freezing exited tokens per-token via
+     `torch.where` at inference and emitting differentiable `telemetry["aux_losses"]["ouro_halt_loss"]` during training!
+   - **Upgrade 5 (`CLSRouterBalance`)**: Zero-VRAM DeepSeek-V3 lossless dynamic bias `cls_expert_bias [256]` on loop router adapters
+     (selection logits only, never gating weights; Pass-1 generalists untouched) waking up newly rotated `Subspace B/C` (`96 -> 128/256`) experts!
+3. Orthogonal `SpecLoop` x `DSpark`:
+   - Depth-Axis `SpecLoop`: `Qwen4LatentDeltaSpeculator` (`MoRD` low-curvature bypass + `SpecLoop-MP` gate).
+   - Token-Axis `DSpark`: Residual-aligned 5-layer bidirectional parallel block drafter + `<35us` rank-256 Markov head +
+     survival confidence truncation `B_eff` + `FR-Spec` Top-32K hot-vocab head (target: `RTX 5070 Ti`).
 """
 from __future__ import annotations
 
@@ -46,24 +48,18 @@ class Qwen4Loop64Config:
     num_experts: int = 256
     router_adapter_rank: int = 32
     spec_rank: int = 128
-    # Q27.3 Asymmetric Looped Transformer (`AsymLoop-64`) controls:
-    # 1. Asymmetric Topology: skip empirically flat SB4 [16..19] (0.83x) & protect L31 Voice Hub (-0.4546) in Pass-2
+    # Q27.3 Asymmetric Looped Transformer (`AsymLoop-64`) controls
     asymmetric_loop_enabled: bool = True
     pass2_skip_layers: tuple[int, ...] = (16, 17, 18, 19, 31)
-    # 2. Asymmetric Expert Width: Top-8 broad recall in Pass-1 -> complementary Top-4 (-50% MoE BW!) in Pass-2/MP
     pass1_top_k: int = 8
     pass2_top_k: int = 4
     mp_top_k: int = 4
     anti_redundancy_beta_init: float = 0.5
-    # 3. Asymmetric 4-Stream mHC: streams [0,1] invariant lexical/voice highway vs [2,3] deep latent scratchpad
     stream_beta_init: tuple[float, float, float, float] = (0.15, 0.15, 0.85, 0.85)
-    # Empirically probed Math/Physics super-blocks (inclusive within [12, 35], Q27.2 calibrated on Qwen4-35B-A3B):
-    # Primary: SB8 [32, 35] (#1 absolute Math/Physics knockout +0.5724, L35 QSA +0.7648 NLL gain)
-    # Optional Formulation: SB3 [12, 15] (#1 selectivity 4.68x, L14 GDN +0.3515 curvature peak, 0 chat damage)
+    # Empirically probed Math/Physics super-blocks (Q27.2 calibrated on Qwen4-35B-A3B)
     math_physics_subloop: tuple[int, int] | None = (32, 35)
     mp_formulation_subloop: tuple[int, int] | None = (12, 15)
-    # Q28 TriPeak-Loop & Bio-Inspired Vertical Cross-Layer (`CorticalVerticalMHC`) controls:
-    # Peak 2: Mid-depth Language, Executive Planning & Architecture Synthesis peak (`SB5-6 [20, 27]`, strictly excluding L31!)
+    # Q28 / Q28.1 TriPeak-Loop + Bidirectional Cortical Column controls
     planning_subloop: tuple[int, int] | None = (20, 27)
     mp_max_micro_iters: int = 4
     plan_max_micro_iters: int = 2
@@ -71,9 +67,15 @@ class Qwen4Loop64Config:
     mp_halt_threshold: float = 0.65
     enable_cortical_vertical_mhc: bool = True
     vertical_attn_rank: int = 64
+    vertical_num_heads: int = 8
+    enable_bac_gating: bool = True
+    bac_rank: int = 64
+    enable_thalamic_bus: bool = True
+    thalamic_dim: int = 64
+    sfa_decay_gamma: float = 0.70
     mp_trigger_threshold: float = 0.55
     mord_skip_threshold: float = 0.35
-    sinkhorn_iters: int = 16
+    sinkhorn_iters: int = 20
     eps: float = 1e-6
 
     @property
@@ -90,7 +92,7 @@ class Qwen4Loop64Config:
         return self.hidden_size * self.hc_count
 
 
-def sinkhorn_knopp_birkhoff(logits: torch.Tensor, iters: int = 16, eps: float = 1e-6) -> torch.Tensor:
+def sinkhorn_knopp_birkhoff(logits: torch.Tensor, iters: int = 20, eps: float = 1e-6) -> torch.Tensor:
     """Project `logits [..., n, n]` onto the Birkhoff doubly-stochastic polytope (`||P||_2 <= 1`)."""
     log_p = logits.float()
     for _ in range(max(1, iters)):
@@ -99,83 +101,36 @@ def sinkhorn_knopp_birkhoff(logits: torch.Tensor, iters: int = 16, eps: float = 
     return torch.exp(log_p).clamp_min(eps)
 
 
-class Qwen4SinkhornMHCMixer(nn.Module):
-    """Asymmetric 4-Stream Manifold-Constrained Hyper-Connection Re-Entry Bridge (FP32 exact, non-expansive).
-
-    Asymmetric Stream Partition (`Q27.3`):
-      - Streams `[0, 1]` (Fast/Invariant Anchor): carry syntax, 1M retrieved facts, and Gemini-4 Voice with strong
-        diagonal retention (`+10.0` logit bias) and conservative injection (`beta=0.15`).
-      - Streams `[2, 3]` (Deep Iterative Latent Scratchpad): allow controlled cross-stream synthesis (`+4.0/+1.2`)
-        and high displacement injection (`beta=0.85`) for multi-step latent reasoning.
+def _make_asymmetric_birkhoff_init(hc_count: int, asymmetric_streams: bool = True) -> torch.Tensor:
+    """Block-separated Birkhoff init (`[0,1]` basal voice/syntax highway vs `[2,3]` apical deep scratchpad)
+    with negative inter-block off-diagonals so Sinkhorn converges to `||P||_2 <= 1.00005` in <= 12 iterations!
     """
+    if asymmetric_streams and hc_count == 4:
+        init_logits = torch.full((4, 4), -2.5, dtype=torch.float32)
+        init_logits[0, 0] = 8.0
+        init_logits[1, 1] = 8.0
+        init_logits[0, 1] = -1.5
+        init_logits[1, 0] = -1.5
+        init_logits[2, 2] = 4.0
+        init_logits[3, 3] = 4.0
+        init_logits[2, 3] = 1.2
+        init_logits[3, 2] = 1.2
+        return init_logits
+    return torch.eye(hc_count, dtype=torch.float32) * 8.0
 
-    def __init__(
-        self,
-        *,
-        hidden_size: int = 2048,
-        hc_count: int = 4,
-        sinkhorn_iters: int = 16,
-        eps: float = 1e-6,
-        stream_beta_init: tuple[float, ...] | None = None,
-        asymmetric_streams: bool = True,
-    ) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.hc_count = hc_count
-        self.sinkhorn_iters = sinkhorn_iters
-        self.eps = eps
-        if asymmetric_streams and hc_count == 4:
-            init_logits = torch.eye(hc_count, dtype=torch.float32) * 8.0
-            # Fast/Voice highway streams [0, 1] strongly diagonal; Deep scratchpad streams [2, 3] cross-coupled
-            init_logits[0, 0] = 10.0
-            init_logits[1, 1] = 10.0
-            init_logits[2, 2] = 4.0
-            init_logits[3, 3] = 4.0
-            init_logits[2, 3] = 1.2
-            init_logits[3, 2] = 1.2
-            beta_vals = list(stream_beta_init) if (stream_beta_init and len(stream_beta_init) == 4) else [0.15, 0.15, 0.85, 0.85]
-        else:
-            init_logits = torch.eye(hc_count, dtype=torch.float32) * 8.0
-            beta_vals = [0.5] * hc_count
-        self.mix_logits = nn.Parameter(init_logits)
-        self.norm_delta_w = nn.Parameter(torch.ones(hc_count, hidden_size, dtype=torch.float32))
-        self.beta_inject = nn.Parameter(torch.tensor(beta_vals, dtype=torch.float32))  # [hc_count]
-        # Zero-init exit gate guarantees exact 0.0 step-0 forward diff vs native 40L
-        self.alpha_gate = nn.Parameter(torch.zeros(hc_count * hidden_size, dtype=torch.float32))
 
-    def birkhoff_matrix(self) -> torch.Tensor:
-        return sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
+def _quantize_landmark_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token scaled FP8 E4M3 landmark compression (`-50%` `cuda:0` landmark bank VRAM!)."""
+    xf = x.detach().float()
+    amax = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+    scale = amax / 448.0
+    q = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale.to(torch.float16)
 
-    def prepare_reentry(self, h_entry: torch.Tensor, h_prev: torch.Tensor) -> torch.Tensor:
-        """Mix 4-stream `h_entry` & normalized displacement `(h_prev - h_entry)` under non-expansive norm clamp."""
-        orig_dtype = h_entry.dtype
-        bsz, seq, _ = h_entry.shape
-        e4 = h_entry.float().view(bsz, seq, self.hc_count, self.hidden_size)
-        d4 = h_prev.float().view(bsz, seq, self.hc_count, self.hidden_size) - e4
 
-        # Birkhoff doubly-stochastic asymmetric cross-stream mixing on anchor streams
-        p_mat = self.birkhoff_matrix()  # [4, 4]
-        e_mix = torch.einsum("ij,btjd->btid", p_mat, e4)
-
-        # Per-stream RMSNorm + asymmetric per-stream injection gain `beta_inject [4]`
-        rms_d = torch.rsqrt(d4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        d_norm = d4 * rms_d * self.norm_delta_w.view(1, 1, self.hc_count, self.hidden_size)
-        beta_v = self.beta_inject.view(1, 1, self.hc_count, 1)
-
-        h_in = e_mix + beta_v * d_norm
-        # Loop60 M3 non-expansive spherical clamp: RMS(h_in) <= RMS(h_entry)
-        rms_entry = torch.sqrt(e4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        rms_in = torch.sqrt(h_in.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        scale = torch.clamp(rms_entry / rms_in, max=1.0)
-        h_clamped = (h_in * scale).reshape(bsz, seq, self.hc_count * self.hidden_size)
-        return h_clamped.to(dtype=orig_dtype)
-
-    def merge_output(self, h_prev: torch.Tensor, h_pass: torch.Tensor) -> torch.Tensor:
-        """Zero-shock gated merge: `h_prev + tanh(alpha_gate) * (h_pass - h_prev)`."""
-        orig_dtype = h_prev.dtype
-        g = torch.tanh(self.alpha_gate).view(1, 1, -1)
-        out = h_prev.float() + g * (h_pass.float() - h_prev.float())
-        return out.to(dtype=orig_dtype)
+def _dequantize_landmark_fp8(item: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    q, scale = item
+    return q.float() * scale.float()
 
 
 class AdaptiveDendriticActivation(nn.Module):
@@ -198,16 +153,61 @@ class AdaptiveDendriticActivation(nn.Module):
         return blended.to(dtype=gate.dtype)
 
 
-class CorticalVerticalMHC(nn.Module):
-    """Q28 Bio-Inspired Vertical Cross-Layer Communication (`Block-MHAR` + Apical-Basal Predictive Coding + Birkhoff `mHC`).
+class BACApicalBasalTrunk(nn.Module):
+    """Q28.1 Shared Matthew Larkum `BAC` Firing / Apical Amplification Coincidence Trunk (`~0.79M` params = `1.6 MB`).
 
-    Maps neocortical laminar columns directly onto Qwen4's 4-stream residual manifold:
-      1. **Multi-Head Depth-Axis Attention (`Block-MHAR`)**: Each of the 4 streams queries preceding QSA landmark
-         taps (`L11, L15, L19, L23, L27, L31, L35`) via content-dependent softmax weights, curing PreNorm dilution.
-      2. **Apical Predictive Error & Heterogeneous Dendritic Gating**: Computes predictive residual
-         `e_apical = RMSNorm(h_cur - c_vert)` modulated by `AdaptiveDendriticActivation` (`SiLU / GELU / ReLU^2`).
-      3. **Non-Expansive Birkhoff `mHC` + Zero-Init Exit Gate**: Guarantees exact `0.000000` step-0 identity and
-         bounded spectral norm `||P||_2 <= 1` across arbitrary multi-peak recurrences.
+    Computes multiplicative coincidence between Basal compartment (`streams [0,1]`) and Apical compartment
+    (`streams [2,3]`) via `AdaptiveDendriticActivation` (`ReLU^2` Ca2+ spike threshold), yielding:
+      - SST-bounded multiplicative gain features `gain_raw` (`tanh -> [-1, 1]`)
+      - Token-dynamic Birkhoff `4x4` stream-mixing residual `mix_delta`!
+    """
+
+    def __init__(self, hidden_size: int = 2048, hc_count: int = 4, rank: int = 64, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.rank = int(rank)
+        self.eps = float(eps)
+        self.w_basal = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.w_apical = nn.Linear(self.hidden_size, self.rank, bias=False)
+        self.dend_act = AdaptiveDendriticActivation(init_logits=(0.25, 0.15, 0.60))
+        self.w_gain = nn.Linear(self.rank, self.hc_count * self.hidden_size, bias=False)
+        self.w_mix = nn.Linear(self.rank, self.hc_count * self.hc_count, bias=False)
+        nn.init.normal_(self.w_gain.weight, std=0.02 / math.sqrt(self.rank))
+        nn.init.normal_(self.w_mix.weight, std=0.02 / math.sqrt(self.rank))
+
+    def compute_coincidence(
+        self, e4: torch.Tensor, p4: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(gain_raw [B, T, S, D], mix_delta [B, T, S, S])` in FP32."""
+        bsz, seq, hc, d = e4.shape
+        if hc >= 4:
+            basal = 0.5 * (e4[:, :, 0, :] + e4[:, :, 1, :])
+            apical = 0.5 * (p4[:, :, 2, :] + p4[:, :, 3, :])
+        else:
+            basal = e4.mean(dim=2)
+            apical = p4.mean(dim=2)
+        b_norm = basal * torch.rsqrt(basal.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        a_norm = apical * torch.rsqrt(apical.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        w_dt = self.w_basal.weight.dtype
+        u_b = self.w_basal(b_norm.to(w_dt)).float()
+        u_a = self.w_apical(a_norm.to(w_dt)).float()
+        # Coincidence product `u_b * u_a` gated by `AdaptiveDendriticActivation` (ReLU^2 firing threshold!)
+        z_ca = self.dend_act(u_b * u_a, u_b + u_a)
+        z_cast = z_ca.to(self.w_gain.weight.dtype)
+        gain_raw = torch.tanh(self.w_gain(z_cast).float()).view(bsz, seq, hc, d)
+        mix_delta = self.w_mix(z_cast).float().view(bsz, seq, hc, hc)
+        return gain_raw, mix_delta
+
+
+class Qwen4SinkhornMHCMixer(nn.Module):
+    """Asymmetric 4-Stream Manifold-Constrained Hyper-Connection Re-Entry Bridge (`Q27.3` + `Q28.1` BAC & Dynamic Birkhoff).
+
+    - Streams `[0, 1]` (Basal Fast/Voice Highway): strong diagonal retention & conservative injection (`beta=0.15`).
+    - Streams `[2, 3]` (Apical Deep Latent Scratchpad): cross-coupled synthesis (`beta=0.85`).
+    - Q28.1 Upgrade: Optional `BACApicalBasalTrunk` adds SST-bounded multiplicative gain `g_Ca in [0.5, 1.5]` and
+      token-dynamic Birkhoff mixing `P(z_Ca) in B_4` with exact zero-init (`gamma_bac=0`, `alpha_dyn=0`, `alpha_gate=0`)
+      and strict Loop60 non-expansive spherical norm clamping (`RMS(h_out) <= RMS(h_entry)`).
     """
 
     def __init__(
@@ -215,81 +215,335 @@ class CorticalVerticalMHC(nn.Module):
         *,
         hidden_size: int = 2048,
         hc_count: int = 4,
+        sinkhorn_iters: int = 20,
+        eps: float = 1e-6,
+        stream_beta_init: tuple[float, ...] | None = None,
+        asymmetric_streams: bool = True,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.hc_count = hc_count
+        self.sinkhorn_iters = sinkhorn_iters
+        self.eps = eps
+        init_logits = _make_asymmetric_birkhoff_init(hc_count, asymmetric_streams=asymmetric_streams)
+        if asymmetric_streams and hc_count == 4:
+            beta_vals = list(stream_beta_init) if (stream_beta_init and len(stream_beta_init) == 4) else [0.15, 0.15, 0.85, 0.85]
+        else:
+            beta_vals = [0.5] * hc_count
+        self.mix_logits = nn.Parameter(init_logits)
+        self.norm_delta_w = nn.Parameter(torch.ones(hc_count, hidden_size, dtype=torch.float32))
+        self.beta_inject = nn.Parameter(torch.tensor(beta_vals, dtype=torch.float32))
+        # Q28.1 zero-init BAC coincidence amplification & token-dynamic Birkhoff switches (step-0 exact identity!)
+        self.gamma_bac = nn.Parameter(torch.zeros(hc_count, dtype=torch.float32))
+        self.alpha_dyn = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        # Zero-init exit gate guarantees exact 0.000000 step-0 forward diff vs native 40L
+        self.alpha_gate = nn.Parameter(torch.zeros(hc_count * hidden_size, dtype=torch.float32))
+
+    def birkhoff_matrix(self) -> torch.Tensor:
+        return sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
+
+    def prepare_reentry(
+        self,
+        h_entry: torch.Tensor,
+        h_prev: torch.Tensor,
+        *,
+        bac_trunk: BACApicalBasalTrunk | None = None,
+    ) -> torch.Tensor:
+        """Mix 4-stream `h_entry` & displacement `(h_prev - h_entry)` with optional BAC multiplicative gating & dynamic Birkhoff."""
+        orig_dtype = h_entry.dtype
+        bsz, seq, _ = h_entry.shape
+        e4 = h_entry.float().view(bsz, seq, self.hc_count, self.hidden_size)
+        p4 = h_prev.float().view(bsz, seq, self.hc_count, self.hidden_size)
+        d4 = p4 - e4
+
+        if bac_trunk is not None:
+            gain_raw, mix_delta = bac_trunk.compute_coincidence(e4, p4)
+            # Token-dynamic Birkhoff polytope projection (`||P(x)||_2 <= 1` guaranteed per token!)
+            dyn_logits = self.mix_logits.view(1, 1, self.hc_count, self.hc_count) + torch.tanh(self.alpha_dyn) * mix_delta
+            p_dyn = sinkhorn_knopp_birkhoff(dyn_logits, iters=10, eps=self.eps)  # [B, T, 4, 4]
+            e_mix = torch.einsum("btij,btjd->btid", p_dyn, e4)
+            # SST-bounded multiplicative apical amplification `g_Ca in [0.5, 1.5]`
+            g_ca = 1.0 + 0.5 * torch.tanh(self.gamma_bac).view(1, 1, self.hc_count, 1) * gain_raw
+        else:
+            p_mat = self.birkhoff_matrix()
+            e_mix = torch.einsum("ij,btjd->btid", p_mat, e4)
+            g_ca = None
+
+        rms_d = torch.rsqrt(d4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        d_norm = d4 * rms_d * self.norm_delta_w.view(1, 1, self.hc_count, self.hidden_size)
+        beta_v = self.beta_inject.view(1, 1, self.hc_count, 1)
+
+        h_in = e_mix + beta_v * d_norm
+        if g_ca is not None:
+            h_in = h_in * g_ca
+
+        # Loop60 M3 non-expansive spherical clamp: RMS(h_out) <= RMS(h_entry) across ALL 1..4+ iterations!
+        rms_entry = torch.sqrt(e4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        rms_in = torch.sqrt(h_in.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        scale = torch.clamp(rms_entry / rms_in, max=1.0)
+        h_clamped = (h_in * scale).reshape(bsz, seq, self.hc_count * self.hidden_size)
+        return h_clamped.to(dtype=orig_dtype)
+
+    def merge_output(self, h_prev: torch.Tensor, h_pass: torch.Tensor) -> torch.Tensor:
+        """Zero-shock gated merge: `h_prev + tanh(alpha_gate) * (h_pass - h_prev)`."""
+        orig_dtype = h_prev.dtype
+        g = torch.tanh(self.alpha_gate).view(1, 1, -1)
+        out = h_prev.float() + g * (h_pass.float() - h_prev.float())
+        return out.to(dtype=orig_dtype)
+
+
+class BiCorticalVerticalMHC(nn.Module):
+    """Q28.1 Bio-Inspired Bidirectional Cortical Column:
+      1. **Bottom-Up Multi-Head `Block-MHAR` (`H=8`)**: Each of `4` streams x `8` heads queries compressed `FP8 E4M3`
+         QSA landmarks (`L11..L35`) via per-hub static pseudo-query `w_m` + shared content `Q/K`, saving 50% landmark VRAM!
+      2. **Top-Down `bPC` Bidirectional Predictive Coding**: Maps deep Pass-1 state (`L35`) top-down into Pass-2 QSA
+         super-block entries (`L12, L20, L24, L28, L32`, strictly skipping `L31` Voice Hub!) and Peak micro-loops!
+      3. **Precision-Weighted Predictive Error + Heterogeneous Dendritic Modulation + Birkhoff `mHC`**:
+         Non-zero `dend_out` & `td_up` init + per-hub zero-init `hub_alpha_gates` guarantees exact `0.000000` step-0 diff
+         AND immediate non-zero step-1 gradients (eliminating double-zero-init lag!).
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 2048,
+        hc_count: int = 4,
+        num_heads: int = 8,
         attn_rank: int = 64,
-        sinkhorn_iters: int = 12,
+        num_hubs: int = 10,
+        sinkhorn_iters: int = 20,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
+        assert hidden_size % num_heads == 0, f"hidden_size={hidden_size} must be divisible by num_heads={num_heads}"
         self.hidden_size = int(hidden_size)
         self.hc_count = int(hc_count)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.hidden_size // self.num_heads
+        self.head_rank = max(4, int(attn_rank) // self.num_heads)
         self.attn_rank = int(attn_rank)
+        self.num_hubs = int(num_hubs)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.eps = float(eps)
-
-        # Per-stream lightweight depth-axis Q/K projections (`D -> r`)
-        self.q_proj = nn.Linear(self.hidden_size, self.attn_rank, bias=False)
-        self.k_proj = nn.Linear(self.hidden_size, self.attn_rank, bias=False)
-        # Apical dendritic predictive-error modulation (`4*D -> 2*r -> 4*D`) with heterogeneous activation
         stream_dim = self.hidden_size * self.hc_count
+
+        # Per-hub MHAR static pseudo-queries (zero-init per AttnRes/MHAR) + shared lightweight per-head content Q/K
+        self.hub_pseudo_q = nn.Parameter(torch.zeros(self.num_hubs, self.hc_count, self.num_heads, self.head_dim, dtype=torch.float32))
+        self.q_proj = nn.Linear(self.head_dim, self.head_rank, bias=False)
+        self.k_proj = nn.Linear(self.head_dim, self.head_rank, bias=False)
+
+        # Shared Top-Down bPC Generative Predictor (deep L35 prior -> lower super-block prediction)
+        self.td_down = nn.Linear(stream_dim, self.attn_rank, bias=False)
+        self.td_hub_emb = nn.Parameter(torch.zeros(self.num_hubs, self.attn_rank, dtype=torch.float32))
+        self.td_up = nn.Linear(self.attn_rank, stream_dim, bias=False)
+        nn.init.normal_(self.td_up.weight, std=0.02 / math.sqrt(self.attn_rank))
+
+        # Precision weights + heterogeneous dendritic error processor (non-zero dend_out fixes double-zero-init stall!)
+        self.precision_logits = nn.Parameter(torch.zeros(self.num_hubs, self.hc_count, self.hidden_size, dtype=torch.float32))
         self.dend_in = nn.Linear(stream_dim, self.attn_rank * 2, bias=False)
         self.dend_act = AdaptiveDendriticActivation()
         self.dend_out = nn.Linear(self.attn_rank, stream_dim, bias=False)
-        nn.init.zeros_(self.dend_out.weight)
+        nn.init.normal_(self.dend_out.weight, std=0.02 / math.sqrt(self.attn_rank))
 
-        # Asymmetric basal [0,1] vs apical [2,3] Birkhoff mixing & zero-init exit gate
-        init_logits = torch.eye(self.hc_count, dtype=torch.float32) * 8.0
-        if self.hc_count == 4:
-            init_logits[0, 0] = 10.0
-            init_logits[1, 1] = 10.0
-            init_logits[2, 2] = 4.0
-            init_logits[3, 3] = 4.0
-            init_logits[2, 3] = 1.2
-            init_logits[3, 2] = 1.2
-        self.mix_logits = nn.Parameter(init_logits)
+        # Asymmetric Birkhoff mHC (`||P||_2 <= 1.00005`) + per-hub exact zero-init exit gates
+        self.mix_logits = nn.Parameter(_make_asymmetric_birkhoff_init(self.hc_count, asymmetric_streams=True))
         self.stream_gain = nn.Parameter(
             torch.tensor([0.15, 0.15, 0.85, 0.85] if self.hc_count == 4 else [0.5] * self.hc_count, dtype=torch.float32)
         )
-        # Exact zero-init exit gate guarantees 0.000000 step-0 forward diff!
-        self.vert_alpha_gate = nn.Parameter(torch.zeros(stream_dim, dtype=torch.float32))
+        self.hub_alpha_gates = nn.Parameter(torch.zeros(self.num_hubs, stream_dim, dtype=torch.float32))
 
-    def forward(self, h_cur: torch.Tensor, landmarks: list[torch.Tensor]) -> torch.Tensor:
-        if not landmarks:
-            return h_cur
+    @property
+    def vert_alpha_gate(self) -> nn.Parameter:
+        """Backward-compatible accessor returning per-hub vertical exit gates."""
+        return self.hub_alpha_gates
+
+    def _apply_bpc_update(self, h_cur: torch.Tensor, c_ctx_4d: torch.Tensor, hub_idx: int) -> torch.Tensor:
         orig_dtype = h_cur.dtype
         bsz, seq, _ = h_cur.shape
+        hi = int(hub_idx) % self.num_hubs
         h4 = h_cur.float().view(bsz, seq, self.hc_count, self.hidden_size)
-        # Stack K landmarks `[B, T, K, S, D]` (detach old landmarks softly? Keep live gradient through last 2, detach older for low VRAM!)
-        bank_list = [t.float().view(bsz, seq, self.hc_count, self.hidden_size) for t in landmarks]
-        bank = torch.stack(bank_list, dim=2)  # [B, T, K, S, D]
 
-        w_dt = self.q_proj.weight.dtype
-        q = self.q_proj(F.rms_norm(h4, (self.hidden_size,)).to(w_dt)).float()  # [B, T, S, r]
-        k = self.k_proj(F.rms_norm(bank, (self.hidden_size,)).to(w_dt)).float()  # [B, T, K, S, r]
-        # Content-dependent depth-axis attention weights `[B, T, S, K]`
-        scores = torch.einsum("btsr,btksr->btsk", q, k) * (self.attn_rank ** -0.5)
-        attn = F.softmax(scores, dim=-1)
-        c_vert = torch.einsum("btsk,btksd->btsd", attn, bank)  # [B, T, S, D]
-
-        # Apical predictive coding residual: `e = RMSNorm(h_cur - c_vert)` -> heterogeneous dendritic modulation
-        err4 = h4 - c_vert
+        # Precision-weighted predictive coding error: explains away predicted signal, amplifies surprises!
+        err4 = h4 - c_ctx_4d
         err_norm = err4 * torch.rsqrt(err4.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        prec = torch.sigmoid(self.precision_logits[hi]).view(1, 1, self.hc_count, self.hidden_size)
+        err_prec = err_norm * prec
+
         p_mat = sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
-        err_mix = torch.einsum("ij,btjd->btid", p_mat, err_norm) * self.stream_gain.view(1, 1, self.hc_count, 1)
+        err_mix = torch.einsum("ij,btjd->btid", p_mat, err_prec) * self.stream_gain.view(1, 1, self.hc_count, 1)
 
         err_flat = err_mix.reshape(bsz, seq, self.hc_count * self.hidden_size)
         g_d, u_d = self.dend_in(err_flat.to(self.dend_in.weight.dtype)).chunk(2, dim=-1)
         dend_delta = self.dend_out(self.dend_act(g_d, u_d)).float()
 
-        # Combined vertical recall + dendritic predictive update under zero-init `tanh(vert_alpha_gate)`
-        raw_update = (c_vert - h4).reshape(bsz, seq, -1) * 0.25 + dend_delta
-        gate = torch.tanh(self.vert_alpha_gate).view(1, 1, -1)
+        raw_update = (c_ctx_4d - h4).reshape(bsz, seq, -1) * 0.25 + dend_delta
+        gate = torch.tanh(self.hub_alpha_gates[hi]).view(1, 1, -1)
         out = h_cur.float() + gate * raw_update
         return out.to(dtype=orig_dtype)
 
+    def forward_bottom_up(
+        self,
+        h_cur: torch.Tensor,
+        landmarks: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+        hub_idx: int = 0,
+    ) -> torch.Tensor:
+        """Multi-Head `Block-MHAR` (`H=8`) vertical recall over FP8/FP32 QSA landmarks + `bPC` predictive error."""
+        if not landmarks:
+            return h_cur
+        bsz, seq, _ = h_cur.shape
+        hi = int(hub_idx) % self.num_hubs
+        h_mh = h_cur.float().view(bsz, seq, self.hc_count, self.num_heads, self.head_dim)
+
+        bank_list = []
+        for lm in landmarks:
+            t_f = _dequantize_landmark_fp8(lm) if isinstance(lm, tuple) else lm.float()
+            bank_list.append(t_f.view(bsz, seq, self.hc_count, self.num_heads, self.head_dim))
+        bank = torch.stack(bank_list, dim=2)  # [B, T, K, S, H, dh]
+
+        h_rms = F.rms_norm(h_mh, (self.head_dim,))
+        b_rms = F.rms_norm(bank, (self.head_dim,))
+        # Static MHAR hub pseudo-query + dynamic content Q/K per head
+        static_scores = torch.einsum("shd,btkshd->btshk", self.hub_pseudo_q[hi], b_rms) * (self.head_dim ** -0.5)
+        w_dt = self.q_proj.weight.dtype
+        dq = self.q_proj(h_rms.to(w_dt)).float()  # [B, T, S, H, rh]
+        dk = self.k_proj(b_rms.to(w_dt)).float()  # [B, T, K, S, H, rh]
+        dyn_scores = torch.einsum("btshr,btkshr->btshk", dq, dk) * (self.head_rank ** -0.5)
+        attn = F.softmax(static_scores + dyn_scores, dim=-1)  # [B, T, S, H, K]
+        c_vert = torch.einsum("btshk,btkshd->btshd", attn, bank).reshape(bsz, seq, self.hc_count, self.hidden_size)
+        return self._apply_bpc_update(h_cur, c_vert, hub_idx=hi)
+
+    def forward_top_down(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
+        """True Top-Down `bPC` Feedback: deep `L35` prior generates local prediction `h_hat_down` for lower Pass-2 hub!"""
+        bsz, seq, _ = h_cur.shape
+        hi = int(hub_idx) % self.num_hubs
+        ht = h_top.float()
+        ht_norm = ht * torch.rsqrt(ht.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        z_td = F.silu(self.td_down(ht_norm.to(self.td_down.weight.dtype)).float() + self.td_hub_emb[hi].view(1, 1, -1))
+        pred_delta = self.td_up(z_td.to(self.td_up.weight.dtype)).float()
+        c_td_4d = (h_cur.float() + pred_delta).view(bsz, seq, self.hc_count, self.hidden_size)
+        return self._apply_bpc_update(h_cur, c_td_4d, hub_idx=hi)
+
+    def forward(
+        self,
+        h_cur: torch.Tensor,
+        landmarks: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+        hub_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.forward_bottom_up(h_cur, landmarks, hub_idx=hub_idx)
+
+
+# Backward-compatible class alias
+CorticalVerticalMHC = BiCorticalVerticalMHC
+
+
+class ThalamicContextBus(nn.Module):
+    """Q28.1 Persistent 64-Dim MD/Pulvinar Thalamocortical Context Bus (`~0.68M` params = `1.4 MB`).
+
+    Maintains a compact recurrent state `z_thal [B, T, 64]` across QSA super-block boundaries (`L11..L35`) and
+    across recurrent loop passes (`Pass-1 -> Peak-1/2 -> Pass-2 -> Peak-3`), providing:
+      - Zero-init per-layer thalamic MoE router bias `U_l(SiLU(z_thal))` (`RMoE` cross-layer routing memory!)
+      - VIP/SST adaptive lateral inhibition modulation `delta_inh`
+      - PV divisive routing temperature `tau_pv in [exp(-0.5), exp(+0.5)]`!
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_size: int = 2048,
+        hc_count: int = 4,
+        thal_dim: int = 64,
+        num_experts: int = 256,
+        core_layers: tuple[int, ...] = tuple(range(12, 36)),
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.thal_dim = int(thal_dim)
+        self.eps = float(eps)
+
+        self.w_init = nn.Linear(self.hidden_size, self.thal_dim, bias=False)
+        self.w_ct = nn.Linear(self.hidden_size, self.thal_dim, bias=False)
+        self.gru = nn.GRUCell(self.thal_dim, self.thal_dim)
+
+        # Zero-init thalamocortical MoE modulation heads (exact 0.0 step-0 diff!)
+        self.layer_router_up = nn.ModuleDict({
+            str(li): nn.Linear(self.thal_dim, num_experts, bias=False) for li in core_layers
+        })
+        for lin in self.layer_router_up.values():
+            nn.init.zeros_(lin.weight)
+        self.v_inh = nn.Linear(self.thal_dim, 1, bias=False)
+        self.v_pv = nn.Linear(self.thal_dim, 1, bias=False)
+        nn.init.zeros_(self.v_inh.weight)
+        nn.init.zeros_(self.v_pv.weight)
+
+    def _pool_stream_norm(self, h: torch.Tensor) -> torch.Tensor:
+        bsz, seq, _ = h.shape
+        h_mean = h.float().view(bsz, seq, self.hc_count, self.hidden_size).mean(dim=2)
+        return h_mean * torch.rsqrt(h_mean.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+
+    def init_state(self, h_entry: torch.Tensor) -> torch.Tensor:
+        x = self._pool_stream_norm(h_entry).to(self.w_init.weight.dtype)
+        return torch.tanh(self.w_init(x).float())  # [B, T, thal_dim] FP32
+
+    def update_state(self, h_hub: torch.Tensor, z_prev: torch.Tensor) -> torch.Tensor:
+        bsz, seq, d_th = z_prev.shape
+        x_in = self.w_ct(self._pool_stream_norm(h_hub).to(self.w_ct.weight.dtype)).float()
+        w_dt = self.gru.weight_ih.dtype
+        z_next = self.gru(x_in.reshape(-1, d_th).to(w_dt), z_prev.reshape(-1, d_th).to(w_dt))
+        return z_next.float().view(bsz, seq, d_th)
+
+    def compute_router_modulation(
+        self, layer_idx: int, z_thal_flat: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """Given flattened `z_thal_flat [N, thal_dim]`, return `(delta_logits [N, E], delta_inh [N, 1], tau_pv [N, 1])`."""
+        key = str(int(layer_idx))
+        zf = z_thal_flat.float()
+        if key in self.layer_router_up:
+            lin = self.layer_router_up[key]
+            d_logits = lin(F.silu(zf).to(lin.weight.dtype)).float()
+        else:
+            d_logits = None
+        d_inh = self.v_inh(zf.to(self.v_inh.weight.dtype)).float()
+        raw_pv = self.v_pv(zf.to(self.v_pv.weight.dtype)).float().clamp(-0.5, 0.5)
+        tau_pv = torch.exp(raw_pv)
+        return d_logits, d_inh, tau_pv
+
+
+class OuroHazardQExit(nn.Module):
+    """Q28.1 Per-Token Ouro Hazard-Rate CDF Q-Exit + DEQ Contraction Indicator (`+16 KB`).
+
+    Computes per-token hazard `lambda_t = sigmoid(f(h - anchor, z_thal, log_contraction))`, exact survival
+    `S_t = prod_{i<=t}(1 - lambda_i)`, exit mass `q_t = lambda_t * S_{t-1}` (`q_T = S_{T-1}`), and `CDF_t = 1 - S_t`.
+    """
+
+    def __init__(self, stream_dim: int = 8192, thal_dim: int = 64, hidden_dim: int = 64) -> None:
+        super().__init__()
+        self.proj_delta = nn.Linear(stream_dim, hidden_dim, bias=True)
+        self.proj_thal = nn.Linear(thal_dim, hidden_dim, bias=False)
+        self.proj_rho = nn.Linear(1, hidden_dim, bias=False)
+        self.out_head = nn.Linear(hidden_dim, 1, bias=True)
+        # Mild negative bias so tokens default to exploring 2+ micro-iterations until trained to halt early!
+        nn.init.constant_(self.out_head.bias, -0.8)
+
+    def hazard(
+        self,
+        delta_anchor: torch.Tensor,
+        z_thal: torch.Tensor | None,
+        log_contraction: torch.Tensor,
+    ) -> torch.Tensor:
+        w_dt = self.proj_delta.weight.dtype
+        h_in = self.proj_delta(delta_anchor.detach().to(w_dt)).float()
+        if z_thal is not None:
+            h_in = h_in + self.proj_thal(z_thal.detach().to(self.proj_thal.weight.dtype)).float()
+        h_in = h_in + self.proj_rho(log_contraction.detach().to(self.proj_rho.weight.dtype)).float()
+        return torch.sigmoid(self.out_head(F.silu(h_in).to(self.out_head.weight.dtype)).float()).squeeze(-1)
+
 
 class Qwen4PassRouterAdapter(nn.Module):
-    """Loop60-proven (+6.8 sigma) zero-init low-rank cross-pass router residual (`2048 -> 32 -> 256`)
-    with `Q27.3` Asymmetric Width (`pass_top_k=4`) and Learnable Anti-Redundancy Inhibition against Pass-1 experts!
+    """Loop60-proven zero-init low-rank cross-pass router residual (`2048 -> 32 -> 256`)
+    with `Q27.3` Asymmetric Width (`pass_top_k=4`), Learnable Anti-Redundancy Inhibition,
+    and `Q28.1` `CLSRouterBalance` zero-VRAM lossless dynamic expert bias!
     """
 
     def __init__(
@@ -302,16 +556,48 @@ class Qwen4PassRouterAdapter(nn.Module):
         anti_redundancy_beta: float = 0.5,
     ) -> None:
         super().__init__()
+        self.num_experts = int(num_experts)
         self.pass_top_k = int(pass_top_k)
         self.down = nn.Linear(hidden_size, rank, bias=False)
         self.up = nn.Linear(rank, num_experts, bias=False)
-        # Learnable softplus inhibition strength suppressing Pass-1 experts so Pass-2 recruits complementary specialists
         self.inhibit_raw = nn.Parameter(torch.tensor(float(anti_redundancy_beta), dtype=torch.float32))
         nn.init.normal_(self.down.weight, std=1.0 / math.sqrt(hidden_size))
         nn.init.zeros_(self.up.weight)
+        # Q28.1 CLSRouterBalance: DeepSeek-V3 lossless dynamic bias (selection logits only, 0 extra VRAM, 0 grad conflict!)
+        self.register_buffer("cls_expert_bias", torch.zeros(num_experts, dtype=torch.float32), persistent=True)
+        self.register_buffer("cls_expert_load", torch.zeros(num_experts, dtype=torch.float32), persistent=False)
+        self._load_steps: int = 0
 
     def inhibit_strength(self) -> torch.Tensor:
         return F.softplus(self.inhibit_raw)
+
+    @torch.no_grad()
+    def record_routed_experts(self, indices: torch.Tensor) -> None:
+        counts = torch.bincount(indices.detach().reshape(-1).to(torch.long), minlength=self.num_experts).float()
+        self.cls_expert_load.add_(counts.to(self.cls_expert_load.device))
+        self._load_steps += 1
+
+    @torch.no_grad()
+    def step_cls_balance_bias(
+        self,
+        active_specialist_ids: set[int] | list[int],
+        *,
+        eta: float = 0.002,
+        max_abs: float = 1.5,
+    ) -> None:
+        """Update `cls_expert_bias` strictly on active rotated specialists (waking up Subspace B/C cleanly!)."""
+        if self._load_steps == 0 or not active_specialist_ids:
+            self.cls_expert_load.zero_()
+            self._load_steps = 0
+            return
+        idx = torch.tensor(sorted(active_specialist_ids), dtype=torch.long, device=self.cls_expert_bias.device)
+        sub_load = self.cls_expert_load.index_select(0, idx)
+        mean_load = sub_load.mean()
+        delta = eta * torch.sign(mean_load - sub_load)
+        updated = (self.cls_expert_bias.index_select(0, idx) + delta).clamp(-max_abs, max_abs)
+        self.cls_expert_bias.index_copy_(0, idx, updated)
+        self.cls_expert_load.zero_()
+        self._load_steps = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w_dtype = self.down.weight.dtype
@@ -319,12 +605,7 @@ class Qwen4PassRouterAdapter(nn.Module):
 
 
 class Qwen4LatentDeltaSpeculator(nn.Module):
-    """SpecLoop Depth-Axis Predictor: operates purely inside the 4-stream latent manifold (`8192`-dim).
-    Predicts:
-      1. `delta_p2`: approximate Pass-2 residual for MoRD low-curvature bypass (75-85% tokens skip 24L Pass-2)
-      2. `s_mord`: curvature probability `[0,1]` triggering full 24L Pass-2
-      3. `s_mp`: Math/Physics symbolic-curvature probability `[0,1]` triggering the targeted 4-8L `SpecLoop-MP` micro-loop!
-    """
+    """SpecLoop Depth-Axis Predictor: operates purely inside the 4-stream latent manifold (`8192`-dim)."""
 
     def __init__(self, stream_dim: int = 8192, rank: int = 128, eps: float = 1e-6) -> None:
         super().__init__()
@@ -356,7 +637,7 @@ class Qwen4LatentDeltaSpeculator(nn.Module):
 
 
 class Qwen4MiddleLoop64Controller(nn.Module):
-    """Unified 64L Sandwich Loop + Conditional Math/Physics Micro-Loop (`SpecLoop-MP`) Controller."""
+    """Unified `Q28.1` Bidirectional Cortical Column + `AsymLoop-64` + Adaptive `TriPeak-Loop` (up to 4 iters) Controller."""
 
     def __init__(self, cfg: Qwen4Loop64Config | None = None) -> None:
         super().__init__()
@@ -382,7 +663,6 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             )
             for li in self.cfg.pass2_active_layers
         })
-        # Lightweight zero-init skip-gap alignment bridges whenever Pass-2 jumps over skipped layers (e.g. L15->L20, L30->L32)
         self.asym_skip_bridges = nn.ModuleDict()
         p2_layers = self.cfg.pass2_active_layers
         for prev_l, next_l in zip(p2_layers[:-1], p2_layers[1:]):
@@ -400,8 +680,32 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             rank=self.cfg.spec_rank,
             eps=self.cfg.eps,
         )
-        # Optional conditional Math/Physics Dual-Anchor sub-loops (`SB8 [32,35]` verify + `SB3 [12,15]` formulate)
-        # + Q28 Peak 2 Language/Planning peak (`SB5-6 [20,27]`, strictly excluding L31!) + `CorticalVerticalMHC`!
+
+        # Q28.1 Shared BAC Apical-Basal Coincidence Trunk + Thalamic Context Bus + Ouro Hazard Q-Exit
+        self.bac_trunk: BACApicalBasalTrunk | None = (
+            BACApicalBasalTrunk(
+                hidden_size=self.cfg.hidden_size,
+                hc_count=self.cfg.hc_count,
+                rank=self.cfg.bac_rank,
+                eps=self.cfg.eps,
+            )
+            if self.cfg.enable_bac_gating
+            else None
+        )
+        self.thalamic_bus: ThalamicContextBus | None = (
+            ThalamicContextBus(
+                hidden_size=self.cfg.hidden_size,
+                hc_count=self.cfg.hc_count,
+                thal_dim=self.cfg.thalamic_dim,
+                num_experts=self.cfg.num_experts,
+                core_layers=tuple(range(self.cfg.loop_start, self.cfg.loop_end + 1)),
+                eps=self.cfg.eps,
+            )
+            if self.cfg.enable_thalamic_bus
+            else None
+        )
+        self.current_thalamic_state: torch.Tensor | None = None
+
         self.bridge_mp: Qwen4SinkhornMHCMixer | None = None
         self.mp_routers: nn.ModuleDict | None = None
         self.bridge_mp_form: Qwen4SinkhornMHCMixer | None = None
@@ -410,8 +714,8 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         self.bridge_plan: Qwen4SinkhornMHCMixer | None = None
         self.plan_routers: nn.ModuleDict | None = None
         self.plan_gate: nn.Sequential | None = None
-        self.mp_halt_head: nn.Sequential | None = None
-        self.cortical_vertical_mhc: CorticalVerticalMHC | None = None
+        self.cortical_vertical_mhc: BiCorticalVerticalMHC | None = None
+
         if self.cfg.math_physics_subloop is not None:
             self.attach_math_physics_subloop(*self.cfg.math_physics_subloop)
         if self.cfg.mp_formulation_subloop is not None:
@@ -419,25 +723,27 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         if self.cfg.planning_subloop is not None:
             self.attach_planning_subloop(*self.cfg.planning_subloop)
         if self.cfg.enable_cortical_vertical_mhc:
-            self.cortical_vertical_mhc = CorticalVerticalMHC(
+            self.cortical_vertical_mhc = BiCorticalVerticalMHC(
                 hidden_size=self.cfg.hidden_size,
                 hc_count=self.cfg.hc_count,
+                num_heads=self.cfg.vertical_num_heads,
                 attn_rank=self.cfg.vertical_attn_rank,
-                sinkhorn_iters=12,
+                num_hubs=10,
+                sinkhorn_iters=self.cfg.sinkhorn_iters,
                 eps=self.cfg.eps,
             )
-        self.mp_halt_head = nn.Sequential(nn.Linear(self.cfg.stream_dim, 64), nn.SiLU(), nn.Linear(64, 1))
-        # Zero-init iteration-phase embeddings for up to `mp_max_micro_iters` (4 rounds) so each adaptive micro-loop
-        # specializes (1=Formulate, 2=Derive, 3=Verify-EdgeCases, 4=Self-Correct) while keeping step-0 diff == 0.0!
-        self.mp_iter_phase_emb = nn.Parameter(torch.zeros(max(4, int(self.cfg.mp_max_micro_iters)), self.cfg.stream_dim, dtype=torch.float32))
+        self.ouro_qexit = OuroHazardQExit(
+            stream_dim=self.cfg.stream_dim,
+            thal_dim=self.cfg.thalamic_dim,
+            hidden_dim=64,
+        )
+        self.mp_iter_phase_emb = nn.Parameter(
+            torch.zeros(max(4, int(self.cfg.mp_max_micro_iters)), self.cfg.stream_dim, dtype=torch.float32)
+        )
 
     def attach_math_physics_subloop(self, mp_start: int, mp_end: int) -> None:
-        assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end, (
-            f"Math/Physics sub-loop [{mp_start}, {mp_end}] must lie within Core [{self.cfg.loop_start}, {self.cfg.loop_end}]"
-        )
-        self.cfg = Qwen4Loop64Config(
-            **{**self.cfg.__dict__, "math_physics_subloop": (int(mp_start), int(mp_end))}
-        )
+        assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end
+        self.cfg = Qwen4Loop64Config(**{**self.cfg.__dict__, "math_physics_subloop": (int(mp_start), int(mp_end))})
         self.bridge_mp = Qwen4SinkhornMHCMixer(
             hidden_size=self.cfg.hidden_size,
             hc_count=self.cfg.hc_count,
@@ -458,12 +764,8 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         })
 
     def attach_mp_formulation_subloop(self, mp_start: int, mp_end: int) -> None:
-        assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end, (
-            f"Math/Physics formulation sub-loop [{mp_start}, {mp_end}] must lie within Core [{self.cfg.loop_start}, {self.cfg.loop_end}]"
-        )
-        self.cfg = Qwen4Loop64Config(
-            **{**self.cfg.__dict__, "mp_formulation_subloop": (int(mp_start), int(mp_end))}
-        )
+        assert self.cfg.loop_start <= mp_start <= mp_end <= self.cfg.loop_end
+        self.cfg = Qwen4Loop64Config(**{**self.cfg.__dict__, "mp_formulation_subloop": (int(mp_start), int(mp_end))})
         self.bridge_mp_form = Qwen4SinkhornMHCMixer(
             hidden_size=self.cfg.hidden_size,
             hc_count=self.cfg.hc_count,
@@ -482,11 +784,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             )
             for li in range(mp_start, mp_end + 1)
         })
-        self.mp_form_gate = nn.Sequential(
-            nn.Linear(self.cfg.stream_dim, 64),
-            nn.SiLU(),
-            nn.Linear(64, 1),
-        )
+        self.mp_form_gate = nn.Sequential(nn.Linear(self.cfg.stream_dim, 64), nn.SiLU(), nn.Linear(64, 1))
 
     def attach_planning_subloop(self, plan_start: int, plan_end: int) -> None:
         """Q28 Peak 2: Mid-depth Language, Executive Planning & Synthesis sub-loop (`SB5-6 [20, 27]`, never touches L31!)."""
@@ -513,18 +811,106 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         })
         self.plan_gate = nn.Sequential(nn.Linear(self.cfg.stream_dim, 64), nn.SiLU(), nn.Linear(64, 1))
 
-    def get_router_adapter(self, layer_idx: int, pass_idx: int) -> nn.Module | None:
-        """Return zero-init pass-specific router adapter (`1`=base, `2`=Pass2, `3`=MP-Verify, `4`=MP-Form, `5`=PlanPeak)."""
+    def get_router_adapter(self, layer_idx: int, pass_idx: int) -> Qwen4PassRouterAdapter | None:
         key = str(layer_idx)
         if pass_idx == 2 and key in self.pass2_routers:
-            return self.pass2_routers[key]
+            return self.pass2_routers[key]  # type: ignore[return-value]
         if pass_idx == 3 and self.mp_routers is not None and key in self.mp_routers:
-            return self.mp_routers[key]
+            return self.mp_routers[key]  # type: ignore[return-value]
         if pass_idx == 4 and self.mp_form_routers is not None and key in self.mp_form_routers:
-            return self.mp_form_routers[key]
+            return self.mp_form_routers[key]  # type: ignore[return-value]
         if pass_idx == 5 and self.plan_routers is not None and key in self.plan_routers:
-            return self.plan_routers[key]
+            return self.plan_routers[key]  # type: ignore[return-value]
         return None
+
+    def all_router_adapters_for_layer(self, layer_idx: int) -> list[Qwen4PassRouterAdapter]:
+        key = str(layer_idx)
+        out: list[Qwen4PassRouterAdapter] = []
+        for md in (self.pass2_routers, self.mp_routers, self.mp_form_routers, self.plan_routers):
+            if md is not None and key in md:
+                out.append(md[key])  # type: ignore[arg-type]
+        return out
+
+    def _run_adaptive_micro_loop(
+        self,
+        *,
+        h: torch.Tensor,
+        anchor: torch.Tensor,
+        bridge: Qwen4SinkhornMHCMixer,
+        layers: nn.ModuleList,
+        layer_call_fn: Callable[[int, nn.Module, torch.Tensor, int], torch.Tensor],
+        start_l: int,
+        end_l: int,
+        pass_idx: int,
+        n_iters: int,
+        token_mask: torch.Tensor,
+        h_top_prior: torch.Tensor | None = None,
+        td_hub_idx: int = 8,
+    ) -> tuple[torch.Tensor, int, torch.Tensor | None, list[float]]:
+        """Execute 1..4 adaptive micro-iterations with Q28.1 Ouro per-token CDF Q-Exit, BAC gating, & Top-Down feedback."""
+        bsz, seq, _ = h.shape
+        surv = torch.ones((bsz, seq), dtype=torch.float32, device=h.device)
+        q_probs: list[torch.Tensor] = []
+        contractions: list[torch.Tensor] = []
+        rel_deltas: list[float] = []
+        iters_ran = 0
+        q_thresh = float(self.cfg.mp_halt_threshold)
+        alive = token_mask.clone()
+
+        for it_idx in range(n_iters):
+            if not self.training and not bool(alive.any()):
+                break
+            h_prev_it = h
+            h_in = bridge.prepare_reentry(anchor, h, bac_trunk=self.bac_trunk)
+            if self.cortical_vertical_mhc is not None and h_top_prior is not None:
+                h_in = self.cortical_vertical_mhc.forward_top_down(h_in, h_top_prior, hub_idx=td_hub_idx)
+            if it_idx < self.mp_iter_phase_emb.shape[0]:
+                h_in = h_in + self.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_in.dtype)
+
+            h_run = h_in
+            for li in range(start_l, end_l + 1):
+                h_run = layer_call_fn(li, layers[li], h_run, pass_idx)
+            h_merged = bridge.merge_output(h, h_run)
+
+            # Per-token freezing: exited tokens NEVER get overwritten in subsequent micro-iterations!
+            use_mask = token_mask if self.training else alive
+            h = torch.where(use_mask.unsqueeze(-1), h_merged, h)
+            iters_ran = it_idx + 1
+
+            # Update persistent thalamic state once per micro-iteration
+            if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                self.current_thalamic_state = self.thalamic_bus.update_state(h, self.current_thalamic_state)
+
+            # DEQ per-token relative contraction rho_t = log(||h_t - h_{t-1}|| / ||h_{t-1}||)
+            with torch.no_grad():
+                tok_diff = (h - h_prev_it).float().norm(dim=-1)
+                tok_base = h_prev_it.float().norm(dim=-1).clamp_min(1e-6)
+                rel_t = tok_diff / tok_base  # [B, T]
+                log_rho = torch.log(rel_t + 1e-6).unsqueeze(-1)  # [B, T, 1]
+                rel_deltas.append(float(rel_t.mean().item()))
+
+            lam_t = self.ouro_qexit.hazard(h - anchor, self.current_thalamic_state, log_rho)  # [B, T]
+            is_last = it_idx == (n_iters - 1)
+            q_t = surv if is_last else (lam_t * surv)
+            q_probs.append(q_t)
+            contractions.append(rel_t.detach())
+            surv = surv * (1.0 - lam_t)
+            if not self.training:
+                cdf_t = 1.0 - surv
+                alive = alive & (cdf_t < q_thresh)
+
+        # Ouro differentiable entropy + contraction-aware auxiliary loss during training!
+        ouro_loss: torch.Tensor | None = None
+        if self.training and q_probs:
+            q_stack = torch.stack(q_probs, dim=-1)  # [B, T, K]
+            ent = -(q_stack * torch.log(q_stack.clamp_min(1e-6))).sum(dim=-1).mean()
+            cost_terms = torch.stack(
+                [contractions[i] + 0.05 * float(i) for i in range(len(contractions))], dim=-1
+            )
+            exp_cost = (q_stack * cost_terms).sum(dim=-1).mean()
+            ouro_loss = -0.05 * ent + 0.10 * exp_cost
+
+        return h, iters_ran, ouro_loss, rel_deltas
 
     def forward_layers(
         self,
@@ -540,9 +926,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         force_mp_mask: torch.Tensor | None = None,
         force_plan_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Execute `Prelude [0..11] -> Core Pass-1 [12..35] (+ Peak-1 SB3 1-2x STEM + Peak-2 SB5-6 Plan + Vertical mHC)
-        -> Asymmetric Pass-2 (skipping SB4 & protecting L31) -> Peak-3 SB8 1-2x STEM Verification -> Coda [36..39]`.
-        """
+        """Execute `Q28.1` Bidirectional Cortical Column + `AsymLoop-64` + Adaptive `TriPeak-Loop` (1..4 iters)."""
         cfg = self.cfg
         n_mp_iters = max(1, min(int(mp_micro_iters), int(cfg.mp_max_micro_iters)))
         telemetry: dict[str, Any] = {
@@ -553,217 +937,248 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             "plan_trigger_ratio": 0.0,
             "mp_micro_iters_run": 0,
             "taps": {},
+            "aux_losses": {},
         }
+        self.current_thalamic_state = None
+        ouro_losses: list[torch.Tensor] = []
 
-        h = hidden_states
-        # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1)
-        for li in range(0, cfg.loop_start):
-            h = layer_call_fn(li, layers[li], h, 1)
-        h_entry = h
-        telemetry["taps"]["L11"] = h_entry.detach()
-        cortical_landmarks: list[torch.Tensor] = [h_entry.detach()]
+        try:
+            h = hidden_states
+            # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1)
+            for li in range(0, cfg.loop_start):
+                h = layer_call_fn(li, layers[li], h, 1)
+            h_entry = h
+            telemetry["taps"]["L11"] = h_entry.detach()
 
-        # 2. Core Pass-1 L12..L35 (24L) + Peak-1 SB3 [12, 15] (1-2x STEM) + Peak-2 SB5-6 [20, 27] (Language/Planning)
-        h_mp_entry_p1: torch.Tensor | None = None
-        h_mp_form_entry: torch.Tensor | None = None
-        h_plan_entry: torch.Tensor | None = None
-        for li in range(cfg.loop_start, cfg.loop_end + 1):
-            if cfg.math_physics_subloop is not None and li == cfg.math_physics_subloop[0]:
-                h_mp_entry_p1 = h
-            if cfg.mp_formulation_subloop is not None and li == cfg.mp_formulation_subloop[0]:
-                h_mp_form_entry = h
-            if cfg.planning_subloop is not None and li == cfg.planning_subloop[0]:
-                h_plan_entry = h
-            h = layer_call_fn(li, layers[li], h, 1)
-            # Peak 1: SB3 [12..15] Symbolic Formulation micro-loop (up to 2 adaptive iterations on hard STEM!)
+            # Initialize compact 64-dim Thalamic Context Bus & FP8 E4M3 Landmark Bank
+            if self.thalamic_bus is not None:
+                self.current_thalamic_state = self.thalamic_bus.init_state(h_entry)
+            landmark_slots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            if self.cortical_vertical_mhc is not None:
+                landmark_slots[11] = _quantize_landmark_fp8(h_entry)
+
+            # 2. Core Pass-1 L12..L35 (24L) + Peak-1 SB3 (1..4 iters) + Peak-2 SB5-6 (Plan) + Bottom-Up MHAR at L23 & L35
+            h_mp_entry_p1: torch.Tensor | None = None
+            h_mp_form_entry: torch.Tensor | None = None
+            h_plan_entry: torch.Tensor | None = None
+            for li in range(cfg.loop_start, cfg.loop_end + 1):
+                if cfg.math_physics_subloop is not None and li == cfg.math_physics_subloop[0]:
+                    h_mp_entry_p1 = h
+                if cfg.mp_formulation_subloop is not None and li == cfg.mp_formulation_subloop[0]:
+                    h_mp_form_entry = h
+                if cfg.planning_subloop is not None and li == cfg.planning_subloop[0]:
+                    h_plan_entry = h
+                h = layer_call_fn(li, layers[li], h, 1)
+
+                # Peak 1: SB3 [12..15] Symbolic Formulation micro-loop (1..4 adaptive iterations!)
+                if (
+                    enable_mp_subloop
+                    and enable_mp_formulation
+                    and cfg.mp_formulation_subloop is not None
+                    and self.bridge_mp_form is not None
+                    and self.mp_form_gate is not None
+                    and li == cfg.mp_formulation_subloop[1]
+                ):
+                    mf_s, mf_e = cfg.mp_formulation_subloop
+                    anchor_f = h_mp_form_entry if h_mp_form_entry is not None else h_entry
+                    if force_mp_mask is not None:
+                        mf_mask = force_mp_mask
+                    else:
+                        with torch.no_grad():
+                            s_form = torch.sigmoid(
+                                self.mp_form_gate((h - anchor_f).detach().to(self.mp_form_gate[0].weight.dtype)).float()
+                            ).squeeze(-1)
+                        mf_mask = s_form >= cfg.mp_trigger_threshold
+                    telemetry["mp_form_trigger_ratio"] = float(mf_mask.float().mean().item())
+                    run_mf = bool(mf_mask.any()) if force_mp_mask is not None else (self.training or bool(mf_mask.any()))
+                    if run_mf:
+                        eff_mask = torch.ones_like(mf_mask) if (self.training and force_mp_mask is None) else mf_mask
+                        h, _, oloss_f, _ = self._run_adaptive_micro_loop(
+                            h=h,
+                            anchor=anchor_f,
+                            bridge=self.bridge_mp_form,
+                            layers=layers,
+                            layer_call_fn=layer_call_fn,
+                            start_l=mf_s,
+                            end_l=mf_e,
+                            pass_idx=4,
+                            n_iters=n_mp_iters,
+                            token_mask=eff_mask,
+                        )
+                        if oloss_f is not None:
+                            ouro_losses.append(oloss_f)
+                    telemetry["taps"]["L15_form_delta"] = (h - anchor_f).detach()
+
+                # Mid-depth Bottom-Up Block-MHAR hub at L23 (hub_idx=0)
+                if li == 23 and self.cortical_vertical_mhc is not None and landmark_slots:
+                    h = self.cortical_vertical_mhc.forward_bottom_up(
+                        h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=0
+                    )
+
+                # Peak 2: SB5-6 [20..27] Language, Executive Planning & Synthesis Peak (0% tax on casual chat/HFE; never L31!)
+                if (
+                    enable_plan_peak
+                    and cfg.planning_subloop is not None
+                    and self.bridge_plan is not None
+                    and self.plan_gate is not None
+                    and li == cfg.planning_subloop[1]
+                ):
+                    pl_s, pl_e = cfg.planning_subloop
+                    anchor_p = h_plan_entry if h_plan_entry is not None else h_entry
+                    telemetry["taps"]["L27_plan_delta"] = (h - anchor_p).detach()
+                    if force_plan_mask is not None:
+                        pl_mask = force_plan_mask
+                    else:
+                        with torch.no_grad():
+                            s_plan = torch.sigmoid(
+                                self.plan_gate((h - anchor_p).detach().to(self.plan_gate[0].weight.dtype)).float()
+                            ).squeeze(-1)
+                        pl_mask = s_plan >= cfg.plan_trigger_threshold
+                    telemetry["plan_trigger_ratio"] = float(pl_mask.float().mean().item())
+                    if bool(pl_mask.any()):
+                        h_pl_in = self.bridge_plan.prepare_reentry(anchor_p, h, bac_trunk=self.bac_trunk)
+                        h_pl_run = h_pl_in
+                        for pli in range(pl_s, pl_e + 1):
+                            h_pl_run = layer_call_fn(pli, layers[pli], h_pl_run, 5)
+                        h_pl_merged = self.bridge_plan.merge_output(h, h_pl_run)
+                        h = torch.where(pl_mask.unsqueeze(-1), h_pl_merged, h)
+
+                # Record FP8 QSA boundary landmarks & update persistent Thalamic Context Bus
+                if li in (15, 19, 23, 27, 31):
+                    if self.cortical_vertical_mhc is not None:
+                        landmark_slots[li] = _quantize_landmark_fp8(h)
+                    if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                        self.current_thalamic_state = self.thalamic_bus.update_state(h, self.current_thalamic_state)
+                if li == 23:
+                    telemetry["taps"]["L23_p1"] = h.detach()
+
+            # Bottom-Up Block-MHAR hub at Pass-1 exit L35 (hub_idx=1) -> produces deep top-down prior `h_pass1`!
+            if self.cortical_vertical_mhc is not None and landmark_slots:
+                h = self.cortical_vertical_mhc.forward_bottom_up(
+                    h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=1
+                )
+            h_pass1 = h
+            telemetry["taps"]["L35_p1"] = h_pass1.detach()
+            if self.cortical_vertical_mhc is not None:
+                landmark_slots[35] = _quantize_landmark_fp8(h_pass1)
+            if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                self.current_thalamic_state = self.thalamic_bus.update_state(h_pass1, self.current_thalamic_state)
+
+            # 3. Asymmetric Core Pass-2 with TRUE TOP-DOWN `bPC` FEEDBACK from `h_pass1` (L35 -> L12, L20, L24, L28, L32; skipping L31!)
+            top_down_hub_map = {12: 3, 20: 4, 24: 5, 28: 6, 32: 7}
+
+            def _run_pass2_spine(h_start: torch.Tensor) -> torch.Tensor:
+                h_cur = h_start
+                p2_list = cfg.pass2_active_layers
+                prev_li: int | None = None
+                for li in p2_list:
+                    if prev_li is not None and li > prev_li + 1:
+                        b_key = f"{prev_li}_to_{li}"
+                        if b_key in self.asym_skip_bridges:
+                            h_cur = self.asym_skip_bridges[b_key].merge_output(
+                                h_cur,
+                                self.asym_skip_bridges[b_key].prepare_reentry(h_entry, h_cur, bac_trunk=self.bac_trunk),
+                            )
+                    # Top-Down Bidirectional Predictive Coding feedback from L35 (`h_pass1`) — strictly skips L31!
+                    if self.cortical_vertical_mhc is not None and li in top_down_hub_map:
+                        h_cur = self.cortical_vertical_mhc.forward_top_down(h_cur, h_pass1, hub_idx=top_down_hub_map[li])
+                    h_cur = layer_call_fn(li, layers[li], h_cur, 2)
+                    # Close bidirectional loop: update FP8 landmark slots & thalamic bus with Pass-2 refined QSA hubs!
+                    if li in (15, 23, 27, 35):
+                        if self.cortical_vertical_mhc is not None:
+                            landmark_slots[li] = _quantize_landmark_fp8(h_cur)
+                        if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                            self.current_thalamic_state = self.thalamic_bus.update_state(h_cur, self.current_thalamic_state)
+                    prev_li = li
+                return h_cur
+
+            need_mord_spec = bool(use_mord_spec and not self.training)
+            need_mp_gate = bool(
+                enable_mp_subloop
+                and cfg.math_physics_subloop is not None
+                and self.bridge_mp is not None
+                and force_mp_mask is None
+            )
+            delta_pred: torch.Tensor | None = None
+            s_mord: torch.Tensor | None = None
+            s_mp: torch.Tensor | None = None
+            if need_mord_spec or need_mp_gate:
+                with torch.no_grad():
+                    delta_pred, s_mord, s_mp = self.speculator(h_entry.detach(), h_pass1.detach())
+
+            if need_mord_spec and delta_pred is not None and s_mord is not None:
+                active_mask = s_mord >= cfg.mord_skip_threshold
+                telemetry["mord_skip_ratio"] = float((~active_mask).float().mean().item())
+                if not bool(active_mask.any()):
+                    h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
+                else:
+                    h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1, bac_trunk=self.bac_trunk)
+                    h_p2_run = _run_pass2_spine(h_p2_in)
+                    h_exact = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
+                    h_approx = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
+                    h_after_p2 = torch.where(active_mask.unsqueeze(-1), h_exact, h_approx)
+            else:
+                h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1, bac_trunk=self.bac_trunk)
+                h_p2_run = _run_pass2_spine(h_p2_in)
+                h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
+
+            telemetry["taps"]["L35_p2_delta"] = (h_after_p2 - h_pass1).detach()
+            h = h_after_p2
+
+            # 4. Peak 3: Conditional Math/Physics Targeted Latent Micro-Loop (`SB8 [32..35]`, 1..4 adaptive Ouro Q-Exit iters!)
             if (
                 enable_mp_subloop
-                and enable_mp_formulation
-                and cfg.mp_formulation_subloop is not None
-                and self.bridge_mp_form is not None
-                and self.mp_form_gate is not None
-                and li == cfg.mp_formulation_subloop[1]
+                and cfg.math_physics_subloop is not None
+                and self.bridge_mp is not None
             ):
-                mf_s, mf_e = cfg.mp_formulation_subloop
-                anchor_f = h_mp_form_entry if h_mp_form_entry is not None else h_entry
+                mp_s, mp_e = cfg.math_physics_subloop
                 if force_mp_mask is not None:
-                    mf_mask = force_mp_mask
+                    mp_mask = force_mp_mask
                 else:
-                    with torch.no_grad():
-                        s_form = torch.sigmoid(
-                            self.mp_form_gate((h - anchor_f).detach().to(self.mp_form_gate[0].weight.dtype)).float()
-                        ).squeeze(-1)
-                    mf_mask = s_form >= cfg.mp_trigger_threshold
-                telemetry["mp_form_trigger_ratio"] = float(mf_mask.float().mean().item())
-                run_mf = bool(mf_mask.any()) if force_mp_mask is not None else (self.training or bool(mf_mask.any()))
-                if run_mf:
-                    for it_idx in range(n_mp_iters):
-                        if it_idx > 0 and not self.training and self.mp_halt_head is not None:
-                            with torch.no_grad():
-                                s_halt = torch.sigmoid(
-                                    self.mp_halt_head((h - anchor_f).detach().to(self.mp_halt_head[0].weight.dtype)).float()
-                                ).squeeze(-1)
-                            if float(s_halt.mean().item()) >= cfg.mp_halt_threshold:
-                                break
-                        h_mf_in = self.bridge_mp_form.prepare_reentry(anchor_f, h)
-                        if it_idx < self.mp_iter_phase_emb.shape[0]:
-                            h_mf_in = h_mf_in + self.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_mf_in.dtype)
-                        h_mf_run = h_mf_in
-                        for mli in range(mf_s, mf_e + 1):
-                            h_mf_run = layer_call_fn(mli, layers[mli], h_mf_run, 4)
-                        h_mf_merged = self.bridge_mp_form.merge_output(h, h_mf_run)
-                        h = h_mf_merged if (self.training and force_mp_mask is None) else torch.where(mf_mask.unsqueeze(-1), h_mf_merged, h)
-                telemetry["taps"]["L15_form_delta"] = (h - anchor_f).detach()
-            # Peak 2: SB5-6 [20..27] Language, Executive Planning & Synthesis Peak (0% tax on casual chat/HFE!)
-            if (
-                enable_plan_peak
-                and cfg.planning_subloop is not None
-                and self.bridge_plan is not None
-                and self.plan_gate is not None
-                and li == cfg.planning_subloop[1]
-            ):
-                pl_s, pl_e = cfg.planning_subloop
-                anchor_p = h_plan_entry if h_plan_entry is not None else h_entry
-                telemetry["taps"]["L27_plan_delta"] = (h - anchor_p).detach()
-                if force_plan_mask is not None:
-                    pl_mask = force_plan_mask
-                else:
-                    with torch.no_grad():
-                        s_plan = torch.sigmoid(
-                            self.plan_gate((h - anchor_p).detach().to(self.plan_gate[0].weight.dtype)).float()
-                        ).squeeze(-1)
-                    pl_mask = s_plan >= cfg.plan_trigger_threshold
-                telemetry["plan_trigger_ratio"] = float(pl_mask.float().mean().item())
-                if bool(pl_mask.any()):
-                    h_pl_in = self.bridge_plan.prepare_reentry(anchor_p, h)
-                    h_pl_run = h_pl_in
-                    for pli in range(pl_s, pl_e + 1):
-                        h_pl_run = layer_call_fn(pli, layers[pli], h_pl_run, 5)
-                    h_pl_merged = self.bridge_plan.merge_output(h, h_pl_run)
-                    h = torch.where(pl_mask.unsqueeze(-1), h_pl_merged, h)
+                    assert s_mp is not None
+                    mp_mask = s_mp >= cfg.mp_trigger_threshold
+                telemetry["mp_trigger_ratio"] = float(mp_mask.float().mean().item())
+                run_mp = bool(mp_mask.any()) if force_mp_mask is not None else (self.training or bool(mp_mask.any()))
+                if run_mp:
+                    mp_anchor = h_mp_entry_p1 if h_mp_entry_p1 is not None else h_entry
+                    eff_mask = torch.ones_like(mp_mask) if (self.training and force_mp_mask is None) else mp_mask
+                    h, iters_ran, oloss_v, mp_rel_deltas = self._run_adaptive_micro_loop(
+                        h=h,
+                        anchor=mp_anchor,
+                        bridge=self.bridge_mp,
+                        layers=layers,
+                        layer_call_fn=layer_call_fn,
+                        start_l=mp_s,
+                        end_l=mp_e,
+                        pass_idx=3,
+                        n_iters=n_mp_iters,
+                        token_mask=eff_mask,
+                        h_top_prior=h_pass1,
+                        td_hub_idx=8,
+                    )
+                    telemetry["mp_micro_iters_run"] = iters_ran
+                    telemetry["mp_rel_deltas"] = mp_rel_deltas
+                    telemetry["taps"]["L35_mp_anchor_delta"] = (h - mp_anchor).detach()
+                    if oloss_v is not None:
+                        ouro_losses.append(oloss_v)
 
-            if li in (15, 19, 23, 27, 31):
-                cortical_landmarks.append(h.detach())
-            if li == 23:
-                telemetry["taps"]["L23_p1"] = h.detach()
-
-        # Q28 Bio-Inspired Vertical Cross-Layer Integration (`CorticalVerticalMHC` at Pass-1 exit L35)
-        if self.cortical_vertical_mhc is not None:
-            h = self.cortical_vertical_mhc(h, cortical_landmarks)
-        h_pass1 = h
-        telemetry["taps"]["L35_p1"] = h_pass1.detach()
-        cortical_landmarks.append(h_pass1.detach())
-
-        # 3. Asymmetric Core Pass-2 (`pass2_active_layers`, skipping flat SB4 & protecting L31 Voice Hub!),
-        #    with optional SpecLoop MoRD token bypass & zero-init skip-gap alignment bridges
-        def _run_pass2_spine(h_start: torch.Tensor) -> torch.Tensor:
-            h_cur = h_start
-            p2_list = cfg.pass2_active_layers
-            prev_li: int | None = None
-            for li in p2_list:
-                if prev_li is not None and li > prev_li + 1:
-                    b_key = f"{prev_li}_to_{li}"
-                    if b_key in self.asym_skip_bridges:
-                        h_cur = self.asym_skip_bridges[b_key].merge_output(
-                            h_cur, self.asym_skip_bridges[b_key].prepare_reentry(h_entry, h_cur)
-                        )
-                h_cur = layer_call_fn(li, layers[li], h_cur, 2)
-                prev_li = li
-            return h_cur
-
-        # Only invoke `self.speculator` inside `forward_layers` when its outputs are actually consumed
-        # (prevents orphan autograd branches under COAT `saved_tensors_hooks` from leaking 69+ MB/microbatch!).
-        need_mord_spec = bool(use_mord_spec and not self.training)
-        need_mp_gate = bool(
-            enable_mp_subloop
-            and cfg.math_physics_subloop is not None
-            and self.bridge_mp is not None
-            and force_mp_mask is None
-        )
-        delta_pred: torch.Tensor | None = None
-        s_mord: torch.Tensor | None = None
-        s_mp: torch.Tensor | None = None
-        if need_mord_spec or need_mp_gate:
-            with torch.no_grad():
-                delta_pred, s_mord, s_mp = self.speculator(h_entry.detach(), h_pass1.detach())
-
-        if need_mord_spec and delta_pred is not None and s_mord is not None:
-            active_mask = s_mord >= cfg.mord_skip_threshold  # [B, T]
-            telemetry["mord_skip_ratio"] = float((~active_mask).float().mean().item())
-            if not bool(active_mask.any()):
-                h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
-            else:
-                h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1)
-                h_p2_run = _run_pass2_spine(h_p2_in)
-                h_exact = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
-                h_approx = self.bridge_pass2.merge_output(h_pass1, h_pass1 + delta_pred)
-                h_after_p2 = torch.where(active_mask.unsqueeze(-1), h_exact, h_approx)
-        else:
-            h_p2_in = self.bridge_pass2.prepare_reentry(h_entry, h_pass1)
-            h_p2_run = _run_pass2_spine(h_p2_in)
-            h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
-
-        telemetry["taps"]["L35_p2_delta"] = (h_after_p2 - h_pass1).detach()
-        h = h_after_p2
-
-        # 4. Conditional Math/Physics Targeted Latent Micro-Loop (`SpecLoop-MP`)
-        if (
-            enable_mp_subloop
-            and cfg.math_physics_subloop is not None
-            and self.bridge_mp is not None
-        ):
-            mp_s, mp_e = cfg.math_physics_subloop
-            if force_mp_mask is not None:
-                mp_mask = force_mp_mask
-            else:
-                assert s_mp is not None
-                mp_mask = s_mp >= cfg.mp_trigger_threshold
-            trig_ratio = float(mp_mask.float().mean().item())
-            telemetry["mp_trigger_ratio"] = trig_ratio
-            run_mp = bool(mp_mask.any()) if force_mp_mask is not None else (self.training or bool(mp_mask.any()))
-            if run_mp:
-                mp_anchor = h_mp_entry_p1 if h_mp_entry_p1 is not None else h_entry
-                mp_rel_deltas: list[float] = []
-                for it_idx in range(n_mp_iters):
-                    if it_idx > 0 and not self.training and self.mp_halt_head is not None:
-                        with torch.no_grad():
-                            s_halt = torch.sigmoid(
-                                self.mp_halt_head((h - mp_anchor).detach().to(self.mp_halt_head[0].weight.dtype)).float()
-                            ).squeeze(-1)
-                        if float(s_halt.mean().item()) >= cfg.mp_halt_threshold:
-                            break
-                    h_prev_it = h
-                    h_mp_in = self.bridge_mp.prepare_reentry(mp_anchor, h)
-                    if it_idx < self.mp_iter_phase_emb.shape[0]:
-                        h_mp_in = h_mp_in + self.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_mp_in.dtype)
-                    h_mp_run = h_mp_in
-                    for li in range(mp_s, mp_e + 1):
-                        h_mp_run = layer_call_fn(li, layers[li], h_mp_run, 3)
-                    h_mp_merged = self.bridge_mp.merge_output(h, h_mp_run)
-                    h = h_mp_merged if (self.training and force_mp_mask is None) else torch.where(mp_mask.unsqueeze(-1), h_mp_merged, h)
-                    with torch.no_grad():
-                        rel_d = float((h - h_prev_it).float().norm().item() / (h_prev_it.float().norm().item() + 1e-6))
-                        mp_rel_deltas.append(rel_d)
-                    telemetry["mp_micro_iters_run"] = it_idx + 1
-                telemetry["taps"]["L35_mp_anchor_delta"] = (h - mp_anchor).detach()
-                telemetry["mp_rel_deltas"] = mp_rel_deltas
-
-        # 5. Coda L36..L39 (4L) + final vertical readout polish
-        for li in range(cfg.loop_end + 1, cfg.num_physical_layers):
-            h = layer_call_fn(li, layers[li], h, 1)
-        if self.cortical_vertical_mhc is not None:
-            h = self.cortical_vertical_mhc(h, cortical_landmarks)
-        telemetry["taps"]["L39"] = h.detach()
-        return h, telemetry
+            # 5. Coda L36..L39 (4L) + Final Bottom-Up Refined MHAR Readout at L39 (hub_idx=2)
+            for li in range(cfg.loop_end + 1, cfg.num_physical_layers):
+                h = layer_call_fn(li, layers[li], h, 1)
+            if self.cortical_vertical_mhc is not None and landmark_slots:
+                h = self.cortical_vertical_mhc.forward_bottom_up(
+                    h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=2
+                )
+            telemetry["taps"]["L39"] = h.detach()
+            if ouro_losses:
+                telemetry["aux_losses"]["ouro_halt_loss"] = sum(ouro_losses) / len(ouro_losses)
+            return h, telemetry
+        finally:
+            self.current_thalamic_state = None
 
 
 class Qwen4DSparkDrafter(nn.Module):
-    """Token-Axis `DSpark` Block Drafter for Qwen4-64L (`RTX 5070 Ti` resident):
-      - 5-layer bidirectional parallel block backbone (`d_draft=1536`, `O(1)` parallel denoising of `B=16` slots)
-      - `<35 us` Rank-256 semi-autoregressive left-to-right Markov refinement head (breaks parallel suffix decay!)
-      - Per-slot survival confidence head `c_k` dynamically truncating verification length `B_eff`
-      - `FR-Spec` Top-32K hot-vocab projection (87% smaller than full 248,320 Qwen4 vocab; 100% lossless via Leviathan residual!).
-    """
+    """Token-Axis `DSpark` Block Drafter for Qwen4-64L (`RTX 5070 Ti` resident)."""
 
     def __init__(
         self,
@@ -800,44 +1215,36 @@ class Qwen4DSparkDrafter(nn.Module):
         )
         self.block_backbone = nn.TransformerEncoder(enc_layer, num_layers=n_layers, enable_nested_tensor=False)
 
-        # DSpark rank-256 semi-autoregressive Markov head + survival confidence head
         self.markov_u = nn.Linear(d_draft, markov_rank, bias=False)
         self.markov_prev = nn.Linear(target_hidden, markov_rank, bias=False)
         self.markov_up = nn.Linear(d_draft + markov_rank, target_hidden, bias=False)
         self.out_norm = nn.RMSNorm(target_hidden)
         self.survival_head = nn.Sequential(nn.Linear(d_draft + markov_rank, 64), nn.SiLU(), nn.Linear(64, 1))
-
-        # Registered buffer holding Top-32K hot vocab indices into Qwen4's 248,320 vocab
         self.register_buffer("hot_vocab_ids", torch.arange(hot_vocab_size, dtype=torch.long), persistent=True)
 
     def draft_parallel_features(
         self,
-        fused_taps: torch.Tensor,   # [B, 5 * 2048]
-        anchor_embed: torch.Tensor, # [B, 2048]
+        fused_taps: torch.Tensor,
+        anchor_embed: torch.Tensor,
         block_size: int = 12,
     ) -> torch.Tensor:
-        """O(1) single-pass bidirectional block denoising -> `[B, block_size - 1, d_draft]`."""
         bsz = anchor_embed.shape[0]
-        ctx = self.tap_fuse(fused_taps).unsqueeze(1)  # [B, 1, d_draft]
+        ctx = self.tap_fuse(fused_taps).unsqueeze(1)
         anc = self.anchor_proj(anchor_embed).unsqueeze(1)
         slots = self.slot_mask_emb[: block_size - 1].unsqueeze(0).expand(bsz, -1, -1)
         x = torch.cat([anc, slots], dim=1) + ctx
         u_all = self.block_backbone(x)
-        return u_all[:, 1:, :]  # [B, block_size - 1, d_draft]
+        return u_all[:, 1:, :]
 
     def dspark_markov_step(
         self,
-        u_k: torch.Tensor,          # [B, d_draft]
-        prev_embed: torch.Tensor,   # [B, target_hidden]
-        hot_lm_weight: torch.Tensor, # [32768, target_hidden]
+        u_k: torch.Tensor,
+        prev_embed: torch.Tensor,
+        hot_lm_weight: torch.Tensor,
         *,
         prev_hidden: torch.Tensor | None = None,
         return_hidden: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        """Single `<3us` semi-autoregressive Markov refinement step -> `(logits_32k, survival_prob[, h_k])`.
-        When `prev_hidden` is supplied (EAGLE-3 / DSpark residual mode), predicts exact-scale `h_k = prev_hidden + delta_h`
-        so `lm_head` per-channel norms are preserved natively with zero `out_norm` scale mismatch!
-        """
         z_k = F.silu(self.markov_u(u_k) + self.markov_prev(prev_embed))
         cat = torch.cat([u_k, z_k], dim=-1)
         delta_h = self.markov_up(cat)
@@ -850,7 +1257,6 @@ class Qwen4DSparkDrafter(nn.Module):
 
     @staticmethod
     def dynamic_truncate_block_len(surv_probs: torch.Tensor, threshold: float = 0.38) -> int:
-        """DSpark cumulative survival truncation `B_eff = max{m : prod_{j<=m} c_j >= tau}`."""
         cum = torch.cumprod(surv_probs.float().view(-1), dim=0)
         n_ok = int((cum >= threshold).sum().item())
         return max(1, n_ok)

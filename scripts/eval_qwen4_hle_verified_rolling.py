@@ -254,21 +254,54 @@ def _eval_one_item(
     finish_reason = "error"
     err_msg = ""
     usage: dict[str, Any] = {}
+    phase2_s1_used = False
     try:
-        req = urllib.request.Request(
-            f"{api_base.rstrip('/')}/chat/completions",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=420) as resp:
-            obj = json.loads(resp.read().decode("utf-8"))
+        endpoint = f"{api_base.rstrip('/')}/chat/completions"
+
+        def _post(payload: dict[str, Any]) -> dict[str, Any]:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=420) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        obj = _post(body)
         ch = obj["choices"][0]
         finish_reason = str(ch.get("finish_reason") or "")
         msg = ch["message"]
         c_txt = str(msg.get("content") or "")
-        r_txt = str(msg.get("reasoning_content") or "")
-        reply = f"<think>\n{r_txt}\n</think>\n{c_txt}" if (r_txt and "<think>" not in c_txt) else c_txt
+        r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
         usage = obj.get("usage") or {}
+
+        # Zero-hint Phase-2 s1 Budget Forcing whenever thinking consumes max_tokens without emitting content!
+        if (not c_txt.strip()) and r_txt.strip():
+            phase2_s1_used = True
+            digest = r_txt.strip()
+            if len(digest) > 12000:
+                digest = digest[:3000] + "\n... [condensed] ...\n" + digest[-9000:]
+            p2_obj = _post({
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": HLE_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                    {"role": "assistant", "content": f"Draft derivation:\n{digest}"},
+                    {
+                        "role": "user",
+                        "content": "Stop thinking immediately and give ONLY your concise final answer line in the exact format:\nExact Answer: <your final answer>",
+                    },
+                ],
+                "temperature": temperature,
+                "max_tokens": 1024,
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+            p2_c = str(p2_obj["choices"][0]["message"].get("content") or "").strip()
+            if p2_c:
+                c_txt = p2_c
+                finish_reason = "s1_phase2_recovered"
+
+        reply = f"<think>\n{r_txt}\n</think>\n{c_txt}" if (r_txt and "<think>" not in c_txt) else c_txt
     except Exception as exc:
         err_msg = str(exc)[:300]
 
@@ -292,6 +325,7 @@ def _eval_one_item(
         "passed": passed,
         "failure_mode": failure_mode,
         "finish_reason": finish_reason,
+        "phase2_s1_used": phase2_s1_used,
         "extracted": extracted[:200],
         "gold": item["answer"][:200],
         "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
@@ -335,7 +369,7 @@ def main() -> None:
     ap.add_argument("--tag", type=str, default="scaleup_v2_baseline")
     ap.add_argument("--n-verified", type=int, default=64, help="Stratified sample count from lmms-lab/HLE-Verified (0=all)")
     ap.add_argument("--n-rolling", type=int, default=36, help="Stratified sample count from cais/hle-rolling (0=all)")
-    ap.add_argument("--max-tokens", type=int, default=8192, help="Generous reasoning budget per HLE question")
+    ap.add_argument("--max-tokens", type=int, default=12288, help="Generous reasoning budget per HLE question (+ Phase-2 s1 fallback)")
     ap.add_argument("--temperature", type=float, default=0.15)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--seed", type=int, default=41026)

@@ -701,9 +701,12 @@ class Qwen4SurgicalMoEBank(nn.Module):
         self._acc_up_slab: torch.Tensor | None = None
         self._acc_down_slab: torch.Tensor | None = None
         self.expert_optimizer: DDR5ExpertBankOptimizer | None = None
-        # Optional live pass-specific router adapter hook managed by `Qwen4MiddleLoop64Controller`
+        # Optional live pass-specific router adapter & Q28.1 Thalamic Context Bus hooks managed by `Qwen4MiddleLoop64Controller`
         self.active_pass_router_adapter: nn.Module | None = None
-        # Recorded Pass-1 Top-8 expert indices `[N, 8]` for Q27.3 Asymmetric Anti-Redundancy Inhibition in Pass-2/MP!
+        self.active_thalamic_state: torch.Tensor | None = None
+        self.active_thalamic_bus: nn.Module | None = None
+        # Q28.1 Accumulative Spike-Frequency Adaptation (SFA) refractory trace across ALL prior passes in one forward!
+        self.pass_fired_experts: list[torch.Tensor] = []
         self.last_pass1_selected_experts: torch.Tensor | None = None
 
     def register_packed_expert(self, eid: int, packed: PackedNVFP4Expert) -> None:
@@ -1131,26 +1134,67 @@ def wrap_qwen4_router_with_pass_adapter(
             adapter = bank.active_pass_router_adapter
             if adapter is None:
                 if isinstance(out, tuple) and len(out) >= 3:
-                    bank.last_pass1_selected_experts = out[2].detach()
+                    idx0 = out[2].detach()
+                    bank.last_pass1_selected_experts = idx0
+                    bank.pass_fired_experts.append(idx0)
                 return out
             if isinstance(out, torch.Tensor):
                 return out + adapter(hidden_states).to(out.dtype)
             if isinstance(out, tuple) and len(out) >= 3:
-                logits = out[0] + adapter(hidden_states).to(out[0].dtype)
-                # Q27.3 Anti-Redundancy Inhibition: gently suppress Pass-1 experts so Pass-2 recruits NEW specialists!
-                prev_idx = bank.last_pass1_selected_experts
-                if prev_idx is not None and prev_idx.shape[0] == logits.shape[0] and hasattr(adapter, "inhibit_strength"):
-                    beta_inh = adapter.inhibit_strength().to(device=logits.device, dtype=logits.dtype)
-                    inh_mask = torch.zeros_like(logits)
-                    inh_mask.scatter_(1, prev_idx.to(device=logits.device, dtype=torch.long), 1.0)
-                    logits = logits - beta_inh * inh_mask
+                logits = out[0].float() + adapter(hidden_states).float()
+                n_tok = logits.shape[0]
+                # Q28.1 Thalamic Context Bus (`RMoE` router bias + VIP/SST inhibition mod + PV divisive temperature!)
+                delta_inh: torch.Tensor | None = None
+                tau_pv: torch.Tensor | None = None
+                z_thal = bank.active_thalamic_state
+                t_bus = bank.active_thalamic_bus
+                if z_thal is not None and t_bus is not None and hasattr(t_bus, "compute_router_modulation"):
+                    z_flat = z_thal.reshape(-1, z_thal.shape[-1])
+                    if z_flat.shape[0] == n_tok:
+                        d_thal, delta_inh, tau_pv = t_bus.compute_router_modulation(bank.layer_idx, z_flat)
+                        if d_thal is not None:
+                            logits = logits + d_thal
+
+                # Q28.1 Accumulative Decayed Spike-Frequency Adaptation (SFA) across ALL prior passes (`gamma=0.7`)!
+                fired_list = bank.pass_fired_experts if bank.pass_fired_experts else (
+                    [bank.last_pass1_selected_experts] if bank.last_pass1_selected_experts is not None else []
+                )
+                if fired_list and hasattr(adapter, "inhibit_strength"):
+                    sfa_trace = torch.zeros_like(logits)
+                    n_prev = len(fired_list)
+                    for m_i, prev_idx in enumerate(fired_list):
+                        if prev_idx is not None and prev_idx.shape[0] == n_tok:
+                            w_dec = 0.70 ** (n_prev - 1 - m_i)
+                            src_w = torch.full(prev_idx.shape, w_dec, dtype=logits.dtype, device=logits.device)
+                            sfa_trace.scatter_add_(1, prev_idx.to(device=logits.device, dtype=torch.long), src_w)
+                    if delta_inh is not None and hasattr(adapter, "inhibit_raw"):
+                        kappa_inh = F.softplus(adapter.inhibit_raw.to(device=logits.device, dtype=logits.dtype) + delta_inh)
+                    else:
+                        kappa_inh = adapter.inhibit_strength().to(device=logits.device, dtype=logits.dtype)
+                    logits = logits - kappa_inh * sfa_trace
+
+                if tau_pv is not None:
+                    logits = logits / tau_pv.to(device=logits.device, dtype=logits.dtype)
+
                 base_k = int(getattr(self.base_gate, "top_k", 8))
                 top_k = min(base_k, int(getattr(adapter, "pass_top_k", base_k)))
                 probs = F.softmax(logits, dim=-1, dtype=torch.float32)
-                scores, indices = torch.topk(probs, k=top_k, dim=-1)
+
+                # Q28.1 CLSRouterBalance: DeepSeek-V3 lossless separation (add cls_expert_bias to selection score ONLY!)
+                cls_bias = getattr(adapter, "cls_expert_bias", None)
+                if cls_bias is not None:
+                    sel_scores = probs + cls_bias.to(device=probs.device, dtype=probs.dtype).unsqueeze(0)
+                    _, indices = torch.topk(sel_scores, k=top_k, dim=-1)
+                    scores = probs.gather(1, indices)
+                else:
+                    scores, indices = torch.topk(probs, k=top_k, dim=-1)
+
                 if getattr(self.base_gate, "norm_topk_prob", True):
                     scores = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-                return (logits, scores.to(hidden_states.dtype), indices)
+                bank.pass_fired_experts.append(indices.detach())
+                if bank.training and hasattr(adapter, "record_routed_experts"):
+                    adapter.record_routed_experts(indices)
+                return (logits.to(out[0].dtype), scores.to(hidden_states.dtype), indices)
             return out
 
     moe_block.gate = _PassAwareRouterGate()

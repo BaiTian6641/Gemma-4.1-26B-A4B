@@ -9,13 +9,17 @@ from gemma41.qwen4_engine.qwen4_loader import (
 )
 from gemma41.qwen4_engine.qwen4_loop64 import (
     AdaptiveDendriticActivation,
+    BACApicalBasalTrunk,
+    BiCorticalVerticalMHC,
     CorticalVerticalMHC,
+    OuroHazardQExit,
     Qwen4DSparkDrafter,
     Qwen4LatentDeltaSpeculator,
     Qwen4Loop64Config,
     Qwen4MiddleLoop64Controller,
     Qwen4PassRouterAdapter,
     Qwen4SinkhornMHCMixer,
+    ThalamicContextBus,
     sinkhorn_knopp_birkhoff,
 )
 from gemma41.qwen4_engine.qwen4_quant import (

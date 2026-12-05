@@ -82,10 +82,14 @@ def _eval_nll_suite(
     use_loop64: bool,
     use_mord_spec: bool = False,
     enable_mp_subloop: bool = True,
+    enable_plan_peak: bool = False,
+    mp_micro_iters: int = 1,
 ) -> dict[str, Any]:
     nlls: list[float] = []
     mp_trigs: list[float] = []
     mp_form_trigs: list[float] = []
+    plan_trigs: list[float] = []
+    mp_iters_ran: list[int] = []
     mord_skips: list[float] = []
     tok = bundle.tokenizer
     with torch.no_grad():
@@ -104,17 +108,23 @@ def _eval_nll_suite(
                 use_mord_spec=use_mord_spec,
                 enable_mp_subloop=enable_mp_subloop,
                 enable_mp_formulation=enable_mp_subloop,
+                enable_plan_peak=enable_plan_peak,
+                mp_micro_iters=mp_micro_iters,
             )
             loss = bundle.chunked_lm_head_ce_loss(h_mix, lbl_b, chunk_tokens=128)
             nlls.append(float(loss.item()))
             mp_trigs.append(float(tel.get("mp_trigger_ratio", 0.0)))
             mp_form_trigs.append(float(tel.get("mp_form_trigger_ratio", 0.0)))
+            plan_trigs.append(float(tel.get("plan_trigger_ratio", 0.0)))
+            mp_iters_ran.append(int(tel.get("mp_micro_iters_run", 0)))
             mord_skips.append(float(tel.get("mord_skip_ratio", 0.0)))
     return {
         "count": len(nlls),
         "mean_nll": round(sum(nlls) / max(1, len(nlls)), 5),
         "mean_mp_verify_trigger_ratio": round(sum(mp_trigs) / max(1, len(mp_trigs)), 4),
         "mean_mp_form_trigger_ratio": round(sum(mp_form_trigs) / max(1, len(mp_form_trigs)), 4),
+        "mean_plan_trigger_ratio": round(sum(plan_trigs) / max(1, len(plan_trigs)), 4),
+        "mean_mp_micro_iters": round(sum(mp_iters_ran) / max(1, len(mp_iters_ran)), 2),
         "mean_mord_skip_ratio": round(sum(mord_skips) / max(1, len(mord_skips)), 4),
     }
 
@@ -173,27 +183,34 @@ def _eval_dspark_heldout(
             tap_list.append(h_target_all.float())
             fused_all = torch.cat(tap_list, dim=-1).to(draft_dev)
             emb_all = bundle.lm.embed_tokens(ids).float().to(draft_dev)
+            h_tgt_dev = h_target_all.float().to(draft_dev)
             seq_len = ids.shape[1]
-            anchors = torch.linspace(8, seq_len - block_size - 1, steps=min(10, seq_len - block_size - 8)).long()
+            if seq_len < block_size + 12:
+                continue
+            anchors = torch.linspace(8, seq_len - block_size - 2, steps=min(10, seq_len - block_size - 10)).long()
             fused_anc = fused_all[0, anchors]
-            emb_anc = emb_all[0, anchors]
+            emb_anc = emb_all[0, anchors + 1]
             u_slots = drafter.draft_parallel_features(fused_anc, emb_anc, block_size=block_size)
 
             prev_emb = emb_anc
+            prev_h = h_tgt_dev[0, anchors]
             surv_cols: list[torch.Tensor] = []
             for k in range(block_size - 1):
-                tgt_full = ids[0, anchors + k + 1].to(draft_dev)
+                tgt_full = ids[0, anchors + k + 2].to(draft_dev)
                 tgt_hot = inv_hot[tgt_full]
                 hot_mask = tgt_hot >= 0
                 hot_total += int(hot_mask.sum().item())
                 all_total += int(tgt_full.numel())
-                logits_32k, surv_p = drafter.dspark_markov_step(u_slots[:, k, :], prev_emb, hot_lm_w)
+                logits_32k, surv_p, h_pred = drafter.dspark_markov_step(
+                    u_slots[:, k, :], prev_emb, hot_lm_w, prev_hidden=prev_h, return_hidden=True
+                )
                 surv_cols.append(surv_p)
                 pred_hot = logits_32k.argmax(dim=-1)
                 if bool(hot_mask.any()):
                     slot_hits[k] += int(((pred_hot == tgt_hot) & hot_mask).sum().item())
                     slot_total[k] += int(hot_mask.sum().item())
-                prev_emb = emb_all[0, anchors + k + 1]
+                prev_emb = emb_all[0, anchors + k + 2]
+                prev_h = h_pred
 
             surv_mat = torch.stack(surv_cols, dim=1)  # [M, B-1]
             for m_i in range(surv_mat.shape[0]):
@@ -237,10 +254,13 @@ def main() -> None:
     mp_40l = _eval_nll_suite(bundle, HELD_OUT_MP_SILICON, use_loop64=False)
     mp_asym64 = _eval_nll_suite(bundle, HELD_OUT_MP_SILICON, use_loop64=True, use_mord_spec=False, enable_mp_subloop=False)
     mp_asym64_mp = _eval_nll_suite(bundle, HELD_OUT_MP_SILICON, use_loop64=True, use_mord_spec=False, enable_mp_subloop=True)
+    mp_tripeak_4iter = _eval_nll_suite(
+        bundle, HELD_OUT_MP_SILICON, use_loop64=True, use_mord_spec=False, enable_mp_subloop=True, enable_plan_peak=True, mp_micro_iters=4
+    )
     mp_asym64_mord = _eval_nll_suite(bundle, HELD_OUT_MP_SILICON, use_loop64=True, use_mord_spec=True, enable_mp_subloop=True)
 
     chat_40l = _eval_nll_suite(bundle, HELD_OUT_CASUAL_CHAT, use_loop64=False)
-    chat_asym64_mord = _eval_nll_suite(bundle, HELD_OUT_CASUAL_CHAT, use_loop64=True, use_mord_spec=True, enable_mp_subloop=True)
+    chat_asym64_mord = _eval_nll_suite(bundle, HELD_OUT_CASUAL_CHAT, use_loop64=True, use_mord_spec=True, enable_mp_subloop=True, enable_plan_peak=True)
 
     dspark_res: dict[str, Any] = {}
     if args.dspark_ckpt.exists():
@@ -258,15 +278,20 @@ def main() -> None:
             "alpha_p2_abs_mean": round(float(ctrl.bridge_pass2.alpha_gate.detach().abs().mean().item()), 6),
             "alpha_mp_sb8_abs_mean": round(float(ctrl.bridge_mp.alpha_gate.detach().abs().mean().item()), 6),
             "alpha_mp_sb3_abs_mean": round(float(ctrl.bridge_mp_form.alpha_gate.detach().abs().mean().item()), 6),
+            "alpha_plan_sb56_abs_mean": round(float(ctrl.bridge_plan.alpha_gate.detach().abs().mean().item()), 6) if ctrl.bridge_plan is not None else 0.0,
+            "cortical_vert_alpha_abs_mean": round(float(ctrl.cortical_vertical_mhc.vert_alpha_gate.detach().abs().mean().item()), 6) if ctrl.cortical_vertical_mhc is not None else 0.0,
             "asym_inhibit_beta_mean": round(sum(inhibit_vals) / max(1, len(inhibit_vals)), 4),
             "asym_stream_beta": [round(float(x), 4) for x in ctrl.bridge_pass2.beta_inject.detach().tolist()],
         },
+        "delta_nll_vs_40l": round(mp_tripeak_4iter["mean_nll"] - mp_40l["mean_nll"], 5),
         "heldout_math_physics_silicon": {
             "native_40l": mp_40l,
             "asym_loop64_no_mp": mp_asym64,
             "asym_loop64_with_dual_anchor_mp": mp_asym64_mp,
+            "tripeak_4iter_with_cortical_vertical": mp_tripeak_4iter,
             "asym_loop64_mord_spec_with_mp": mp_asym64_mord,
             "delta_nll_asym64_mp_vs_40l": round(mp_asym64_mp["mean_nll"] - mp_40l["mean_nll"], 5),
+            "delta_nll_tripeak_4iter_vs_40l": round(mp_tripeak_4iter["mean_nll"] - mp_40l["mean_nll"], 5),
         },
         "heldout_casual_gemini4_chat": {
             "native_40l": chat_40l,

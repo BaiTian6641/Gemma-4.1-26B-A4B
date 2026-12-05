@@ -403,13 +403,10 @@ def main() -> None:
                     if ctrl.mp_form_gate is not None and "L15_form_delta" in taps:
                         s_fm = torch.sigmoid(ctrl.mp_form_gate(taps["L15_form_delta"].to(ctrl.mp_form_gate[0].weight.dtype)).float()).squeeze(-1)
                         bce_gates = bce_gates + 0.5 * F.binary_cross_entropy(s_fm.clamp(1e-5, 1.0 - 1e-5), mp_target)
-                    if ctrl.mp_halt_head is not None and "L35_mp_anchor_delta" in taps:
-                        s_hlt = torch.sigmoid(ctrl.mp_halt_head(taps["L35_mp_anchor_delta"].to(ctrl.mp_halt_head[0].weight.dtype)).float()).squeeze(-1)
-                        rel_ds = tel.get("mp_rel_deltas", [])
-                        converged = (not is_hard_stem) or (bool(rel_ds) and rel_ds[-1] < 0.035)
-                        hlt_tgt = torch.full_like(s_hlt, fill_value=(1.0 if converged else 0.0))
-                        bce_gates = bce_gates + 0.3 * F.binary_cross_entropy(s_hlt.clamp(1e-5, 1.0 - 1e-5), hlt_tgt)
                     aux_loss = 0.05 * mse_delta + 0.05 * bce_gates
+                    ouro_l = (tel.get("aux_losses") or {}).get("ouro_halt_loss")
+                    if ouro_l is not None:
+                        aux_loss = aux_loss + 0.02 * ouro_l.to(device=ce_loss.device, dtype=torch.float32)
                     spec_aux_sum += float(aux_loss.item())
 
                 ((ce_loss + aux_loss) / args.grad_accum).backward()
@@ -424,6 +421,7 @@ def main() -> None:
             exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             opt.step()
+            bundle.update_cls_router_biases(eta=0.002, max_abs=1.5)
             if step % 32 == 0:
                 torch.cuda.empty_cache()
 

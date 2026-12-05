@@ -34,13 +34,15 @@ def _read_json_if(path: Path) -> dict[str, Any]:
 
 
 def _build_model_card(repo_id: str, reports_dir: Path, tag: str) -> str:
-    p4 = _read_json_if(reports_dir / f"QWEN4_{tag}_4PILLAR.json")
-    hfe = _read_json_if(reports_dir / f"QWEN4_{tag}_HFE_PCB_OVERTHINK.json")
-    esp = _read_json_if(reports_dir / f"QWEN4_{tag}_ESP32_MCU.json")
-    sbo = _read_json_if(reports_dir / f"SILICONBENCH_OMNI_{tag}_MCP12.json")
-    ve = _read_json_if(reports_dir / f"VERILOGEVAL_V2_{tag}.json")
-    hle = _read_json_if(reports_dir / f"QWEN4_{tag}_HLE_VERIFIED_ROLLING.json")
-    loop_ev = _read_json_if(reports_dir / f"QWEN4_{tag}_TRIPEAK_LOOP_EVAL.json")
+    tag_up = tag.upper()
+    tag_lo = tag.lower()
+    p4 = _read_json_if(reports_dir / f"QWEN4_{tag_up}_4PILLAR_AUDIT.json")
+    hfe = _read_json_if(reports_dir / f"QWEN4_{tag_up}_HFE_PCB_OVERTHINK.json")
+    esp = _read_json_if(reports_dir / f"QWEN4_{tag_up}_ESP32_MCU.json")
+    sbo = _read_json_if(reports_dir / f"SILICONBENCH_OMNI_qwen4_{tag_lo}_mcp12_flagship12.json")
+    ve = _read_json_if(reports_dir / f"VERILOGEVAL_V2_qwen4_{tag_lo}_156.json")
+    hle = _read_json_if(reports_dir / f"QWEN4_{tag_up}_HLE_VERIFIED_ROLLING.json")
+    loop_ev = _read_json_if(reports_dir / f"QWEN4_{tag_up}_TRIPEAK_LOOP_EVAL.json")
 
     feel = ((p4.get("pillar_1_8axis_feel") or {}).get("composite_8axis")) or ((p4.get("pillar_1_voice_feel") or {}).get("mean_8axis"))
     lc = p4.get("pillar_4_long_context") or p4.get("pillar_4_long_context_silicon_and_voice") or {}

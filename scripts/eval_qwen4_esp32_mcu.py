@@ -22,26 +22,52 @@ from gemma41.qwen4_engine.qwen4_embedded_mcu_rsi import (
 )
 
 
-def _call_chat(api_base: str, model: str, prompt: str, max_tokens: int = 4096) -> str:
-    body = {
+def _call_chat(api_base: str, model: str, prompt: str, max_tokens: int = 6144) -> str:
+    url = f"{api_base.rstrip('/')}/chat/completions"
+
+    def _post(body: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    sys_p = "You are a senior embedded systems and ESP32-S3 hardware/firmware engineer. Be exact, concise, and verifiable."
+    obj = _post({
         "model": model,
         "messages": [
-            {"role": "system", "content": "You are a senior embedded systems and ESP32-S3 hardware/firmware engineer. Be exact, concise, and verifiable."},
+            {"role": "system", "content": sys_p},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.15,
         "max_tokens": max_tokens,
-    }
-    req = urllib.request.Request(
-        f"{api_base.rstrip('/')}/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=240) as resp:
-        obj = json.loads(resp.read().decode("utf-8"))
-    msg = obj["choices"][0]["message"]
+    })
+    ch = obj["choices"][0]
+    msg = ch["message"]
     content = str(msg.get("content") or "")
-    rc = str(msg.get("reasoning_content") or "")
+    rc = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+    # Zero-hint Phase-2 s1 finalization whenever vLLM hits max_tokens inside reasoning!
+    if (not content.strip()) and rc.strip():
+        digest = rc.strip()
+        if len(digest) > 10000:
+            digest = digest[:2500] + "\n... [condensed] ...\n" + digest[-7500:]
+        p2 = _post({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_p},
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": f"Draft analysis:\n{digest}"},
+                {"role": "user", "content": "Stop thinking immediately and output ONLY your complete, exact final answer now."},
+            ],
+            "temperature": 0.15,
+            "max_tokens": 2048,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        p2_c = str(p2["choices"][0]["message"].get("content") or "").strip()
+        if p2_c:
+            content = p2_c
     if rc and "<think>" not in content:
         return f"<think>\n{rc}\n</think>\n{content}"
     return content

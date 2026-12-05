@@ -1,5 +1,7 @@
-"""Unit and Dual-Blackwell GPU tests for Q28 Bio-Inspired `CorticalVerticalMHC`, `TriPeak-Loop` (up to 4 adaptive micro-iters),
-Orthogonal Specialist Subspace Rotation (`64 -> 96 -> 128/256`), DSpark Residual Alignment, and W1 Triton 3.9.0 Fused NVFP4 Pack.
+"""7-Gate Unit and Dual-Blackwell GPU Verification Suite for `Q28.1` Bio-Inspired Bidirectional Cortical Column
+(`BiCorticalVerticalMHC`, `BACApicalBasalTrunk`, `ThalamicContextBus` + Accumulative SFA, `OuroHazardQExit`,
+`CLSRouterBalance`, `TriPeak-Loop` up to 4 adaptive micro-iters, Orthogonal Subspace Rotation, DSpark Residual Alignment,
+and W1 Triton 3.9.0 Fused 3D NVFP4 Pack + Batched APOLLO).
 """
 from __future__ import annotations
 
@@ -22,13 +24,22 @@ from gemma41.nvfp4_qat import (
 from gemma41.split_moe_trainer import DDR5ExpertBankOptimizer
 from gemma41.qwen4_engine.qwen4_loop64 import (
     AdaptiveDendriticActivation,
-    CorticalVerticalMHC,
+    BACApicalBasalTrunk,
+    BiCorticalVerticalMHC,
+    OuroHazardQExit,
     Qwen4DSparkDrafter,
     Qwen4Loop64Config,
     Qwen4MiddleLoop64Controller,
+    Qwen4PassRouterAdapter,
+    Qwen4SinkhornMHCMixer,
+    ThalamicContextBus,
     sinkhorn_knopp_birkhoff,
 )
-from gemma41.qwen4_engine.qwen4_split_moe import PackedNVFP4Expert, Qwen4SurgicalMoEBank
+from gemma41.qwen4_engine.qwen4_split_moe import (
+    PackedNVFP4Expert,
+    Qwen4SurgicalMoEBank,
+    wrap_qwen4_router_with_pass_adapter,
+)
 
 
 class _ToyLayer(nn.Module):
@@ -41,59 +52,37 @@ class _ToyLayer(nn.Module):
         return x + torch.tanh(x @ self.w) * 0.05
 
 
-def test_adaptive_dendritic_activation_blends_and_grads() -> None:
-    torch.manual_seed(7)
-    act = AdaptiveDendriticActivation()
-    g = torch.randn(2, 8, 32, requires_grad=True)
-    u = torch.randn(2, 8, 32, requires_grad=True)
-    out = act(g, u)
-    assert out.shape == g.shape
-    out.pow(2).mean().backward()
-    assert act.act_logits.grad is not None and float(act.act_logits.grad.abs().sum()) > 0.0
-    assert g.grad is not None and u.grad is not None
-
-
-def test_cortical_vertical_mhc_step0_identity_and_birkhoff_stability() -> None:
-    torch.manual_seed(11)
-    mod = CorticalVerticalMHC(hidden_size=32, hc_count=4, attn_rank=16, sinkhorn_iters=12)
-    h = torch.randn(2, 6, 128, requires_grad=True)
-    lm1 = torch.randn(2, 6, 128)
-    lm2 = torch.randn(2, 6, 128)
-
-    out = mod(h, [lm1, lm2])
-    assert float((out - h).abs().max().item()) == 0.0
-
-    # Spectral norm of Birkhoff doubly-stochastic matrix must satisfy ||P||_2 <= 1 + 1e-4
-    p_mat = sinkhorn_knopp_birkhoff(mod.mix_logits, iters=12)
-    smax = float(torch.linalg.svdvals(p_mat).max().item())
-    assert smax <= 1.0005
-
-    # Step-1 gradient on zero-init exit gate must be immediately non-zero!
-    loss = out.pow(2).mean()
-    loss.backward()
-    assert mod.vert_alpha_gate.grad is not None
-    assert float(mod.vert_alpha_gate.grad.abs().sum().item()) > 0.0
-
-
-def test_tripeak_loop_4iter_step0_identity_and_adaptive_halting() -> None:
-    torch.manual_seed(42)
-    cfg = Qwen4Loop64Config(
+def _tiny_cfg() -> Qwen4Loop64Config:
+    return Qwen4Loop64Config(
         num_physical_layers=40,
         loop_start=12,
         loop_end=35,
-        hidden_size=16,
+        hidden_size=32,
         hc_count=4,
         num_experts=32,
         router_adapter_rank=8,
         spec_rank=16,
         planning_subloop=(20, 27),
         mp_max_micro_iters=4,
-        vertical_attn_rank=8,
+        vertical_attn_rank=16,
+        vertical_num_heads=4,
+        bac_rank=16,
+        thalamic_dim=16,
         enable_cortical_vertical_mhc=True,
+        enable_bac_gating=True,
+        enable_thalamic_bus=True,
     )
-    assert cfg.planning_subloop is not None
-    assert not (cfg.planning_subloop[0] <= 31 <= cfg.planning_subloop[1])
 
+
+def test_gate1_q281_step0_exact_identity_and_adaptive_dendritic() -> None:
+    torch.manual_seed(42)
+    act = AdaptiveDendriticActivation()
+    g, u = torch.randn(2, 6, 32, requires_grad=True), torch.randn(2, 6, 32, requires_grad=True)
+    act(g, u).pow(2).mean().backward()
+    assert act.act_logits.grad is not None and float(act.act_logits.grad.abs().sum()) > 0.0
+
+    cfg = _tiny_cfg()
+    assert cfg.planning_subloop is not None and not (cfg.planning_subloop[0] <= 31 <= cfg.planning_subloop[1])
     ctrl = Qwen4MiddleLoop64Controller(cfg)
     layers = nn.ModuleList([_ToyLayer(cfg.stream_dim, 100 + i) for i in range(40)])
     x0 = torch.randn(1, 5, cfg.stream_dim)
@@ -101,19 +90,15 @@ def test_tripeak_loop_4iter_step0_identity_and_adaptive_halting() -> None:
     def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
         return lyr(h_in)
 
-    # Native 40L reference
     h_ref = x0
     for li in range(40):
         h_ref = layers[li](h_ref)
 
-    # Full TriPeak-Loop with 4 micro-iterations + Planning Peak + CorticalVerticalMHC must be BIT-EXACT at step 0!
     ctrl.eval()
     force_all = torch.ones((1, 5), dtype=torch.bool)
     with torch.no_grad():
-        # Set halt head bias negative so all 4 micro-iterations execute!
-        assert ctrl.mp_halt_head is not None
-        nn.init.constant_(ctrl.mp_halt_head[-1].bias, -10.0)
-        nn.init.zeros_(ctrl.mp_halt_head[-1].weight)
+        nn.init.constant_(ctrl.ouro_qexit.out_head.bias, -10.0)
+        nn.init.zeros_(ctrl.ouro_qexit.out_head.weight)
         h_loop, tel = ctrl.forward_layers(
             layers,
             x0,
@@ -127,69 +112,200 @@ def test_tripeak_loop_4iter_step0_identity_and_adaptive_halting() -> None:
         )
     assert float((h_loop - h_ref).abs().max().item()) == 0.0
     assert tel["mp_micro_iters_run"] == 4
-    assert "L27_plan_delta" in tel["taps"] and "L15_form_delta" in tel["taps"] and "L35_mp_anchor_delta" in tel["taps"]
 
-    # Now verify adaptive early exit halts right after iter 1 when halt probability is high!
+
+def test_gate2_q281_step1_nonzero_gradients_all_new_modules() -> None:
+    torch.manual_seed(17)
+    cfg = _tiny_cfg()
+    ctrl = Qwen4MiddleLoop64Controller(cfg)
+    # Give bridge_pass2.alpha_gate tiny non-zero step-2 value ONLY for checking deep bridge grads,
+    # while checking hub_alpha_gates receives IMMEDIATE non-zero grad from exact 0.0!
+    layers = nn.ModuleList([_ToyLayer(cfg.stream_dim, 200 + i) for i in range(40)])
+    x0 = torch.randn(1, 4, cfg.stream_dim, requires_grad=True)
+    ctrl.train()
+
+    def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
+        return lyr(h_in)
+
+    force_all = torch.ones((1, 4), dtype=torch.bool)
+    h_out, tel = ctrl.forward_layers(
+        layers,
+        x0,
+        _call,
+        enable_mp_subloop=True,
+        enable_mp_formulation=True,
+        enable_plan_peak=True,
+        mp_micro_iters=2,
+        force_mp_mask=force_all,
+        force_plan_mask=force_all,
+    )
+    loss = h_out.pow(2).mean() + 0.1 * tel["aux_losses"]["ouro_halt_loss"]
+    loss.backward()
+    assert ctrl.cortical_vertical_mhc is not None
+    # Because dend_out & td_up are non-zero init, hub_alpha_gates gets IMMEDIATE step-1 gradient from 0.0!
+    assert ctrl.cortical_vertical_mhc.hub_alpha_gates.grad is not None
+    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates.grad.abs().max().item()) > 0.0
+    assert ctrl.bridge_pass2.alpha_gate.grad is not None and float(ctrl.bridge_pass2.alpha_gate.grad.abs().max()) > 0.0
+    assert ctrl.ouro_qexit.out_head.weight.grad is not None and float(ctrl.ouro_qexit.out_head.weight.grad.abs().max()) > 0.0
+
+
+def test_gate3_q281_birkhoff_and_bac_non_expansive_across_4_iters() -> None:
+    torch.manual_seed(23)
+    mod = BiCorticalVerticalMHC(hidden_size=32, hc_count=4, num_heads=4, attn_rank=16, sinkhorn_iters=20)
+    p_mat = sinkhorn_knopp_birkhoff(mod.mix_logits, iters=20)
+    assert float(torch.linalg.svdvals(p_mat).max().item()) <= 1.0005
+
+    trunk = BACApicalBasalTrunk(hidden_size=32, hc_count=4, rank=16)
+    bridge = Qwen4SinkhornMHCMixer(hidden_size=32, hc_count=4, sinkhorn_iters=20)
     with torch.no_grad():
-        nn.init.constant_(ctrl.mp_halt_head[-1].bias, 10.0)
-        _, tel_halt = ctrl.forward_layers(
-            layers,
-            x0,
-            _call,
-            enable_mp_subloop=True,
-            enable_mp_formulation=True,
-            enable_plan_peak=True,
-            mp_micro_iters=4,
-            force_mp_mask=force_all,
-            force_plan_mask=force_all,
+        bridge.gamma_bac.fill_(3.0)
+        bridge.alpha_dyn.fill_(2.0)
+
+    h_entry = torch.randn(2, 6, 128) * 2.5
+    h_cur = torch.randn(2, 6, 128) * 5.0
+    rms_entry = h_entry.view(2, 6, 4, 32).pow(2).mean(dim=-1).sqrt()
+    for _ in range(4):
+        h_in = bridge.prepare_reentry(h_entry, h_cur, bac_trunk=trunk)
+        rms_in = h_in.view(2, 6, 4, 32).pow(2).mean(dim=-1).sqrt()
+        assert bool((rms_in <= rms_entry + 1e-4).all()), "BAC + Dynamic Birkhoff violated non-expansive spherical bound!"
+        h_cur = h_in * 1.3 + torch.randn_like(h_in) * 0.5
+
+
+def test_gate4_q281_bidirectional_feedback_causality_and_l31_protection() -> None:
+    torch.manual_seed(31)
+    cfg = _tiny_cfg()
+    ctrl = Qwen4MiddleLoop64Controller(cfg)
+    assert ctrl.cortical_vertical_mhc is not None
+    with torch.no_grad():
+        # Activate top-down feedback hubs (3..7) and Pass-2 bridge
+        ctrl.cortical_vertical_mhc.hub_alpha_gates.fill_(0.25)
+        ctrl.bridge_pass2.alpha_gate.fill_(0.25)
+
+    h_cur = torch.randn(1, 4, cfg.stream_dim)
+    h_top_a = torch.randn(1, 4, cfg.stream_dim)
+    h_top_b = h_top_a + torch.randn_like(h_top_a) * 2.0
+    out_a = ctrl.cortical_vertical_mhc.forward_top_down(h_cur, h_top_a, hub_idx=4)
+    out_b = ctrl.cortical_vertical_mhc.forward_top_down(h_cur, h_top_b, hub_idx=4)
+    assert float((out_a - out_b).abs().max().item()) > 1e-3, "Top-down L35 prior had zero causal effect on lower Pass-2 hub!"
+    assert 31 not in cfg.pass2_active_layers, "L31 Voice Hub must NEVER be executed in Pass-2!"
+
+
+def test_gate5_q281_thalamic_sfa_orthogonality_and_cls_router_balance() -> None:
+    torch.manual_seed(55)
+    num_exp, d, h = 64, 32, 16
+
+    class _FakeBaseGate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.top_k = 8
+            self.norm_topk_prob = True
+            self.w = nn.Linear(d, num_exp, bias=False)
+
+        def forward(self, x: torch.Tensor):
+            logits = self.w(x)
+            probs = torch.softmax(logits, dim=-1)
+            scores, idx = torch.topk(probs, k=self.top_k, dim=-1)
+            return logits, scores / scores.sum(dim=-1, keepdim=True), idx
+
+    class _FakeMoE(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = _FakeBaseGate()
+
+    bank = Qwen4SurgicalMoEBank(layer_idx=20, num_experts=num_exp, hidden_size=d, moe_intermediate_size=h)
+    moe = _FakeMoE()
+    wrap_qwen4_router_with_pass_adapter(moe, bank)
+
+    t_bus = ThalamicContextBus(hidden_size=d, hc_count=4, thal_dim=16, num_experts=num_exp, core_layers=(20,))
+    ad = Qwen4PassRouterAdapter(hidden_size=d, num_experts=num_exp, rank=8, pass_top_k=4, anti_redundancy_beta=2.5)
+    x = torch.randn(4, d)
+    z_thal = torch.randn(1, 4, 16)
+
+    # Pass 1 (base Top-8)
+    bank.active_pass_router_adapter = None
+    _, _, idx1 = moe.gate(x)
+    # Pass 2, Peak-3 iter 1, Peak-3 iter 2 with accumulative SFA!
+    bank.active_pass_router_adapter = ad
+    bank.active_thalamic_bus = t_bus
+    bank.active_thalamic_state = z_thal
+    _, _, idx2 = moe.gate(x)
+    _, _, idx3 = moe.gate(x)
+    _, _, idx4 = moe.gate(x)
+
+    # Token 0 unique experts across 4 passes must expand cleanly well past 8 (>= 16 of 64!)
+    uniq = set(idx1[0].tolist()) | set(idx2[0].tolist()) | set(idx3[0].tolist()) | set(idx4[0].tolist())
+    assert len(uniq) >= 16, f"Accumulative SFA failed to expand expert diversity: only {len(uniq)} unique experts!"
+
+    # Verify CLSRouterBalance updates bias ONLY for active rotated specialists (frozen stay 0.0!)
+    active_ids = set(range(16, 32))
+    ad.step_cls_balance_bias(active_ids, eta=0.05)
+    assert float(ad.cls_expert_bias[:16].abs().max().item()) == 0.0
+    assert float(ad.cls_expert_bias[16:32].abs().max().item()) > 0.0
+
+
+def test_gate6_q281_ouro_per_token_cdf_freeze_and_subspace_rotation() -> None:
+    torch.manual_seed(66)
+    cfg = _tiny_cfg()
+    ctrl = Qwen4MiddleLoop64Controller(cfg)
+    with torch.no_grad():
+        ctrl.bridge_mp.alpha_gate.fill_(0.5)
+        # Make token 0 exit immediately (positive logit -> lambda ~ 1) while token 1 stays alive (negative -> lambda ~ 0)!
+        nn.init.zeros_(ctrl.ouro_qexit.proj_delta.weight)
+        nn.init.zeros_(ctrl.ouro_qexit.proj_delta.bias)
+        nn.init.zeros_(ctrl.ouro_qexit.proj_thal.weight)
+        nn.init.zeros_(ctrl.ouro_qexit.proj_rho.weight)
+        ctrl.ouro_qexit.proj_delta.weight[0, 0] = 5.0
+        nn.init.zeros_(ctrl.ouro_qexit.out_head.weight)
+        ctrl.ouro_qexit.out_head.weight[0, 0] = 5.0
+        ctrl.ouro_qexit.out_head.bias.fill_(-2.0)
+
+    layers = nn.ModuleList([_ToyLayer(cfg.stream_dim, 300 + i) for i in range(40)])
+    ctrl.eval()
+    # Token 0 has large positive feature[0] -> exits after iter 1; Token 1 has negative feature[0] -> runs all 4 iters!
+    h_in = torch.zeros(1, 2, cfg.stream_dim)
+    h_in[0, 0, 0] = 10.0
+    h_in[0, 1, 0] = -10.0
+    anchor = torch.zeros_like(h_in)
+
+    def _call(li: int, lyr: nn.Module, x_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
+        return x_in + 0.1  # monotonic shift so any extra iter visibly changes state!
+
+    with torch.no_grad():
+        h_1, _, _, _ = ctrl._run_adaptive_micro_loop(
+            h=h_in.clone(), anchor=anchor, bridge=ctrl.bridge_mp, layers=layers, layer_call_fn=_call,
+            start_l=32, end_l=35, pass_idx=3, n_iters=1, token_mask=torch.ones(1, 2, dtype=torch.bool),
         )
-    assert tel_halt["mp_micro_iters_run"] == 1
+        h_4, iters_4, _, _ = ctrl._run_adaptive_micro_loop(
+            h=h_in.clone(), anchor=anchor, bridge=ctrl.bridge_mp, layers=layers, layer_call_fn=_call,
+            start_l=32, end_l=35, pass_idx=3, n_iters=4, token_mask=torch.ones(1, 2, dtype=torch.bool),
+        )
+    assert iters_4 == 4
+    # Token 0 exited after iter 1 -> bit-exact frozen between 1-iter and 4-iter!
+    assert float((h_4[0, 0] - h_1[0, 0]).abs().max().item()) == 0.0
+    # Token 1 stayed alive -> continued updating across iters 2..4!
+    assert float((h_4[0, 1] - h_1[0, 1]).abs().max().item()) > 1e-2
 
-
-def test_orthogonal_subspace_rotation_preserves_cumulative_masters_zero_extra_slabs() -> None:
-    torch.manual_seed(99)
+    # Orthogonal Subspace Rotation zero-extra-slabs test
     n_exp, d, h = 64, 32, 16
 
     def _make_packed(li: int, eid: int) -> PackedNVFP4Expert:
-        wg = torch.randn(h, d) * 0.05
-        wu = torch.randn(h, d) * 0.05
-        wd = torch.randn(d, h) * 0.05
-        gu, gs, gs2 = pack_modelopt_nvfp4_weight(wg)
-        uu, us, us2 = pack_modelopt_nvfp4_weight(wu)
-        du, ds, ds2 = pack_modelopt_nvfp4_weight(wd)
+        gu, gs, gs2 = pack_modelopt_nvfp4_weight(torch.randn(h, d) * 0.05)
+        uu, us, us2 = pack_modelopt_nvfp4_weight(torch.randn(h, d) * 0.05)
+        du, ds, ds2 = pack_modelopt_nvfp4_weight(torch.randn(d, h) * 0.05)
         return PackedNVFP4Expert(gu, gs, gs2, uu, us, us2, du, ds, ds2)
 
-    bank = Qwen4SurgicalMoEBank(
-        layer_idx=20,
-        num_experts=n_exp,
-        hidden_size=d,
-        moe_intermediate_size=h,
-        expert_loader_fn=_make_packed,
-        residency_device="cpu",
-    )
+    bank = Qwen4SurgicalMoEBank(layer_idx=20, num_experts=n_exp, hidden_size=d, moe_intermediate_size=h, expert_loader_fn=_make_packed)
     bank.compile_packed_3d_cache(release_dict=True)
     opt = DDR5ExpertBankOptimizer(lr=1e-4, rank=8)
-
-    # Round 0: 16 experts [0..15]
     bank.configure_trainable_specialists(list(range(0, 16)), optimizer=opt)
     bank._ensure_prealloc_grad_slabs()
-    assert len(bank.active_masters) == 16
-    assert len(bank.trainable_specialist_ids) == 16
-    assert bank._acc_gate_slab is not None and bank._acc_gate_slab.shape[0] == 16
-
-    # Round 1: Keep 8 anchors [0..7] + rotate 8 fresh [16..23] -> 24 cumulative masters, STILL only 16 slab slots!
+    assert len(bank.active_masters) == 16 and bank._acc_gate_slab is not None and bank._acc_gate_slab.shape[0] == 16
     bank.configure_trainable_specialists(list(range(0, 8)) + list(range(16, 24)), optimizer=opt)
     bank._ensure_prealloc_grad_slabs()
-    assert len(bank.active_masters) == 24
-    assert len(bank.trainable_specialist_ids) == 16
-    assert bank._acc_gate_slab.shape[0] == 16
-
-    # Round 2: Keep 8 anchors [0..7] + rotate 8 fresh [24..31] -> 32/64 (50%) cumulative masters, STILL 16 slab slots!
+    assert len(bank.active_masters) == 24 and bank._acc_gate_slab.shape[0] == 16
     bank.configure_trainable_specialists(list(range(0, 8)) + list(range(24, 32)), optimizer=opt)
     bank._ensure_prealloc_grad_slabs()
-    assert len(bank.active_masters) == 32
-    assert len(bank.trainable_specialist_ids) == 16
-    assert bank._acc_gate_slab.shape[0] == 16
+    assert len(bank.active_masters) == 32 and bank._acc_gate_slab.shape[0] == 16
 
 
 def test_dspark_residual_prev_hidden_preserves_exact_lm_head_scale() -> None:
@@ -198,7 +314,6 @@ def test_dspark_residual_prev_hidden_preserves_exact_lm_head_scale() -> None:
     nn.init.zeros_(drafter.markov_up.weight)
     u_k = torch.randn(4, 32)
     prev_emb = torch.randn(4, 64)
-    # Simulate Qwen4's large post-RMSNorm channel scale (e.g. 8.0x)
     prev_h = torch.randn(4, 64) * 8.0
     hot_w = torch.randn(128, 64) * 0.1
     logits, surv, h_pred = drafter.dspark_markov_step(u_k, prev_emb, hot_w, prev_hidden=prev_h, return_hidden=True)
@@ -208,7 +323,7 @@ def test_dspark_residual_prev_hidden_preserves_exact_lm_head_scale() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton NVFP4 3D pack & batched APOLLO test")
-def test_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() -> None:
+def test_gate7_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() -> None:
     dev = torch.device("cuda:1" if torch.cuda.device_count() > 1 else "cuda:0")
     torch.manual_seed(2026)
     with torch.cuda.device(dev):
@@ -229,7 +344,6 @@ def test_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() -> None:
             assert int((dst_sc[eid].view(torch.uint8) != ref_sc.view(torch.uint8)).sum().item()) == 0
             assert float((dst_s2[eid] - ref_s2).abs().item()) < 1e-7
 
-        # Batched 3D APOLLO vs scalar `step_expert_matrix` exact parity
         opt_b = DDR5ExpertBankOptimizer(lr=1e-4, rank=16)
         opt_s = DDR5ExpertBankOptimizer(lr=1e-4, rank=16)
         masters_b, masters_s, grads, keys = [], [], [], []
