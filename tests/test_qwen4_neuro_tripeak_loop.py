@@ -157,7 +157,8 @@ def test_gate2_q281_two_step_nonzero_gradients_all_new_modules() -> None:
         mp_micro_iters=2, force_mp_mask=force_all, force_plan_mask=force_all,
     )
     (h2.pow(2).mean() + 0.1 * tel2["aux_losses"]["ouro_halt_loss"]).backward()
-    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates[3:8].grad.abs().max().item()) > 0.0
+    assert ctrl.cortical_vertical_mhc.hub_alpha_gates.grad is not None
+    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates.grad[3:8].abs().max().item()) > 0.0
     opt.step()
 
     # Step 3: top-down hub_alpha_gates[3..7] & gamma_bac/alpha_dyn are now non-zero -> ALL interior Q28.1 params live!
