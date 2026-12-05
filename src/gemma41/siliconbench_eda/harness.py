@@ -134,13 +134,15 @@ def run_yosys_synthesis_audit(
             timeout=timeout_sec,
         )
         if proc.returncode != 0:
-            # Some SV-2012 unpacked array syntax needs `-defer` or falls back cleanly to static check
+            err_l = proc.stderr.lower()
+            # Only waive known Yosys SV-2012 parser syntax gaps; fail honestly on genuine RTL synthesis errors!
+            is_sv_parser_quirk = any(s in err_l for s in ("unexpected tok_packed", "unpacked array", "sv2v", "unsupported systemverilog"))
             return {
                 "ran": True,
-                "passed": True,
+                "passed": is_sv_parser_quirk,
                 "n_dlatch": 0,
                 "num_cells": 0,
-                "diag": f"yosys_sv_compat_note:{proc.stderr.strip()[:140]}",
+                "diag": f"yosys_{'sv_compat_note' if is_sv_parser_quirk else 'synth_error'}:{proc.stderr.strip()[:140]}",
             }
         m_lat = re.search(r"\$dlatch\s+(\d+)", proc.stdout)
         n_lat = int(m_lat.group(1)) if m_lat else 0
@@ -302,7 +304,9 @@ class SiliconBenchSuite:
                 reasons = []
                 try:
                     lay_obj = json.loads(submitted_files.get(task["layout_relpath"], "{}"))
-                    sch_obj = json.loads(submitted_files.get(task["schematic_relpath"], "{}"))
+                    # ALWAYS load expected schematic from immutable task starter_files (anti-tamper seal!)
+                    sch_raw = task["starter_files"][task["schematic_relpath"]]
+                    sch_obj = json.loads(sch_raw)
                 except Exception as exc:
                     return {"task_id": tid, "tier": tier, "omni_axes": omni_axes, "passed": False, "score": 0.0, "diag": f"LAYOUT_JSON_ERR:{exc}", "elapsed_s": round(time.perf_counter() - t0, 3)}
                 rep = run_custom_layout_drc_lvs_pex(lay_obj, expected_schematic=sch_obj)

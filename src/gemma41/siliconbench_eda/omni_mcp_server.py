@@ -179,7 +179,7 @@ class OmniEDAMCPServer:
 
     def _safe(self, rel: str) -> Path:
         p = (self.root / rel).resolve()
-        if not str(p).startswith(str(self.root)):
+        if not p.is_relative_to(self.root):
             raise ValueError(f"Path escapes workspace sandbox: {rel}")
         return p
 
@@ -254,6 +254,8 @@ class OmniEDAMCPServer:
             act = str(args["action"])
             if act == "delete":
                 idx = int(args["index"])
+                if not (0 <= idx < len(shapes)):
+                    return {"ok": False, "error": f"SHAPE_INDEX_OOB:{idx} (n_shapes={len(shapes)})"}
                 removed = shapes.pop(idx)
                 obj["shapes"] = shapes
                 lp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
@@ -269,6 +271,8 @@ class OmniEDAMCPServer:
                 }
                 if act == "replace":
                     idx = int(args["index"])
+                    if not (0 <= idx < len(shapes)):
+                        return {"ok": False, "error": f"SHAPE_INDEX_OOB:{idx} (n_shapes={len(shapes)})"}
                     shapes[idx] = new_sh
                 else:
                     shapes.append(new_sh)
@@ -281,6 +285,11 @@ class OmniEDAMCPServer:
         if name == "layout_run_drc_lvs_pex":
             lp = self._safe(str(args["layout_path"]))
             obj = json.loads(lp.read_text(encoding="utf-8"))
+            if "macros" in obj and "shapes" not in obj:
+                ev = evaluate_multimodal_block_pnr_sg13cmos5l(obj)
+                rep = {"ok": True, "mode": "block_pnr", "passed": ev["passed"], "violations": ev["violations"], "metrics": ev["metrics"]}
+                self._log(name, args, {"mode": "block_pnr", "passed": ev["passed"]})
+                return rep
             schem = None
             if args.get("schematic_path"):
                 sp = self._safe(str(args["schematic_path"]))
@@ -301,8 +310,8 @@ class OmniEDAMCPServer:
                 ev = evaluate_multimodal_block_pnr_sg13cmos5l(obj)
                 grids = ev["grids"]
                 png_path = render_block_pnr_4panel_png(
-                    die_w_um=320.0,
-                    die_h_um=320.0,
+                    die_w_um=float(obj.get("die_w_um", 320.0)),
+                    die_h_um=float(obj.get("die_h_um", 320.0)),
                     macros=obj.get("macros") or [],
                     halo_um=float(obj.get("macro_halo_um", 6.0)),
                     rudy_grid=grids["rudy"],

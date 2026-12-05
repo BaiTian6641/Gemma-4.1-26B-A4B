@@ -277,12 +277,17 @@ class Block16FP8MasterMatrix:
         self.q_fp8.copy_(q_new, non_blocking=True)
         self.scale_f32.copy_(scale, non_blocking=True)
 
-    def export_modelopt_nvfp4(self, *, compute_device: torch.device | None = None) -> dict[str, torch.Tensor]:
+    def export_modelopt_nvfp4(
+        self,
+        *,
+        compute_device: torch.device | None = None,
+        fixed_weight_scale_2: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         dev = compute_device
         if dev is None:
             dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         deq = self.dequantize(device=dev, dtype=torch.float32, non_blocking=False)
-        w_u8, ws_fp8, ws2_f32 = pack_modelopt_nvfp4_weight(deq)
+        w_u8, ws_fp8, ws2_f32 = pack_modelopt_nvfp4_weight(deq, fixed_weight_scale_2=fixed_weight_scale_2)
         del deq
         return {
             "weight": w_u8.to(device="cpu", non_blocking=False).contiguous(),

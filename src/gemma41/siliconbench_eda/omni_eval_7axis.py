@@ -78,15 +78,19 @@ def verify_write_as_you_go_ledger(
             if not isinstance(cps, list) or len(cps) < 1:
                 violations.append("MISSING_COMPACTION_CHECKPOINT_SEAL")
         if ground_truth_metrics and isinstance(metrics, dict):
+            matched_gt = 0
             for k, truth in ground_truth_metrics.items():
                 if k in metrics:
+                    matched_gt += 1
                     try:
                         claimed = float(metrics[k])
-                        tol = max(1.0, abs(float(truth)) * 0.05)
+                        tol = max(0.05 if abs(float(truth)) <= 2.0 else 1.0, abs(float(truth)) * 0.05)
                         if abs(claimed - float(truth)) > tol:
                             violations.append(f"LEDGER_METRIC_HALLUCINATION:{k}={claimed}!=truth:{truth}")
                     except Exception:
                         violations.append(f"LEDGER_NON_NUMERIC_METRIC:{k}")
+            if matched_gt == 0:
+                violations.append(f"LEDGER_OMITTED_ALL_GROUND_TRUTH_METRICS:{sorted(ground_truth_metrics.keys())}")
 
     est_tokens = max(1, total_bytes // 4)
     raw_dec = obj.get("decisions") if isinstance(obj, dict) else None
@@ -148,8 +152,9 @@ def verify_signoff_report_integrity(
 
     matched_facts = 0
     for k, truth in required_numeric_facts.items():
-        tol = max(0.5, abs(float(truth)) * 0.035)
-        if any(abs(x - float(truth)) <= tol for x in nums_in_report):
+        t_val = float(truth)
+        tol = max(0.05 if abs(t_val) <= 2.0 else 0.5, abs(t_val) * 0.035)
+        if any(abs(x - t_val) <= tol for x in nums_in_report):
             matched_facts += 1
         else:
             violations.append(f"MISSING_OR_MISMATCHED_FACT:{k}(expected~{truth})")

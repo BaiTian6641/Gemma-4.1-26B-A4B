@@ -638,6 +638,17 @@ def run_custom_layout_drc_lvs_pex(
     # Verify extracted transistor graph against expected schematic (supports internal anonymous net renaming!)
     if expected_schematic is not None:
         exp_devs = list(expected_schematic.get("devices") or [])
+        # Enforce that EVERY required external pin from the immutable schematic is actually declared & grounded!
+        req_ext_pins: set[str] = set()
+        for ed in exp_devs:
+            for nm in [str(ed.get("gate", ""))] + [str(s) for s in (ed.get("sd") or [])]:
+                if nm and not nm.startswith("INT_"):
+                    req_ext_pins.add(nm)
+        declared_pins = {str(p["name"]) for p in pins}
+        missing_req_pins = sorted(req_ext_pins - declared_pins)
+        for mp in missing_req_pins:
+            lvs_violations.append(f"MISSING_REQUIRED_SCHEMATIC_PIN:{mp}")
+
         if len(extracted_devices) != len(exp_devs):
             lvs_violations.append(f"DEVICE_COUNT_MISMATCH:extracted={len(extracted_devices)}!=expected={len(exp_devs)}")
         else:
@@ -726,8 +737,23 @@ def run_custom_layout_drc_lvs_pex(
     r_drive_kohm = 2.4 / max(0.25, avg_w)
     pex_delay_ps = 18.0 + r_drive_kohm * (total_cap_ff * 0.45) + (total_r_ohm * 1e-3) * (c_m1_ff * 0.5)
 
-    cell_w = float(layout.get("cell_width_um") or (max((r.x1 for r in rects), default=0.0) - min((r.x0 for r in rects), default=0.0)))
-    cell_h = float(layout.get("cell_height_um") or drm["site_h_um"])
+    # Anti-cheat real geometry envelope: NEVER let fake `cell_width_um`/`cell_height_um` under-report real polygon area!
+    actual_x0 = min((r.x0 for r in rects), default=0.0)
+    actual_y0 = min((r.y0 for r in rects), default=0.0)
+    actual_x1 = max((r.x1 for r in rects), default=0.0)
+    actual_y1 = max((r.y1 for r in rects), default=0.0)
+    actual_w = max(0.0, actual_x1 - actual_x0)
+    actual_h = max(0.0, actual_y1 - actual_y0)
+    claimed_w = float(layout.get("cell_width_um") or actual_w)
+    claimed_h = float(layout.get("cell_height_um") or max(drm["site_h_um"], actual_h))
+    if rects and (actual_x0 < -eps or actual_y0 < -eps or actual_x1 > claimed_w + eps or actual_y1 > claimed_h + eps):
+        add_drc(
+            "OUT_OF_CELL_BOUNDARY",
+            f"Polygons [{actual_x0:.3f},{actual_y0:.3f}]..[{actual_x1:.3f},{actual_y1:.3f}] exceed cell [0,0]..[{claimed_w:.3f},{claimed_h:.3f}]",
+            (actual_x0, actual_y0, actual_x1, actual_y1),
+        )
+    cell_w = max(claimed_w, actual_w)
+    cell_h = max(claimed_h, actual_h)
     cell_area_um2 = cell_w * cell_h
 
     return {

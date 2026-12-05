@@ -99,10 +99,19 @@ def evaluate_multimodal_block_pnr_sg13cmos5l(cfg: dict[str, Any]) -> dict[str, A
     ir_max = float(pm.get("max_ir_drop_mv", 95.0))
     jh = float(pm.get("j_h_ma_um", 1.8)) / 1.25
     jv = float(pm.get("j_v_ma_um", 3.2)) / 2.40
-    # Synthetic smooth 16x16 IR & EM ratio visualization grids anchored to exact PDN solver outputs
+    # Anchor 2D Kirchhoff IR & EM ratio visualization grids dynamically to ACTUAL macro power centers!
     yy, xx = np.mgrid[0:N, 0:N]
-    ir_grid = ir_max * (0.25 + 0.75 * np.exp(-((xx - 5.5) ** 2 + (yy - 5.5) ** 2) / 18.0))
-    em_grid = max(jh, jv) * (0.35 + 0.65 * np.exp(-((xx - 4.5) ** 2 + (yy - 4.5) ** 2) / 14.0))
+    macro_field = np.zeros((N, N), dtype=np.float64)
+    if macros:
+        for mc in macros:
+            mc_cx = (float(mc["x"]) + 0.5 * float(mc["w"])) / cell_sz - 0.5
+            mc_cy = (float(mc["y"]) + 0.5 * float(mc["h"])) / cell_sz - 0.5
+            macro_field += np.exp(-((xx - mc_cx) ** 2 + (yy - mc_cy) ** 2) / 14.0)
+        macro_field = macro_field / max(1e-6, float(np.max(macro_field)))
+    else:
+        macro_field = np.exp(-((xx - 5.5) ** 2 + (yy - 5.5) ** 2) / 18.0)
+    ir_grid = ir_max * (0.25 + 0.75 * macro_field)
+    em_grid = max(jh, jv) * (0.35 + 0.65 * macro_field)
 
     return {
         "passed": len(violations) == 0,

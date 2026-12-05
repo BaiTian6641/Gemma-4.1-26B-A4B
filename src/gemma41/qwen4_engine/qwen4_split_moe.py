@@ -457,12 +457,19 @@ class Qwen4SurgicalMoEBank(nn.Module):
         return updated_matrices
 
     def export_expert_nvfp4(self, eid: int) -> PackedNVFP4Expert:
-        """Return exact NVFP4 tensors for expert `eid` (freshly packed if trainable specialist, byte-exact original if frozen)."""
+        """Return exact NVFP4 tensors for expert `eid` (freshly packed if trainable specialist, byte-exact original if frozen).
+
+        Shares exact `max(gate_s2, up_s2)` across `gate_proj` and `up_proj` so vLLM's fused `w13`
+        NVFP4 GEMM loads with ZERO `requantize_with_max_scale` double-quantization loss!
+        """
         eid_i = int(eid)
         if eid_i in self.active_masters:
             m_gate, m_up, m_down = self.active_masters[eid_i]
-            gd = m_gate.export_modelopt_nvfp4()
-            ud = m_up.export_modelopt_nvfp4()
+            g_amax = float(m_gate.dequantize(dtype=torch.float32).abs().amax().item())
+            u_amax = float(m_up.dequantize(dtype=torch.float32).abs().amax().item())
+            shared_w13_s2 = torch.tensor(max(1e-12, max(g_amax, u_amax) / (6.0 * 448.0)), dtype=torch.float32)
+            gd = m_gate.export_modelopt_nvfp4(fixed_weight_scale_2=shared_w13_s2)
+            ud = m_up.export_modelopt_nvfp4(fixed_weight_scale_2=shared_w13_s2)
             dd = m_down.export_modelopt_nvfp4()
             return PackedNVFP4Expert(
                 gate_u8=gd["weight"].cpu(), gate_s=gd["weight_scale"].cpu(), gate_s2=gd["weight_scale_2"].cpu(),

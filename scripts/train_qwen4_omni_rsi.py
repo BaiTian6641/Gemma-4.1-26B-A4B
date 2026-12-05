@@ -39,18 +39,50 @@ from gemma41.qwen4_engine import (
 from gemma41.rolling_shuffle import WindowedSampleMixer
 
 
-def _tokenize_chat_record(tok: Any, rec: dict[str, Any], max_seq_len: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Encode a chat record with strict assistant-only label masking (`-100` on system/user/tool turns)."""
+def _split_think_into_reasoning_content(msg: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Extract `<think>...</think>` or `reasoning` into Qwen4's native `reasoning_content` field.
+
+    CRITICAL Qwen4 Template Invariant:
+    Qwen4's Jinja template prepends `<think></think>` to any assistant turn lacking `reasoning_content`!
+    Splitting `<think>...</think>` cleanly into `reasoning_content` + passing exact `enable_thinking=True/False`
+    prevents accidental empty-think (`<think></think>`) collapse under `Reasoning effort is set to high.`!
+    """
+    m = dict(msg)
+    if m.get("role") != "assistant":
+        return m, False
+    rc = str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+    body = str(m.get("content") or "")
+    if not rc and "<think>" in body and "</think>" in body:
+        i0 = body.find("<think>")
+        i1 = body.find("</think>", i0 + len("<think>"))
+        if i0 != -1 and i1 != -1:
+            rc = body[i0 + len("<think>") : i1].strip()
+            body = (body[:i0] + body[i1 + len("</think>") :]).strip()
+    if rc:
+        m["reasoning_content"] = rc
+        m["content"] = body
+        return m, True
+    m.pop("reasoning_content", None)
+    m["content"] = body
+    return m, False
+
+
+def _tokenize_chat_record(
+    tok: Any,
+    rec: dict[str, Any],
+    max_seq_len: int,
+    *,
+    force_enable_thinking: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Encode a Qwen4 chat record with exact native `reasoning_content` + `enable_thinking` & assistant-only masking."""
     msgs = rec.get("messages")
     if not isinstance(msgs, list) or len(msgs) < 2:
-        # Fallback for prompt/response schemas
         prompt = rec.get("prompt") or rec.get("instruction") or ""
         resp = rec.get("response") or rec.get("output") or rec.get("chosen") or ""
         if not prompt or not resp:
             return None
         msgs = [{"role": "user", "content": str(prompt)}, {"role": "assistant", "content": str(resp)}]
 
-    # Build prefix up to last assistant turn and full sequence
     last_asst = -1
     for idx in range(len(msgs) - 1, -1, -1):
         if msgs[idx].get("role") == "assistant":
@@ -59,14 +91,43 @@ def _tokenize_chat_record(tok: Any, rec: dict[str, Any], max_seq_len: int) -> tu
     if last_asst <= 0:
         return None
 
-    prefix_msgs = msgs[:last_asst]
-    full_msgs = msgs[: last_asst + 1]
+    norm_msgs: list[dict[str, Any]] = []
+    last_has_think = False
+    for idx, m in enumerate(msgs[: last_asst + 1]):
+        nm, has_t = _split_think_into_reasoning_content(m)
+        norm_msgs.append(nm)
+        if idx == last_asst:
+            last_has_think = has_t
+
+    use_thinking = last_has_think if force_enable_thinking is None else bool(force_enable_thinking)
+    prefix_msgs = norm_msgs[:last_asst]
+    full_msgs = norm_msgs[: last_asst + 1]
     try:
-        prefix_text = tok.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
-        full_text = tok.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+        prefix_text = tok.apply_chat_template(
+            prefix_msgs,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=use_thinking,
+        )
+        full_text = tok.apply_chat_template(
+            full_msgs,
+            tokenize=False,
+            add_generation_prompt=False,
+            enable_thinking=use_thinking,
+        )
+        if use_thinking and "<think></think><think>" in full_text:
+            raise ValueError("Malformed double <think> detected in Qwen4 chat template rendering!")
+    except TypeError:
+        # Fallback for non-Qwen4 tokenizers without `enable_thinking` kwarg
+        try:
+            prefix_text = tok.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
+            full_text = tok.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
+        except Exception:
+            prefix_text = "\n".join(f"{m['role']}: {m['content']}" for m in prefix_msgs) + "\nassistant: "
+            full_text = prefix_text + str(full_msgs[last_asst].get("content", ""))
     except Exception:
         prefix_text = "\n".join(f"{m['role']}: {m['content']}" for m in prefix_msgs) + "\nassistant: "
-        full_text = prefix_text + str(msgs[last_asst].get("content", ""))
+        full_text = prefix_text + str(full_msgs[last_asst].get("content", ""))
 
     pref_ids = tok(prefix_text, add_special_tokens=False).input_ids
     full_ids = tok(full_text, add_special_tokens=False).input_ids
@@ -392,8 +453,22 @@ def main() -> None:
         valid_pairs = 0
         for mb in range(args.grad_accum):
             item = pairs[(step * args.grad_accum + mb) % len(pairs)]
-            ch_pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": item["chosen"]}]}, args.max_seq_len)
-            rj_pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": item["rejected"]}]}, args.max_seq_len)
+            # Keep IDENTICAL prompt conditioning (`enable_thinking=True` if BOTH have `<think>`, else `False` for fast-path Voice!)
+            ch_txt = str(item["chosen"])
+            rj_txt = str(item["rejected"])
+            pair_has_think = ("<think>" in ch_txt and "</think>" in ch_txt) and ("<think>" in rj_txt and "</think>" in rj_txt)
+            ch_pair = _tokenize_chat_record(
+                tok,
+                {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": ch_txt}]},
+                args.max_seq_len,
+                force_enable_thinking=pair_has_think,
+            )
+            rj_pair = _tokenize_chat_record(
+                tok,
+                {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": rj_txt}]},
+                args.max_seq_len,
+                force_enable_thinking=pair_has_think,
+            )
             if ch_pair is None or rj_pair is None:
                 continue
             ch_ids, ch_lbl = ch_pair

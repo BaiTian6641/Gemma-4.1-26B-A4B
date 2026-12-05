@@ -703,7 +703,7 @@ def generate_disjoint_q4b_concentrated_corpus(
         cnt = word.lower().count(ch)
         marked = "-".join(f"[{c}]" if c.lower() == ch else c for c in word)
         q_c = f'Count how many "{ch}"s are in "{word}".'
-        chosen_c = f"**{cnt}** (`{marked}`)."
+        chosen_c = f"<think>\nSpell it once: {marked} -> {cnt}. Done.\n</think>\n**{cnt}** (`{marked}`)."
         rejected_c = (
             f"<think>\nLet me carefully analyze the word {word}. First letter is {word[0]}. Wait, let me double check. "
             f"Let me recount from the beginning: 1, 2... Hold on, let me re-verify whether uppercase or lowercase matters. "
@@ -720,7 +720,7 @@ def generate_disjoint_q4b_concentrated_corpus(
             q_d = f"Which is bigger: {v1}.{lo}8 or {v1}.{hi}?"
             _emit_orpo(
                 q_d,
-                f"**{v1}.{hi}** (tenths digit {hi} > {lo}).",
+                f"<think>\nCompare tenths place: {hi} > {lo}, so {v1}.{hi} > {v1}.{lo}8. Done.\n</think>\n**{v1}.{hi}** (tenths digit {hi} > {lo}).",
                 f"<think>\nWait, let me double check if this is software version numbering or decimals. Hold on, let me re-verify. "
                 f"In semver {lo}8 > {hi}, wait no, usually people mean math. Let me double check both cases exhaustively...\n</think>\n"
                 f"Certainly! It is worth noting that depending on context, let's delve into a comprehensive comparison of {v1}.{lo}8 and {v1}.{hi}...",

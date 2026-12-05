@@ -329,6 +329,25 @@ def _run_agent_episode(
                 b64 = _encode_png_b64(png_p)
                 if b64:
                     pending_images.append((str(png_p.name), b64))
+            # Enforce REAL hard context compaction when the agent seals `context_compact_checkpoint`!
+            if tname == "context_compact_checkpoint" and res.get("ok"):
+                ledger_txt = (ws_root / "STATE_LEDGER.json").read_text(encoding="utf-8", errors="replace") if (ws_root / "STATE_LEDGER.json").is_file() else "{}"
+                nb_txt = (ws_root / "LAB_NOTEBOOK.md").read_text(encoding="utf-8", errors="replace") if (ws_root / "LAB_NOTEBOOK.md").is_file() else ""
+                sys_m = messages[0]
+                messages[:] = [
+                    sys_m,
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[HARD CONTEXT COMPACTION BARRIER SEALED: `{res.get('checkpoint_sealed')}`]\n"
+                            f"All prior chat turns have been discarded. Resume strictly from your compact working memory:\n\n"
+                            f"### `STATE_LEDGER.json`\n```json\n{ledger_txt.strip()}\n```\n\n"
+                            f"### `LAB_NOTEBOOK.md`\n```markdown\n{nb_txt.strip()}\n```\n\n"
+                            "Continue with the next stage (e.g. call `eco_fetch_order` or verify remaining files)."
+                        ),
+                    },
+                ]
+                break
 
         if pending_images:
             # Attach the latest rendered layout/4-panel PNG for live visual VLM inspection
