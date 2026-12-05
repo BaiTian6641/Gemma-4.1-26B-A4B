@@ -403,8 +403,8 @@ def test_gate7_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() ->
         for i in range(4):
             w0 = torch.randn(64, 128) * 0.1
             g0 = torch.randn(64, 128, dtype=torch.bfloat16) * 0.05
-            masters_b.append(Block16FP8MasterMatrix.from_fp32(w0))
-            masters_s.append(Block16FP8MasterMatrix.from_fp32(w0))
+            masters_b.append(Block16FP8MasterMatrix.from_float(w0))
+            masters_s.append(Block16FP8MasterMatrix.from_float(w0))
             grads.append(g0)
             keys.append(f"L20_E{i}_gate")
 
