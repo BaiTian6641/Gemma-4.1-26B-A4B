@@ -1177,6 +1177,27 @@
           "endpoint": "http://127.0.0.1:8000/v1",
           "launch_cmd": "bash scripts/serve_qwen4_vllm_maxperf.sh work/export_qwen4_omni_rsi_nvfp4"
         }
+      },
+      "q28_1_v3_neuro_loop_systems_and_weekend_autonomous_rsi": {
+        "status": "launched_autonomous_weekend_round3_and_round4_to_hf_open_weights",
+        "decision_id": "Q28.1",
+        "master_plan": "docs/QWEN4_V3_NEURO_LOOP_SYSTEMS_RSI_MASTER_PLAN.md",
+        "bio_research_spec": "docs/BIO_INSPIRED_NEURO_LOOP_ARCHITECTURE_RESEARCH.md",
+        "orchestrator": "scripts/run_qwen4_weekend_v3_autonomous_rsi.sh",
+        "target_hf_open_weights_repo": "https://huggingface.co/TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+        "scaleup_v2_new_zero_contamination_baselines": {
+          "esp32_s3_mcu_gcc_sandbox_and_bringup": {"passed": "10/10 (100.00%)", "c_sandbox": "5/5", "hw_fw_diagnostic": "5/5"},
+          "official_hle_verified_n64_12k_s1": {"passed": "14/64 (21.88%)", "bio_med": "4/8 (50%)", "physics": "2/8 (25%)", "cs_ai": "2/8 (25%)", "engineering": "2/8 (25%)", "humanities": "2/8 (25%)", "chem": "1/8 (12.5%)", "math": "1/8 (12.5%)"},
+          "official_hle_rolling_n36_12k_s1": {"passed": "4/36 (11.11%)", "physics": "2/4 (50%)", "multimodal": "1/14 (7.14%)"},
+          "hle_combined_n100": {"passed": "18/100 (18.00%)", "text_only": "19.77%", "mean_completion_tokens": 7025.4, "truncations": 1, "blocklist_entries_exported": 2395},
+          "guard_rsi_r3_harvest": {"admitted_verified_trajectories": 13, "chip_arch_mm": "7/7", "voice_v3_mean_feel": 0.9873, "onpolicy_anti_overthink_pairs": "12/18"}
+        },
+        "pre_launch_verification_receipts": {
+          "dual_blackwell_gpu_pytest_gates": "16/16 PASSED in 5.15s (Gate 1..8 incl. oHC SO(4), bPC no-cancellation, Triton NVFP4 3D 0-mismatch 40.5x pack, Batched APOLLO parity, and Gate 8 multi-pass checkpoint vs eager bit-exact grad parity!)",
+          "carbon_pro_adversarial_audit_round2": "UNCONDITIONAL GO (0 P0, 0 P1 remaining; all 5 Round-1 P0 bugs + 4 P1 polishes verified closed)",
+          "r3_anti_overfitting_shards": {"out_dir": "work/qwen4_v3_neuro_rsi_r3_shards", "clean_records": 4244, "orpo_pairs": 376, "esp32_mcu": 260, "general_diversity_replay_ratio": 0.6562, "hle_blocklist_entries": 2395, "contamination_blocked": 23, "benchmark_contamination_leaks": 0},
+          "real_35b_3step_q281_preflight": {"subspace_round": 1, "cumulative_specialists": "96/256", "active_trainable": "64/256", "loss_drop": "1.3423 -> 1.0085 -> 0.5342", "peak_vram_cuda0_gb": 18.6, "cuda1_oom": false, "checkpoint_gb": 13.14, "elapsed_s": 333.8}
+        }
       }
     },
     "phases": {
@@ -1185,7 +1206,8 @@
       "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_plus_q4b_2932_records",
       "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "completed_clean_v1_verified",
       "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "completed_scaleup_v2_320_stage1_48_stage2_360_dspark",
-      "phase_q5_full_zero_contamination_audit_and_release": "completed_scaleup_v2_verified_and_live_on_vllm_mtp3"
+      "phase_q5_full_zero_contamination_audit_and_release": "completed_scaleup_v2_verified_and_live_on_vllm_mtp3",
+      "phase_q6_q28_1_bicortical_weekend_rsi_and_hf_open_weights": "running_detached_round3_96_to_round4_128_and_hf_publish"
     }
   }
 }
