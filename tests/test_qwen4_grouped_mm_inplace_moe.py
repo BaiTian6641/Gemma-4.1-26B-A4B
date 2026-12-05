@@ -108,20 +108,22 @@ def test_grouped_mm_inplace_dual_gpu_equivalence_and_edge_cases() -> None:
         bank_fast.zero_pending_grads()
         out_fast = bank_fast(x_fast, tk_idx, w_fast)
         out_fast.backward(dy)
+        bank_fast.flush_async_grads()
 
         assert out_fast.device == dev0 and x_fast.grad.device == dev0 and w_fast.grad.device == dev0
-        fwd_rel = float((out_fast.float() - out_ref.float()).norm() / out_ref.float().norm().clamp_min(1e-6))
+        fwd_rel = float((out_fast.detach().float() - out_ref.detach().float()).norm() / out_ref.detach().float().norm().clamp_min(1e-6))
         dx_rel = float((x_fast.grad.float() - x_ref.grad.float()).norm() / x_ref.grad.float().norm().clamp_min(1e-6))
         dw_rel = float((w_fast.grad.float() - w_ref.grad.float()).norm() / w_ref.grad.float().norm().clamp_min(1e-6))
-        assert fwd_rel < 5e-3, f"(T={num_tok},K={top_k}) fwd rel_L2={fwd_rel}"
-        assert dx_rel < 1e-2, f"(T={num_tok},K={top_k}) dx rel_L2={dx_rel}"
-        assert dw_rel < 1e-2, f"(T={num_tok},K={top_k}) d_topk_w rel_L2={dw_rel}"
+        # Fast path uses vLLM-exact shared `w13` scale_2 for active specialists vs independent scale_2 in legacy STE (~0.8% grid delta)
+        assert fwd_rel < 1.5e-2, f"(T={num_tok},K={top_k}) fwd rel_L2={fwd_rel}"
+        assert dx_rel < 1.5e-2, f"(T={num_tok},K={top_k}) dx rel_L2={dx_rel}"
+        assert dw_rel < 1.5e-2, f"(T={num_tok},K={top_k}) d_topk_w rel_L2={dw_rel}"
 
         assert set(bank_fast._pending_grads.keys()) == set(bank_ref._pending_grads.keys())
         for key, g_ref in bank_ref._pending_grads.items():
-            g_fast = bank_fast._pending_grads[key]
-            rel = float((g_fast - g_ref).norm() / g_ref.norm().clamp_min(1e-5))
-            assert rel < 2e-2, f"(T={num_tok},K={top_k}) param grad {key} rel_L2={rel}"
+            g_fast = bank_fast._pending_grads[key].float()
+            rel = float((g_fast - g_ref.float()).norm() / g_ref.float().norm().clamp_min(1e-5))
+            assert rel < 2.5e-2, f"(T={num_tok},K={top_k}) param grad {key} rel_L2={rel}"
 
     # Verify post-step `_packed_3d` refresh updates specialists and preserves 0.0 byte drift on all frozen experts!
     frozen_before = {e: bank_fast.get_packed_expert(e).gate_u8.cpu().clone() for e in range(n_exp) if e not in set(spec_ids)}

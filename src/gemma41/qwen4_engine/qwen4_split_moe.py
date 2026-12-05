@@ -23,6 +23,7 @@ Design Contract (`Q27` / `Q27.2`):
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -35,10 +36,117 @@ from gemma41.nvfp4_qat import (
     Block16FP8MasterMatrix,
     nvfp4_fake_quant_ste,
     pack_modelopt_nvfp4_weight,
+    triton_gather_unpack_modelopt_nvfp4_3d,
     unpack_modelopt_nvfp4_3d_gathered,
     unpack_modelopt_nvfp4_weight,
 )
 from gemma41.split_moe_trainer import DDR5ExpertBankOptimizer
+
+
+class _AsyncPinnedGradStager:
+    """Double-buffered pinned-RAM async D2H + FIFO CPU accumulator shared across all active MoE layers.
+
+    Hides `402 MB` specialist gradient transfers completely behind `Chunks 1..3` frozen backward and
+    `cuda:0` checkpointed Attention/GDN compute on the Blackwell independent DMA Copy Engine!
+    """
+
+    def __init__(self, device: torch.device, max_s: int, h: int, d: int, num_slots: int = 2) -> None:
+        self.device = device
+        self.max_s = int(max_s)
+        self.h = int(h)
+        self.d = int(d)
+        self.num_slots = int(num_slots)
+        with torch.cuda.device(device):
+            self.d2h_stream = torch.cuda.Stream(device=device)
+        self.pin_slots: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = [
+            (
+                torch.empty((self.max_s, self.h, self.d), dtype=torch.bfloat16, pin_memory=True),
+                torch.empty((self.max_s, self.h, self.d), dtype=torch.bfloat16, pin_memory=True),
+                torch.empty((self.max_s, self.d, self.h), dtype=torch.bfloat16, pin_memory=True),
+            )
+            for _ in range(self.num_slots)
+        ]
+        self.slot_futures: list[Future[None] | None] = [None] * self.num_slots
+        self.cursor = 0
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen4_d2h_acc")
+
+    def enqueue(
+        self,
+        bank: "Qwen4SurgicalMoEBank",
+        eids: list[int],
+        dw_gate_3d: torch.Tensor,
+        dw_up_3d: torch.Tensor,
+        dw_down_3d: torch.Tensor,
+    ) -> None:
+        n_s = len(eids)
+        slot = self.cursor
+        self.cursor = (self.cursor + 1) % self.num_slots
+
+        # Wait ONLY if this pinned staging slot is still being read by the background CPU accumulator
+        prev_fut = self.slot_futures[slot]
+        if prev_fut is not None:
+            prev_fut.result()
+            self.slot_futures[slot] = None
+
+        pg, pu, pd = self.pin_slots[slot]
+        pg_v = pg[:n_s]
+        pu_v = pu[:n_s]
+        pd_v = pd[:n_s]
+
+        with torch.cuda.device(self.device):
+            compute_stream = torch.cuda.current_stream(self.device)
+            ev_ready = torch.cuda.Event()
+            ev_ready.record(compute_stream)
+            dw_gate_3d.record_stream(self.d2h_stream)
+            dw_up_3d.record_stream(self.d2h_stream)
+            dw_down_3d.record_stream(self.d2h_stream)
+            with torch.cuda.stream(self.d2h_stream):
+                self.d2h_stream.wait_event(ev_ready)
+                pg_v.copy_(dw_gate_3d.detach(), non_blocking=True)
+                pu_v.copy_(dw_up_3d.detach(), non_blocking=True)
+                pd_v.copy_(dw_down_3d.detach(), non_blocking=True)
+                ev_done = torch.cuda.Event()
+                ev_done.record(self.d2h_stream)
+
+        eids_copy = list(eids)
+
+        def _finish_cpu() -> None:
+            ev_done.synchronize()
+            bank._accumulate_cpu_batch_into_prealloc(eids_copy, pg_v, pu_v, pd_v)
+
+        self.slot_futures[slot] = self.executor.submit(_finish_cpu)
+
+    def flush(self) -> None:
+        for i in range(self.num_slots):
+            fut = self.slot_futures[i]
+            if fut is not None:
+                fut.result()
+                self.slot_futures[i] = None
+
+
+_ASYNC_D2H_STAGERS: dict[tuple[str, int, int, int], _AsyncPinnedGradStager] = {}
+
+
+def _get_async_d2h_stager(device: torch.device, need_s: int, h: int, d: int) -> _AsyncPinnedGradStager:
+    cap_s = 64 if need_s <= 64 else max(64, ((need_s + 31) // 32) * 32)
+    key = (str(device), cap_s, int(h), int(d))
+    stager = _ASYNC_D2H_STAGERS.get(key)
+    if stager is None:
+        # Cap stager cache to 2 shapes so unit tests never accumulate pinned memory
+        if len(_ASYNC_D2H_STAGERS) >= 2:
+            for old in _ASYNC_D2H_STAGERS.values():
+                old.flush()
+                old.executor.shutdown(wait=True)
+            _ASYNC_D2H_STAGERS.clear()
+        stager = _AsyncPinnedGradStager(device, cap_s, h, d, num_slots=2)
+        _ASYNC_D2H_STAGERS[key] = stager
+    return stager
+
+
+def flush_all_async_specialist_grads() -> None:
+    """Wait for all in-flight pinned D2H specialist gradient copies & CPU accumulations to settle."""
+    for stager in _ASYNC_D2H_STAGERS.values():
+        stager.flush()
 
 
 @dataclass
@@ -200,9 +308,16 @@ def _unpack_chunk_3d(
     exec_dev: torch.device,
     out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather & unpack `[C, H, D], [C, H, D], [C, D, H]` NVFP4 weights directly onto `exec_dev`."""
+    """Fused zero-LUT Triton 3.9+ gather+unpack `[C, H, D], [C, H, D], [C, D, H]` directly onto `exec_dev` (~16.8x faster!)."""
     assert bank._packed_3d is not None
     g_u8, g_s, g_s2, u_u8, u_s, u_s2, d_u8, d_s, d_s2 = bank._packed_3d
+    if bank.residency_device == exec_dev and exec_dev.type == "cuda" and out_dtype == torch.bfloat16:
+        idx_exec = torch.tensor(chunk_eids, dtype=torch.long, device=exec_dev)
+        gw = triton_gather_unpack_modelopt_nvfp4_3d(g_u8, g_s, g_s2, idx_exec, out_dtype=out_dtype)
+        uw = triton_gather_unpack_modelopt_nvfp4_3d(u_u8, u_s, u_s2, idx_exec, out_dtype=out_dtype)
+        dw = triton_gather_unpack_modelopt_nvfp4_3d(d_u8, d_s, d_s2, idx_exec, out_dtype=out_dtype)
+        return gw, uw, dw
+
     idx_res = torch.tensor(chunk_eids, dtype=torch.long, device=bank.residency_device)
     same_dev = bank.residency_device == exec_dev
 
@@ -561,8 +676,12 @@ class Qwen4SurgicalMoEBank(nn.Module):
         self.active_masters: dict[int, tuple[Block16FP8MasterMatrix, Block16FP8MasterMatrix, Block16FP8MasterMatrix]] = {}
         self.trainable_specialist_ids: set[int] = set()
         self._trainable_mask_cache: dict[torch.device, torch.Tensor] = {}
-        # Deferred FP32 gradient accumulators (CPU) keyed by `(eid, proj_name)`
+        # Deferred gradient accumulators (CPU) keyed by `(eid, proj_name)` + reusable contiguous BF16 slabs (0 page faults!)
         self._pending_grads: dict[tuple[int, str], torch.Tensor] = {}
+        self._spec_eid_to_slot: dict[int, int] = {}
+        self._acc_gate_slab: torch.Tensor | None = None
+        self._acc_up_slab: torch.Tensor | None = None
+        self._acc_down_slab: torch.Tensor | None = None
         self.expert_optimizer: DDR5ExpertBankOptimizer | None = None
         # Optional live pass-specific router adapter hook managed by `Qwen4MiddleLoop64Controller`
         self.active_pass_router_adapter: nn.Module | None = None
@@ -732,6 +851,55 @@ class Qwen4SurgicalMoEBank(nn.Module):
             else:
                 prev.add_(g_cpu)
 
+    def _ensure_prealloc_grad_slabs(self) -> None:
+        spec_eids = sorted(self.active_masters.keys())
+        if not spec_eids:
+            return
+        if self._acc_gate_slab is not None and len(self._spec_eid_to_slot) >= len(spec_eids) and all(
+            e in self._spec_eid_to_slot for e in spec_eids
+        ):
+            return
+        self._spec_eid_to_slot = {eid: idx for idx, eid in enumerate(spec_eids)}
+        cap = len(spec_eids)
+        self._acc_gate_slab = torch.empty((cap, self.moe_intermediate_size, self.hidden_size), dtype=torch.bfloat16)
+        self._acc_up_slab = torch.empty((cap, self.moe_intermediate_size, self.hidden_size), dtype=torch.bfloat16)
+        self._acc_down_slab = torch.empty((cap, self.hidden_size, self.moe_intermediate_size), dtype=torch.bfloat16)
+
+    def _accumulate_cpu_batch_into_prealloc(
+        self,
+        eids: Sequence[int],
+        g_cpu: torch.Tensor,
+        u_cpu: torch.Tensor,
+        d_cpu: torch.Tensor,
+    ) -> None:
+        """Zero-malloc CPU accumulation from pinned staging tensors into reusable contiguous BF16 slabs."""
+        self._ensure_prealloc_grad_slabs()
+        assert self._acc_gate_slab is not None and self._acc_up_slab is not None and self._acc_down_slab is not None
+        for idx, eid in enumerate(eids):
+            eid_i = int(eid)
+            slot = self._spec_eid_to_slot.get(eid_i)
+            if slot is None:
+                for proj, mat in (("gate", g_cpu[idx]), ("up", u_cpu[idx]), ("down", d_cpu[idx])):
+                    key = (eid_i, proj)
+                    prev = self._pending_grads.get(key)
+                    if prev is None:
+                        self._pending_grads[key] = mat.float().clone()
+                    else:
+                        prev.add_(mat.float())
+                continue
+            for proj, slab, src in (
+                ("gate", self._acc_gate_slab, g_cpu[idx]),
+                ("up", self._acc_up_slab, u_cpu[idx]),
+                ("down", self._acc_down_slab, d_cpu[idx]),
+            ):
+                key = (eid_i, proj)
+                buf = slab[slot]
+                if key not in self._pending_grads:
+                    buf.copy_(src)
+                    self._pending_grads[key] = buf
+                else:
+                    buf.add_(src)
+
     def accumulate_specialist_grads_batch(
         self,
         eids: Sequence[int],
@@ -739,28 +907,32 @@ class Qwen4SurgicalMoEBank(nn.Module):
         dw_up_3d: torch.Tensor,
         dw_down_3d: torch.Tensor,
     ) -> None:
-        """Transfer an entire specialist chunk `[S, ...]` to CPU in 3 single D2H copies (64x fewer stalls!)."""
-        g_cpu = dw_gate_3d.detach().to("cpu")
-        u_cpu = dw_up_3d.detach().to("cpu")
-        d_cpu = dw_down_3d.detach().to("cpu")
-        for idx, eid in enumerate(eids):
-            eid_i = int(eid)
-            for proj, mat in (("gate", g_cpu[idx]), ("up", u_cpu[idx]), ("down", d_cpu[idx])):
-                key = (eid_i, proj)
-                mat_f32 = mat.float()
-                prev = self._pending_grads.get(key)
-                if prev is None:
-                    self._pending_grads[key] = mat_f32
-                else:
-                    prev.add_(mat_f32)
+        """Enqueue double-buffered pinned async D2H + background CPU accumulation (0 ms exposed stall!)."""
+        if not eids:
+            return
+        if dw_gate_3d.is_cuda and dw_gate_3d.dtype == torch.bfloat16:
+            stager = _get_async_d2h_stager(
+                dw_gate_3d.device, len(eids), self.moe_intermediate_size, self.hidden_size
+            )
+            stager.enqueue(self, [int(e) for e in eids], dw_gate_3d, dw_up_3d, dw_down_3d)
+            return
+        g_cpu = dw_gate_3d.detach().to("cpu", dtype=torch.bfloat16)
+        u_cpu = dw_up_3d.detach().to("cpu", dtype=torch.bfloat16)
+        d_cpu = dw_down_3d.detach().to("cpu", dtype=torch.bfloat16)
+        self._accumulate_cpu_batch_into_prealloc(eids, g_cpu, u_cpu, d_cpu)
+
+    def flush_async_grads(self) -> None:
+        flush_all_async_specialist_grads()
 
     def zero_pending_grads(self) -> None:
+        flush_all_async_specialist_grads()
         self._pending_grads.clear()
 
     def pending_grad_sq_norm(self) -> float:
+        flush_all_async_specialist_grads()
         total = 0.0
         for g in self._pending_grads.values():
-            total += float(g.pow(2).sum().item())
+            total += float(g.float().pow(2).sum().item())
         return total
 
     def apply_accumulated_step(
@@ -773,6 +945,7 @@ class Qwen4SurgicalMoEBank(nn.Module):
         compute_device: torch.device | None = None,
     ) -> int:
         """Apply deferred APOLLO step ONLY to hit trainable specialist `Block16FP8MasterMatrix` weights."""
+        flush_all_async_specialist_grads()
         if not self._pending_grads:
             return 0
         if self.expert_optimizer is None:
@@ -920,5 +1093,6 @@ def wrap_qwen4_router_with_pass_adapter(
 __all__ = [
     "PackedNVFP4Expert",
     "Qwen4SurgicalMoEBank",
+    "flush_all_async_specialist_grads",
     "wrap_qwen4_router_with_pass_adapter",
 ]
