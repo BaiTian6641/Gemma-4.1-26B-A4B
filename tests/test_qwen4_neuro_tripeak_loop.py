@@ -150,24 +150,36 @@ def test_gate2_q281_two_step_nonzero_gradients_all_new_modules() -> None:
     assert float(ctrl.ouro_qexit.out_head.weight.grad.abs().max()) > 0.0
     opt.step()
 
-    # Step 2: after 1 optimizer step opens outer gates, ALL interior Q28.1 modules MUST have strictly non-zero grads!
+    # Step 2: bridge_pass2.alpha_gate is now non-zero -> top-down hub_alpha_gates[3..7] & BAC/Thalamic grads open!
     opt.zero_grad()
     h2, tel2 = ctrl.forward_layers(
         layers, x0, _call, enable_mp_subloop=True, enable_mp_formulation=True, enable_plan_peak=True,
         mp_micro_iters=2, force_mp_mask=force_all, force_plan_mask=force_all,
     )
     (h2.pow(2).mean() + 0.1 * tel2["aux_losses"]["ouro_halt_loss"]).backward()
+    assert float(ctrl.cortical_vertical_mhc.hub_alpha_gates[3:8].grad.abs().max().item()) > 0.0
+    opt.step()
+
+    # Step 3: top-down hub_alpha_gates[3..7] & gamma_bac/alpha_dyn are now non-zero -> ALL interior Q28.1 params live!
+    opt.zero_grad()
+    h3, tel3 = ctrl.forward_layers(
+        layers, x0, _call, enable_mp_subloop=True, enable_mp_formulation=True, enable_plan_peak=True,
+        mp_micro_iters=2, force_mp_mask=force_all, force_plan_mask=force_all,
+    )
+    (h3.pow(2).mean() + 0.1 * tel3["aux_losses"]["ouro_halt_loss"]).backward()
     for name, param in (
         ("dend_out", ctrl.cortical_vertical_mhc.dend_out.weight),
         ("td_up", ctrl.cortical_vertical_mhc.td_up.weight),
+        ("td_down", ctrl.cortical_vertical_mhc.td_down.weight),
         ("precision_logits", ctrl.cortical_vertical_mhc.precision_logits),
         ("gamma_bac", ctrl.bridge_pass2.gamma_bac),
         ("alpha_dyn", ctrl.bridge_pass2.alpha_dyn),
+        ("w_quat", ctrl.bac_trunk.w_quat.weight),
         ("U_thal_L20", ctrl.thalamic_bus.layer_router_up["20"].weight),
         ("v_inh", ctrl.thalamic_bus.v_inh.weight),
         ("v_pv", ctrl.thalamic_bus.v_pv.weight),
     ):
-        assert param.grad is not None and float(param.grad.abs().max().item()) > 0.0, f"Dead branch on {name} at Step 2!"
+        assert param.grad is not None and float(param.grad.abs().max().item()) > 0.0, f"Dead branch on {name} at Step 3!"
 
 
 def test_gate3_q281_birkhoff_and_ohc_so4_bac_non_expansive_across_4_iters() -> None:
