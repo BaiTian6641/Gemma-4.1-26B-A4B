@@ -221,3 +221,81 @@ def test_chunked_voice_v3_loss_matches_full_vocab_exact() -> None:
     chunk_loss.backward()
     assert torch.allclose(ch_h1.grad, ch_h2.grad, atol=1e-5, rtol=1e-4)
     assert torch.allclose(rj_h1.grad, rj_h2.grad, atol=1e-5, rtol=1e-4)
+
+
+def test_export_modelopt_mixed_preserves_tiktoken_shapes_and_frozen_shards(tmp_path) -> None:
+    import json
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    import torch.nn as nn
+    from gemma41.qwen4_engine.qwen4_loader import LoadedQwen4SurgicalBundle, Qwen4SurgicalFreezeConfig
+    from gemma41.qwen4_engine.qwen4_quant import Qwen4MXFP8Linear, pack_mxfp8_weight
+
+    src = tmp_path / "src_model"
+    src.mkdir()
+    (src / "tiktoken.model").write_bytes(b"FAKE_TIKTOKEN_VOCAB")
+    (src / "tokenizer-compat").mkdir()
+    (src / "tokenizer-compat" / "compat.json").write_text('{"ok": true}', encoding="utf-8")
+    (src / "config.json").write_text('{"model_type": "qwen4"}', encoding="utf-8")
+
+    # Shard 1: completely frozen tensor
+    s1 = {"model.language_model.embed_tokens.weight": torch.randn(16, 32, dtype=torch.bfloat16)}
+    save_file(s1, str(src / "model-00001-of-00002.safetensors"))
+
+    # Shard 2: trainable MXFP8 + BF16 router
+    w_init = torch.randn(32, 64, dtype=torch.bfloat16)
+    q8, sc8 = pack_mxfp8_weight(w_init)
+    gate_w = torch.randn(8, 32, dtype=torch.bfloat16)
+    s2 = {
+        "model.language_model.layers.12.self_attn.q_proj.weight": q8,
+        "model.language_model.layers.12.self_attn.q_proj.weight_scale": sc8,
+        "model.language_model.layers.12.mlp.gate.weight": gate_w,
+    }
+    save_file(s2, str(src / "model-00002-of-00002.safetensors"))
+    wm = {
+        **{k: "model-00001-of-00002.safetensors" for k in s1},
+        **{k: "model-00002-of-00002.safetensors" for k in s2},
+    }
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}), encoding="utf-8")
+
+    # Build minimal dummy LM with matching wrapped router & MXFP8 linear
+    class _DummyGate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base_gate = nn.Linear(32, 8, bias=False, dtype=torch.bfloat16)
+
+    class _DummyLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleDict({"12": nn.ModuleDict({"mlp": nn.ModuleDict({"gate": _DummyGate()})})})
+
+    lm = _DummyLM()
+    mx = Qwen4MXFP8Linear(w_init + 0.1, ste_enabled=True)
+    bundle = LoadedQwen4SurgicalBundle(
+        model_dir=src,
+        config=None,
+        tokenizer=None,
+        lm=lm,
+        lm_head=nn.Linear(32, 16, bias=False),
+        moe_banks=[],
+        mxfp8_modules={"model.language_model.layers.12.self_attn.q_proj": mx},
+        weight_map=wm,
+        shard_handles={},
+        device=torch.device("cpu"),
+        secondary_device=None,
+        freeze_cfg=Qwen4SurgicalFreezeConfig(),
+    )
+
+    out = tmp_path / "exported"
+    res = bundle.export_modelopt_mixed_vllm_checkpoint(out)
+    assert res["shards"] == 2
+    assert res["overridden_tensors"] == 3
+    assert res["passthrough_frozen_tensors"] == 1
+    assert (out / "tiktoken.model").read_bytes() == b"FAKE_TIKTOKEN_VOCAB"
+    assert (out / "tokenizer-compat" / "compat.json").exists()
+    assert (out / "model.safetensors.index.json").exists()
+    assert (out / "model-00001-of-00002.safetensors").read_bytes() == (src / "model-00001-of-00002.safetensors").read_bytes()
+    with safe_open(str(out / "model-00002-of-00002.safetensors"), framework="pt", device="cpu") as sf:
+        assert sf.get_tensor("model.language_model.layers.12.self_attn.q_proj.weight").dtype == torch.float8_e4m3fn
+        assert sf.get_tensor("model.language_model.layers.12.self_attn.q_proj.weight_scale").dtype == torch.uint8
+        assert sf.get_tensor("model.language_model.layers.12.mlp.gate.weight").dtype == torch.bfloat16

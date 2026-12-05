@@ -582,9 +582,13 @@ class LoadedQwen4SurgicalBundle:
         out_dir.mkdir(parents=True, exist_ok=True)
         t0 = time.perf_counter()
 
-        # Copy metadata/tokenizer/config json files
+        # Copy ALL non-safetensors metadata/tokenizer/config/tiktoken files & subdirectories (including model.safetensors.index.json, tiktoken.model, tokenizer-compat/)
         for fn in self.model_dir.iterdir():
-            if fn.is_file() and fn.suffix in (".json", ".txt", ".jinja", ".py") and fn.name != "model.safetensors.index.json":
+            if fn.name in (".cache", ".git") or fn.suffix == ".safetensors":
+                continue
+            if fn.is_dir():
+                shutil.copytree(fn, out_dir / fn.name, dirs_exist_ok=True)
+            elif fn.is_file():
                 shutil.copy2(fn, out_dir / fn.name)
 
         # Build override table for updated parameters only
@@ -624,23 +628,43 @@ class LoadedQwen4SurgicalBundle:
                 overrides[f"{ep}.down_proj.weight_scale"] = packed.down_s
                 overrides[f"{ep}.down_proj.weight_scale_2"] = packed.down_s2
 
-        writer = StreamingSafetensorsWriter(out_dir=out_dir, max_shard_bytes=max_shard_bytes)
+        import gc
+
         by_src: dict[str, list[str]] = {}
         for k, fn in self.weight_map.items():
             by_src.setdefault(fn, []).append(k)
 
         overridden_count = 0
         passthrough_count = 0
-        for src_fn in sorted(by_src.keys()):
-            with safe_open(str(self.model_dir / src_fn), framework="pt", device="cpu") as f:
-                for k in by_src[src_fn]:
+        total_bytes = 0
+        shard_names = sorted(by_src.keys())
+        for src_fn in shard_names:
+            src_path = self.model_dir / src_fn
+            dst_path = out_dir / src_fn
+            has_override = any(k in overrides for k in by_src[src_fn])
+            if not has_override:
+                shutil.copy2(src_path, dst_path)
+                passthrough_count += len(by_src[src_fn])
+                total_bytes += dst_path.stat().st_size
+                continue
+
+            writer = StreamingSafetensorsWriter(dst_path)
+            with safe_open(str(src_path), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    orig_t = f.get_tensor(k)
                     if k in overrides:
-                        writer.add_tensor(k, overrides[k])
+                        ov_t = overrides.pop(k)
+                        if ov_t.shape != orig_t.shape:
+                            ov_t = ov_t.reshape(orig_t.shape)
+                        if ov_t.dtype != orig_t.dtype:
+                            ov_t = ov_t.to(orig_t.dtype)
+                        writer.add_tensor(k, ov_t.contiguous())
                         overridden_count += 1
                     else:
-                        writer.add_tensor(k, f.get_tensor(k))
+                        writer.add_tensor(k, orig_t)
                         passthrough_count += 1
-        index_meta = writer.finalize()
+            total_bytes += writer.finalize()
+            gc.collect()
 
         # Save sidecar 64L loop controller if attached
         if self.loop_controller is not None:
@@ -654,7 +678,8 @@ class LoadedQwen4SurgicalBundle:
             "elapsed_s": round(time.perf_counter() - t0, 2),
             "overridden_tensors": overridden_count,
             "passthrough_frozen_tensors": passthrough_count,
-            "shards": len(set(index_meta.get("weight_map", {}).values())),
+            "shards": len(shard_names),
+            "total_safetensors_bytes": total_bytes,
         }
 
 
