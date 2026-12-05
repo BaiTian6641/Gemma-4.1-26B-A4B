@@ -60,6 +60,17 @@ PROTECT_EXACT_ADAMW_PATTERNS: tuple[str, ...] = (
     "pass2_routers",
     "mp_routers",
     "mp_form_routers",
+    "bridge_plan",
+    "plan_routers",
+    "plan_gate",
+    "mp_halt_head",
+    "mp_iter_phase_emb",
+    "cortical_vertical_mhc",
+    "dend_act",
+    "dend_in",
+    "dend_out",
+    "vert_alpha_gate",
+    "stream_gain",
     "speculator",
 )
 
@@ -258,34 +269,55 @@ class LoadedQwen4SurgicalBundle:
         per_layer_specialists: dict[int, list[int]] | None = None,
         *,
         probe_report_path: Path | None = None,
+        subspace_round: int = 0,
     ) -> dict[int, list[int]]:
-        """Promote `Top-64/256` specialist experts in `L12..L39` (4x16 subspaces); freeze `L0..L11` & `192/256` generalists."""
+        """Promote `Top-64/256` specialist experts in `L12..L39`; freeze `L0..L11` & untouched generalists.
+
+        Supports `Q28` Orthogonal Specialist Subspace Rotation (`subspace_round >= 1`):
+          - `round=0`: Base 64 experts (`all_order[0:64]`, bit-exact match to `scaleup_v2`)
+          - `round=1`: 32 core anchors (`all_order[0:32]`) + 32 fresh orthogonal specialists (`all_order[64:96]`) -> `96/256` cumulative!
+          - `round=2`: 32 core anchors (`all_order[0:32]`) + 32 fresh orthogonal specialists (`all_order[96:128]`) -> `128/256` (50%!) cumulative!
+        Zero extra GPU VRAM or CPU grad-slab RAM per round because only 64 experts are actively trainable per round!
+        """
         selected: dict[int, list[int]] = {}
         probe_mp: dict[str, list[int]] = {}
         if probe_report_path is not None and probe_report_path.exists():
             rep = json.loads(probe_report_path.read_text(encoding="utf-8"))
             probe_mp = rep.get("top16_math_physics_specialist_experts_L12_L39", {})
 
+        k_active = int(self.freeze_cfg.active_specialists_per_layer)
+        r_idx = max(0, int(subspace_round))
         for li, bank in enumerate(self.moe_banks):
             if li < self.freeze_cfg.freeze_layers_below:
                 bank.freeze_all_experts()
                 selected[li] = []
                 continue
             if per_layer_specialists is not None and li in per_layer_specialists:
-                eids = sorted({int(e) for e in per_layer_specialists[li]})[: self.freeze_cfg.active_specialists_per_layer]
+                eids = sorted({int(e) for e in per_layer_specialists[li]})[:k_active]
             else:
-                # 4 x 16 deterministic domain-isolated subspaces seeded by empirical Math/Physics probe!
-                picked: list[int] = []
+                # Full deterministic 256-expert ordering seeded by empirical Math/Physics probe + coprime stride 7!
+                all_order: list[int] = []
+                seen_e: set[int] = set()
                 for e in probe_mp.get(f"L{li}", [])[:16]:
-                    if int(e) not in picked:
-                        picked.append(int(e))
-                # Fill remaining deterministic strided slots across [0..255] up to 64
-                stride_seed = (li * 37) % 256
-                cand = stride_seed
-                while len(picked) < self.freeze_cfg.active_specialists_per_layer:
-                    if cand not in picked:
-                        picked.append(cand)
-                    cand = (cand + 7) % 256
+                    ei = int(e) % bank.num_experts
+                    if ei not in seen_e:
+                        all_order.append(ei)
+                        seen_e.add(ei)
+                cand = (li * 37) % bank.num_experts
+                while len(all_order) < bank.num_experts:
+                    if cand not in seen_e:
+                        all_order.append(cand)
+                        seen_e.add(cand)
+                    cand = (cand + 7) % bank.num_experts
+                if r_idx == 0:
+                    picked = all_order[:k_active]
+                else:
+                    anchor_k = k_active // 2
+                    fresh_k = k_active - anchor_k
+                    max_start = max(anchor_k, bank.num_experts - fresh_k)
+                    # Cap cumulative specialized capacity at <= 50% (128/256) so 50% stay byte-exact frozen generalists!
+                    fresh_start = min(k_active + (r_idx - 1) * fresh_k, max_start)
+                    picked = all_order[:anchor_k] + all_order[fresh_start : fresh_start + fresh_k]
                 eids = sorted(picked)
             bank.configure_trainable_specialists(eids, optimizer=self.expert_optimizer)
             selected[li] = eids
@@ -302,7 +334,10 @@ class LoadedQwen4SurgicalBundle:
         use_mord_spec: bool = False,
         enable_mp_subloop: bool = True,
         enable_mp_formulation: bool = True,
+        enable_plan_peak: bool = False,
+        mp_micro_iters: int = 1,
         force_mp_mask: torch.Tensor | None = None,
+        force_plan_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Run full Qwen4-35B-A3B forward returning `[B, T, 2048]` `h_mixed` BEFORE `lm_head` (for chunked CE!)."""
         from transformers.masking_utils import create_causal_mask
@@ -361,7 +396,10 @@ class LoadedQwen4SurgicalBundle:
                     use_mord_spec=use_mord_spec,
                     enable_mp_subloop=enable_mp_subloop,
                     enable_mp_formulation=enable_mp_formulation,
+                    enable_plan_peak=enable_plan_peak,
+                    mp_micro_iters=mp_micro_iters,
                     force_mp_mask=force_mp_mask,
+                    force_plan_mask=force_plan_mask,
                 )
             else:
                 h_cur = h
@@ -416,9 +454,12 @@ class LoadedQwen4SurgicalBundle:
         use_mord_spec: bool = False,
         enable_mp_subloop: bool = True,
         enable_mp_formulation: bool = True,
+        enable_plan_peak: bool = False,
+        mp_micro_iters: int = 1,
         force_mp_mask: torch.Tensor | None = None,
+        force_plan_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Run full Qwen4-35B-A3B forward (40L native or 64L+SpecLoop-MP) with exact packed-doc isolation."""
+        """Run full Qwen4-35B-A3B forward (40L native or 64L+TriPeak-Loop+CorticalVerticalMHC) with exact packed-doc isolation."""
         h_mixed, telemetry = self.forward_hidden(
             input_ids,
             doc_ids=doc_ids,
@@ -428,7 +469,10 @@ class LoadedQwen4SurgicalBundle:
             use_mord_spec=use_mord_spec,
             enable_mp_subloop=enable_mp_subloop,
             enable_mp_formulation=enable_mp_formulation,
+            enable_plan_peak=enable_plan_peak,
+            mp_micro_iters=mp_micro_iters,
             force_mp_mask=force_mp_mask,
+            force_plan_mask=force_plan_mask,
         )
         return self.lm_head(h_mixed), telemetry
 

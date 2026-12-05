@@ -162,15 +162,21 @@ class MmapShardedFP8NGramEmbedding(nn.Module):
         self.num_shards = int(num_shards)
         self.shard_size = int(shard_size)
         self.embed_dim = int(embed_dim)
+        self._slice_cache: dict[int, Any] = {}
         self.register_buffer("weight", torch.zeros(1, dtype=torch.bfloat16), persistent=False)
 
     def _get_slice(self, shard_idx: int) -> Any:
+        cached = self._slice_cache.get(shard_idx)
+        if cached is not None:
+            return cached
         key = f"{self.prefix}.shard_{shard_idx}.weight"
         fn = self.weight_map[key]
         if fn not in self.shard_handles:
             from safetensors import safe_open
             self.shard_handles[fn] = safe_open(str(self.model_dir / fn), framework="pt", device="cpu")
-        return self.shard_handles[fn].get_slice(key)
+        sl = self.shard_handles[fn].get_slice(key)
+        self._slice_cache[shard_idx] = sl
+        return sl
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         orig_shape = indices.shape

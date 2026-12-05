@@ -153,7 +153,8 @@ def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, A
     loop_path = ckpt_dir / "loop64_controller.pt"
     if loop_path.exists() and bundle.loop_controller is not None:
         obj = torch.load(loop_path, map_location=bundle.device, weights_only=False)
-        bundle.loop_controller.load_state_dict(obj["state_dict"], strict=True)
+        # strict=False seamlessly loads v2 checkpoints into Q28 CorticalVerticalMHC + TriPeak-Loop (zero-init new gates!)
+        bundle.loop_controller.load_state_dict(obj["state_dict"], strict=False)
     spec_path = ckpt_dir / "specialist_fp8_masters.pt"
     if spec_path.exists():
         payload = torch.load(spec_path, map_location="cpu", weights_only=False)
@@ -165,8 +166,9 @@ def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, A
                 mg = Block16FP8MasterMatrix(q_fp8=mats["gate"][0], scale_f32=mats["gate"][1], input_scale_f32=mats["gate"][2])
                 mu = Block16FP8MasterMatrix(q_fp8=mats["up"][0], scale_f32=mats["up"][1], input_scale_f32=mats["up"][2])
                 md = Block16FP8MasterMatrix(q_fp8=mats["down"][0], scale_f32=mats["down"][1], input_scale_f32=mats["down"][2])
+                # Preserve ALL previously trained specialist masters in `active_masters` (for zero forgetting & full export!)
+                # WITHOUT forcing them into `trainable_specialist_ids` when `--subspace-round > 0` rotates fresh subspaces!
                 bank.active_masters[eid_i] = (mg, mu, md)
-                bank.trainable_specialist_ids.add(eid_i)
             sync_dev = bundle.secondary_device if (bundle.secondary_device is not None and bundle.secondary_device.type == "cuda") else bundle.device
             bank.sync_active_masters_to_packed_3d(compute_device=sync_dev)
     manifest_path = ckpt_dir / "surgical_manifest.json"
@@ -237,6 +239,9 @@ def main() -> None:
     ap.add_argument("--orpo-extra-jsonl", type=Path, default=None, help="Optional on-policy harvested Voice v3 ORPO pairs JSONL")
     ap.add_argument("--loop64-prob", type=float, default=0.60, help="Matryoshka dual-path co-training prob (60% AsymLoop-64 + 40% native 40L)")
     ap.add_argument("--loop-lr-mult", type=float, default=20.0, help="Dedicated LR multiplier for zero-init AsymLoop-64 bridges & SpecLoop-MP gates")
+    ap.add_argument("--subspace-round", type=int, default=0, help="Q28 Orthogonal Specialist Subspace Rotation (0=base 64, 1=96/256, 2=128/256!)")
+    ap.add_argument("--mp-micro-iters", type=int, default=1, help="Q28 Math/Physics micro-loop passes per peak (1 or 2 for hard STEM/HLE)")
+    ap.add_argument("--enable-plan-peak", action="store_true", help="Enable Q28 Peak-2 SB5-6 [20..27] Language/Planning/Architecture peak")
     ap.add_argument("--seed", type=int, default=41026)
     args = ap.parse_args()
 
@@ -248,6 +253,11 @@ def main() -> None:
 
     t0 = time.perf_counter()
     torch.manual_seed(args.seed)
+    # Optimize CPU SIMD thread count for 14-core Core Ultra background grad reduction + Engram PLE without GPU contention
+    try:
+        torch.set_num_threads(min(8, max(2, torch.get_num_threads())))
+    except Exception:
+        pass
     sec_dev = args.secondary_device if (torch.cuda.device_count() > 1 and args.secondary_device) else None
     bundle = load_surgical_qwen4_nvfp4(
         args.model_dir,
@@ -255,14 +265,22 @@ def main() -> None:
         secondary_device=sec_dev,
         preload_core_experts_to_secondary=args.preload_core_to_cuda1,
     )
-    bundle.configure_domain_specialists(probe_report_path=args.probe_json)
+    bundle.configure_domain_specialists(probe_report_path=args.probe_json, subspace_round=args.subspace_round)
     ctrl = bundle.attach_loop64_controller(
         Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15)),
         enable=True,
     )
     if args.resume_ckpt is not None and args.resume_ckpt.exists():
         meta = _load_surgical_delta_into_bundle(bundle, args.resume_ckpt)
-        print(f"[Train] Resumed surgical checkpoint from {args.resume_ckpt} (step={meta.get('step', 0)})", flush=True)
+        # Ensure current round's rotated specialists are promoted cleanly while preserving all prior active_masters!
+        bundle.configure_domain_specialists(probe_report_path=args.probe_json, subspace_round=args.subspace_round)
+        for bank in bundle.moe_banks:
+            if bank.active_masters:
+                sync_dev = bundle.secondary_device if (bundle.secondary_device is not None and bundle.secondary_device.type == "cuda") else bundle.device
+                bank.sync_active_masters_to_packed_3d(compute_device=sync_dev)
+        total_cum = len(bundle.moe_banks[20].active_masters) if len(bundle.moe_banks) > 20 else 0
+        cur_tr = len(bundle.moe_banks[20].trainable_specialist_ids) if len(bundle.moe_banks) > 20 else 0
+        print(f"[Train] Resumed surgical checkpoint from {args.resume_ckpt} (step={meta.get('step', 0)}, subspace_round={args.subspace_round}, cumulative_specialists={total_cum}/256, active_trainable={cur_tr}/256)", flush=True)
 
     if args.stage == "export_vllm":
         res = bundle.export_modelopt_mixed_vllm_checkpoint(args.export_dir)
@@ -339,16 +357,27 @@ def main() -> None:
                 # Tier-0 HFE brain-teasers & casual voice stay strictly on native 40L fast path (anti-overthinking!).
                 dom = str(rec.get("domain", "")).lower()
                 rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
-                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science"))
+                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science", "esp32", "mcu", "embedded", "chem"))
+                is_plan = any(k in dom for k in ("interegr", "uw_esl", "planning", "agentic", "swe", "web_research", "silicon_arch", "esp32", "mcu", "long_context"))
                 is_fast_path = ("voice" in dom) or ("feel" in dom) or ("hfe_anti_overthink" in dom and rec_tier == 0)
                 run_asym_loop = (not is_fast_path) and (rng.random() < args.loop64_prob)
                 mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_fast_path), dtype=torch.bool)
+                plan_mask = torch.full_like(ids_b, fill_value=(is_plan and not is_fast_path), dtype=torch.bool)
+                # Adaptive 2..mp_micro_iters (up to 3-4 rounds!) on hard STEM/Math/Physics/Chem/Chip-PCB/ESP32 derivations
+                is_hard_stem = any(k in dom for k in ("math", "physics", "chem", "stem", "sirsi", "chip_pcb", "esp32", "mcu"))
+                if is_hard_stem and not is_fast_path and args.mp_micro_iters > 1:
+                    step_mp_iters = rng.randint(2, min(4, int(args.mp_micro_iters)))
+                else:
+                    step_mp_iters = 1
                 h_mixed, tel = bundle.forward_hidden(
                     ids_b,
                     use_loop64=run_asym_loop,
                     use_checkpoint=True,
                     use_coat=True,
+                    enable_plan_peak=args.enable_plan_peak,
+                    mp_micro_iters=step_mp_iters,
                     force_mp_mask=mp_mask,
+                    force_plan_mask=plan_mask,
                 )
                 ce_loss = bundle.chunked_lm_head_ce_loss(h_mixed, lbl_b, chunk_tokens=256)
                 # Free SpecLoop depth-axis auxiliary self-supervision (delta predictor + MoRD + SpecLoop-MP gates!)
@@ -366,6 +395,20 @@ def main() -> None:
                     bce_gates = F.binary_cross_entropy(s_mord.clamp(1e-5, 1.0 - 1e-5), curv_target) + F.binary_cross_entropy(
                         s_mp.clamp(1e-5, 1.0 - 1e-5), mp_target
                     )
+                    # Supervise Q28 TriPeak `plan_gate`, `mp_form_gate`, and adaptive `mp_halt_head` for 1-4 round stopping!
+                    if ctrl.plan_gate is not None and "L27_plan_delta" in taps:
+                        s_pl = torch.sigmoid(ctrl.plan_gate(taps["L27_plan_delta"].to(ctrl.plan_gate[0].weight.dtype)).float()).squeeze(-1)
+                        pl_tgt = torch.full_like(s_pl, fill_value=(1.0 if (is_plan and not is_fast_path) else 0.0))
+                        bce_gates = bce_gates + 0.5 * F.binary_cross_entropy(s_pl.clamp(1e-5, 1.0 - 1e-5), pl_tgt)
+                    if ctrl.mp_form_gate is not None and "L15_form_delta" in taps:
+                        s_fm = torch.sigmoid(ctrl.mp_form_gate(taps["L15_form_delta"].to(ctrl.mp_form_gate[0].weight.dtype)).float()).squeeze(-1)
+                        bce_gates = bce_gates + 0.5 * F.binary_cross_entropy(s_fm.clamp(1e-5, 1.0 - 1e-5), mp_target)
+                    if ctrl.mp_halt_head is not None and "L35_mp_anchor_delta" in taps:
+                        s_hlt = torch.sigmoid(ctrl.mp_halt_head(taps["L35_mp_anchor_delta"].to(ctrl.mp_halt_head[0].weight.dtype)).float()).squeeze(-1)
+                        rel_ds = tel.get("mp_rel_deltas", [])
+                        converged = (not is_hard_stem) or (bool(rel_ds) and rel_ds[-1] < 0.035)
+                        hlt_tgt = torch.full_like(s_hlt, fill_value=(1.0 if converged else 0.0))
+                        bce_gates = bce_gates + 0.3 * F.binary_cross_entropy(s_hlt.clamp(1e-5, 1.0 - 1e-5), hlt_tgt)
                     aux_loss = 0.05 * mse_delta + 0.05 * bce_gates
                     spec_aux_sum += float(aux_loss.item())
 
@@ -381,7 +424,8 @@ def main() -> None:
             exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             opt.step()
-            torch.cuda.empty_cache()
+            if step % 32 == 0:
+                torch.cuda.empty_cache()
 
             mean_loss = step_loss_sum / max(1, valid_mbs)
             inhibit_vals = [float(ad.inhibit_strength().item()) for ad in ctrl.pass2_routers.values() if hasattr(ad, "inhibit_strength")]
@@ -515,7 +559,8 @@ def main() -> None:
         exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
         torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
         opt.step()
-        torch.cuda.empty_cache()
+        if step % 32 == 0:
+            torch.cuda.empty_cache()
         denom = max(1, valid_pairs)
         row = {
             "step": step,

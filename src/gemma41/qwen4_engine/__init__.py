@@ -8,6 +8,8 @@ from gemma41.qwen4_engine.qwen4_loader import (
     load_surgical_qwen4_nvfp4,
 )
 from gemma41.qwen4_engine.qwen4_loop64 import (
+    AdaptiveDendriticActivation,
+    CorticalVerticalMHC,
     Qwen4DSparkDrafter,
     Qwen4LatentDeltaSpeculator,
     Qwen4Loop64Config,

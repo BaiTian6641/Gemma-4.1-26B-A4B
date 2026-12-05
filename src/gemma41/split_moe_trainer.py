@@ -275,6 +275,140 @@ class DDR5ExpertBankOptimizer:
         w_f32.add_(scaled_g, alpha=-self.lr)
         master.update_from_float_(w_f32, generator=self._rng(dev))
 
+    @torch.no_grad()
+    def step_layer_experts_batched(
+        self,
+        keys: Sequence[str],
+        masters: Sequence[Block16FP8MasterMatrix],
+        grads_cpu: Sequence[torch.Tensor],
+        *,
+        grad_scale: float = 1.0,
+        compute_device: torch.device | None = None,
+    ) -> torch.Tensor | None:
+        """Vectorized layer-level 3D batched APOLLO on `RTX 5070 Ti` (0 `.item()` syncs, 1 `bmm`, returns live `W_f32_3d`)."""
+        n = len(keys)
+        eff_clip = float(grad_scale)
+        if n == 0 or self.lr <= 0.0 or eff_clip <= 0.0:
+            return None
+        dev = compute_device or (torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu"))
+        rows, cols = grads_cpu[0].shape
+        proj_side = "left" if rows >= cols else "right"
+        proj_dim = rows if proj_side == "left" else cols
+        rank = min(self.rank, rows, cols)
+        m_shape = (rank, cols) if proj_side == "left" else (rows, rank)
+
+        # Single batched H2D transfer for all S grads (`[S, R, C]`) + S FP8 masters
+        g_3d = torch.stack([g.detach() for g in grads_cpu], dim=0).to(device=dev, dtype=torch.float32, non_blocking=True)
+        gn = torch.linalg.vector_norm(g_3d.reshape(n, -1), dim=1)  # [S]
+        valid = (gn > 0.0) & torch.isfinite(gn)
+
+        # Decode moments & build pooled orthogonal projection bases `[S, rank, proj_dim]`
+        states: list[ExpertApolloState] = []
+        bases_list: list[torch.Tensor] = []
+        m_list: list[torch.Tensor] = []
+        v_list: list[torch.Tensor] = []
+        t_vals: list[int] = []
+        prev_norms: list[float] = []
+        for key in keys:
+            st = self.states.get(key)
+            if st is None:
+                self._slot_counter += 1
+                zm = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
+                zv = torch.zeros(m_shape, device="cpu", dtype=torch.float32)
+                st = ExpertApolloState(
+                    step=0,
+                    param_slot=self._slot_counter,
+                    exp_avg_fp8=self.codec.encode(zm, signed=True),
+                    exp_avg_sq_fp8=self.codec.encode(zv, signed=False),
+                )
+                self.states[key] = st
+            st.step += 1
+            t = st.step
+            epoch = (t - 1) // self.update_proj_gap
+            basis = self._get_pooled_basis(rank, proj_dim, epoch, st.param_slot, dev)
+            exp_avg = self.codec.decode(st.exp_avg_fp8, device=dev)
+            exp_avg_sq = self.codec.decode(st.exp_avg_sq_fp8, device=dev)
+            if t > 1 and (t - 1) % self.update_proj_gap == 0:
+                old_basis = self._get_pooled_basis(rank, proj_dim, epoch - 1, st.param_slot, dev)
+                transfer = basis @ old_basis.t()
+                if proj_side == "left":
+                    exp_avg = transfer @ exp_avg
+                    exp_avg_sq = exp_avg_sq.mean(dim=0, keepdim=True).expand_as(exp_avg_sq).clone()
+                else:
+                    exp_avg = exp_avg @ transfer.t()
+                    exp_avg_sq = exp_avg_sq.mean(dim=1, keepdim=True).expand_as(exp_avg_sq).clone()
+            states.append(st)
+            bases_list.append(basis)
+            m_list.append(exp_avg)
+            v_list.append(exp_avg_sq)
+            t_vals.append(t)
+            prev_norms.append(float(st.prev_scaled_norm) if (st.prev_scaled_norm is not None and st.prev_scaled_norm > 0) else 0.0)
+
+        basis_3d = torch.stack(bases_list, dim=0)  # [S, rank, proj_dim]
+        exp_avg_3d = torch.stack(m_list, dim=0)
+        exp_avg_sq_3d = torch.stack(v_list, dim=0)
+        r_grad_3d = torch.bmm(basis_3d, g_3d) if proj_side == "left" else torch.bmm(g_3d, basis_3d.transpose(1, 2))
+
+        b1, b2 = self.betas
+        v_mask3 = valid.view(n, 1, 1)
+        exp_avg_new = torch.where(v_mask3, exp_avg_3d * b1 + r_grad_3d * (1.0 - b1), exp_avg_3d)
+        exp_avg_sq_new = torch.where(v_mask3, exp_avg_sq_3d * b2 + r_grad_3d.square() * (1.0 - b2), exp_avg_sq_3d)
+
+        t_tensor = torch.tensor(t_vals, device=dev, dtype=torch.float32)
+        bc1 = (1.0 - b1 ** t_tensor).view(n, 1, 1)
+        bc2_sqrt = (1.0 - b2 ** t_tensor).sqrt().view(n, 1, 1)
+        norm_g = (exp_avg_new / bc1) / ((exp_avg_sq_new.sqrt() / bc2_sqrt) + self.eps)
+
+        rdim = 1 if proj_side == "left" else 2
+        c_scale = torch.linalg.vector_norm(norm_g, dim=rdim) / (torch.linalg.vector_norm(r_grad_3d, dim=rdim) + self.eps)
+        sv = c_scale.unsqueeze(1) if proj_side == "left" else c_scale.unsqueeze(2)
+        scaled_g = g_3d * sv
+
+        cur_norms = torch.linalg.vector_norm(scaled_g.reshape(n, -1), dim=1)  # [S]
+        prev_t = torch.tensor(prev_norms, device=dev, dtype=torch.float32)
+        need_lim = (prev_t > 0.0) & (cur_norms > prev_t * 1.01)
+        lim = torch.where(need_lim, (prev_t * 1.01) / (cur_norms + self.eps), torch.ones_like(cur_norms))
+        scaled_g.mul_(lim.view(n, 1, 1))
+        final_norms = (cur_norms * lim).cpu().tolist()
+        valid_list = valid.cpu().tolist()
+
+        if eff_clip != 1.0:
+            scaled_g.mul_(eff_clip)
+        scaled_g = torch.where(v_mask3, scaled_g, torch.zeros_like(scaled_g))
+
+        # Vectorized batched FP8 master dequant -> update -> stochastic dither -> batched D2H back to masters
+        q_in = torch.stack([m.q_fp8 for m in masters], dim=0).to(device=dev, non_blocking=True)
+        s_in = torch.stack([m.scale_f32 for m in masters], dim=0).to(device=dev, non_blocking=True)
+        w_f32_3d = (q_in.float().reshape(n, rows, cols // 16, 16) * s_in.unsqueeze(-1)).reshape(n, rows, cols)
+        if self.weight_decay != 0.0:
+            wd_factor = torch.where(v_mask3, torch.full_like(w_f32_3d[:, :1, :1], 1.0 - self.lr * self.weight_decay), torch.ones_like(w_f32_3d[:, :1, :1]))
+            w_f32_3d.mul_(wd_factor)
+        w_f32_3d.add_(scaled_g, alpha=-self.lr)
+
+        # Stochastic-dithered Block-16 FP8 master repack on GPU in 1 vectorized pass
+        blocks = w_f32_3d.reshape(n, rows, cols // 16, 16)
+        amax = blocks.abs().amax(dim=-1)
+        new_scale = (amax / 384.0).clamp_min(1e-30)
+        scaled_w = (blocks / new_scale.unsqueeze(-1)).clamp(-448.0, 448.0)
+        _, b_exp = torch.frexp(scaled_w.abs().clamp_min(2.0**-6))
+        ulp = torch.ldexp(torch.ones_like(scaled_w), b_exp - 4)
+        noise = torch.rand(scaled_w.shape, generator=self._rng(dev), device=dev, dtype=torch.float32) - 0.5
+        q_new_3d = (scaled_w + noise * ulp).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(n, rows, cols)
+
+        # Single batched D2H back into host DDR5 masters & compact FP8 moments
+        q_new_cpu = q_new_3d.to("cpu")
+        s_new_cpu = new_scale.to("cpu")
+        exp_avg_cpu = exp_avg_new.to("cpu")
+        exp_avg_sq_cpu = exp_avg_sq_new.to("cpu")
+        for i, (st, m) in enumerate(zip(states, masters)):
+            if valid_list[i]:
+                st.prev_scaled_norm = float(final_norms[i])
+                st.exp_avg_fp8 = self.codec.encode(exp_avg_cpu[i], signed=True)
+                st.exp_avg_sq_fp8 = self.codec.encode(exp_avg_sq_cpu[i], signed=False)
+                m.q_fp8.copy_(q_new_cpu[i])
+                m.scale_f32.copy_(s_new_cpu[i])
+        return w_f32_3d
+
 
 class _SplitMoERoutedAutogradFn(torch.autograd.Function):
     """Zero-weight-retention custom autograd for 128-expert Split-Memory MoE.

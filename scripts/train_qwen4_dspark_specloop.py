@@ -122,10 +122,12 @@ def main() -> None:
             h_tgt_dev = h_target_all.float().to(draft_dev)  # [1, T, 2048]
 
         seq_len = ids.shape[1]
-        n_anc = min(args.anchors_per_doc, seq_len - args.block_size - 8)
-        anchors = torch.linspace(8, seq_len - args.block_size - 1, steps=max(4, n_anc)).long()
+        n_anc = min(args.anchors_per_doc, seq_len - args.block_size - 10)
+        if n_anc < 4:
+            continue
+        anchors = torch.linspace(8, seq_len - args.block_size - 2, steps=max(4, n_anc)).long()
         fused_anc = fused_all[0, anchors]  # [M, 5*2048]
-        emb_anc = emb_all[0, anchors]      # [M, 2048]
+        emb_anc = emb_all[0, anchors + 1]  # Newly emitted token t+1 conditioning draft slots t+2..t+B!
 
         opt.zero_grad(set_to_none=True)
         u_slots = drafter.draft_parallel_features(fused_anc, emb_anc, block_size=args.block_size)  # [M, B-1, d_draft]
@@ -136,16 +138,19 @@ def main() -> None:
         slot0_acc = 0.0
         valid_slots = 0
         prev_emb = emb_anc
+        prev_h = h_tgt_dev[0, anchors]  # Exact post-mixer anchor hidden state h_t for zero-scale-mismatch residual prediction!
         for k in range(args.block_size - 1):
-            tgt_full = ids[0, anchors + k + 1].to(draft_dev)
+            tgt_full = ids[0, anchors + k + 2].to(draft_dev)
             tgt_hot = inv_hot[tgt_full]
             hot_mask = tgt_hot >= 0
-            tgt_h_k = h_tgt_dev[0, anchors + k]
+            tgt_h_k = h_tgt_dev[0, anchors + k + 1]
             with torch.no_grad():
                 tgt_logits_32k = F.linear(tgt_h_k, hot_lm_w)
                 tgt_probs_32k = F.softmax(tgt_logits_32k / 1.5, dim=-1)
 
-            logits_32k, surv_p, h_pred = drafter.dspark_markov_step(u_slots[:, k, :], prev_emb, hot_lm_w, return_hidden=True)
+            logits_32k, surv_p, h_pred = drafter.dspark_markov_step(
+                u_slots[:, k, :], prev_emb, hot_lm_w, prev_hidden=prev_h, return_hidden=True
+            )
             decay = 0.80 ** k
             loss_feat = loss_feat + decay * F.smooth_l1_loss(h_pred, tgt_h_k)
             loss_kl = loss_kl + decay * F.kl_div(F.log_softmax(logits_32k / 1.5, dim=-1), tgt_probs_32k, reduction="batchmean") * (1.5 ** 2)
@@ -157,7 +162,8 @@ def main() -> None:
                 if k == 0:
                     slot0_acc = float(hit[hot_mask].mean().item())
                 valid_slots += 1
-            prev_emb = emb_all[0, anchors + k + 1]
+            prev_emb = emb_all[0, anchors + k + 2]
+            prev_h = h_pred
 
         total_loss = (0.5 * loss_ce + 0.5 * loss_kl + 1.0 * loss_feat + 0.3 * loss_surv) / max(1, valid_slots)
         total_loss.backward()
