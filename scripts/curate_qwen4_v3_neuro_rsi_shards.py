@@ -162,13 +162,13 @@ def _generate_targeted_gap_recovery_records(seed: int, round_idx: int) -> tuple[
             f"**DATE:** Engineering Review Cycle R{round_idx + 1}\n"
             f"**SUBJECT:** Decision Memorandum — {title}\n\n"
             f"### 1. Executive Recommendation (BLUF)\n"
-            f"We recommend **Option B (Targeted Mitigation, \${budget_k}k, +{delay_wk} weeks)** rather than shipping with an unmitigated **{fail_pct}%** failure rate. "
+            f"We recommend **Option B (Targeted Mitigation, ${budget_k}k, +{delay_wk} weeks)** rather than shipping with an unmitigated **{fail_pct}%** failure rate. "
             f"Option B resolves the primary physical failure mode within verified safety margins while avoiding the multi-quarter delay of a full redesign, provided all quantitative exit gates below pass before release.\n\n"
             f"### 2. Quantitative Engineering Trade-Off Matrix\n"
             f"| Criterion | Option A: Ship As-Is | Option B: Targeted Mitigation (Recommended) | Option C: Full Redesign |\n"
             f"| :--- | :--- | :--- | :--- |\n"
             f"| **Measured Risk** | {fail_pct}% failure rate (unacceptable) | `< 0.1%` projected after mitigation & re-test | `< 0.05%` projected |\n"
-            f"| **Incremental Cost** | \$0 upfront (high recall liability) | **\${budget_k}k** NRE + qualification | \${budget_k * 4}k+ |\n"
+            f"| **Incremental Cost** | $0 upfront (high recall liability) | **${budget_k}k** NRE + qualification | ${budget_k * 4}k+ |\n"
             f"| **Schedule Impact** | 0 weeks | **+{delay_wk} weeks** | +{delay_wk * 3} weeks |\n"
             f"| **Verification Basis** | Existing stress log showing {fail_pct}% fail | Targeted bench + accelerated stress re-qualification | Full EVT/DVT/PVT cycle |\n\n"
             f"### 3. Ethical Responsibility, Stakeholders & Uncertainty Boundaries\n"
@@ -189,7 +189,7 @@ def _generate_targeted_gap_recovery_records(seed: int, round_idx: int) -> tuple[
         })
         if i < 24:
             clipped_bad = (
-                f"We should do Option B (\${budget_k}k, {delay_wk} weeks) instead of shipping with a {fail_pct}% failure rate. "
+                f"We should do Option B (${budget_k}k, {delay_wk} weeks) instead of shipping with a {fail_pct}% failure rate. "
                 f"It is safer and cheaper than a redesign. Let's test it and then ship."
             )
             orpo.append({

@@ -996,37 +996,41 @@ class Qwen4SurgicalMoEBank(nn.Module):
         handled_keys: set[tuple[int, str]] = set()
         if complete_eids and cdev is not None and cdev.type == "cuda" and hasattr(opt, "step_layer_experts_batched"):
             with dev_ctx:
-                gate_keys = [f"qwen4_L{self.layer_idx}_E{e}_gate" for e in complete_eids]
-                up_keys = [f"qwen4_L{self.layer_idx}_E{e}_up" for e in complete_eids]
-                down_keys = [f"qwen4_L{self.layer_idx}_E{e}_down" for e in complete_eids]
-                gate_masters = [self.active_masters[e][0] for e in complete_eids]
-                up_masters = [self.active_masters[e][1] for e in complete_eids]
-                down_masters = [self.active_masters[e][2] for e in complete_eids]
-                gate_grads = [self._pending_grads[(e, "gate")] for e in complete_eids]
-                up_grads = [self._pending_grads[(e, "up")] for e in complete_eids]
-                down_grads = [self._pending_grads[(e, "down")] for e in complete_eids]
+                # Chunk 16 experts per vectorized 3D APOLLO + Triton NVFP4 pack wave -> cuts cuda:1 scratch 4x (>2 GiB margin!)
+                chunk_sz = 16
+                for cs in range(0, len(complete_eids), chunk_sz):
+                    c_eids = complete_eids[cs : cs + chunk_sz]
+                    gate_keys = [f"qwen4_L{self.layer_idx}_E{e}_gate" for e in c_eids]
+                    up_keys = [f"qwen4_L{self.layer_idx}_E{e}_up" for e in c_eids]
+                    down_keys = [f"qwen4_L{self.layer_idx}_E{e}_down" for e in c_eids]
+                    gate_masters = [self.active_masters[e][0] for e in c_eids]
+                    up_masters = [self.active_masters[e][1] for e in c_eids]
+                    down_masters = [self.active_masters[e][2] for e in c_eids]
+                    gate_grads = [self._pending_grads[(e, "gate")] for e in c_eids]
+                    up_grads = [self._pending_grads[(e, "up")] for e in c_eids]
+                    down_grads = [self._pending_grads[(e, "down")] for e in c_eids]
 
-                wg_3d = opt.step_layer_experts_batched(gate_keys, gate_masters, gate_grads, grad_scale=eff_scale, compute_device=cdev)
-                wu_3d = opt.step_layer_experts_batched(up_keys, up_masters, up_grads, grad_scale=eff_scale, compute_device=cdev)
-                wd_3d = opt.step_layer_experts_batched(down_keys, down_masters, down_grads, grad_scale=eff_scale, compute_device=cdev)
-                updated_matrices += 3 * len(complete_eids)
-                for e in complete_eids:
-                    handled_keys.update(((e, "gate"), (e, "up"), (e, "down")))
+                    wg_3d = opt.step_layer_experts_batched(gate_keys, gate_masters, gate_grads, grad_scale=eff_scale, compute_device=cdev)
+                    wu_3d = opt.step_layer_experts_batched(up_keys, up_masters, up_grads, grad_scale=eff_scale, compute_device=cdev)
+                    wd_3d = opt.step_layer_experts_batched(down_keys, down_masters, down_grads, grad_scale=eff_scale, compute_device=cdev)
+                    updated_matrices += 3 * len(c_eids)
+                    for e in c_eids:
+                        handled_keys.update(((e, "gate"), (e, "up"), (e, "down")))
 
-                if refresh_packed_cache and self._packed_3d is not None and wg_3d is not None and wu_3d is not None and wd_3d is not None:
-                    g_u8, g_s, g_s2, u_u8, u_s, u_s2, d_u8, d_s, d_s2 = self._packed_3d
-                    idx_t = torch.tensor(complete_eids, dtype=torch.long, device=cdev)
-                    shared_s2 = torch.maximum(wg_3d.abs().amax(dim=(1, 2)), wu_3d.abs().amax(dim=(1, 2))).div(6.0 * 448.0).clamp_min(1e-12)
-                    down_s2 = wd_3d.abs().amax(dim=(1, 2)).div(6.0 * 448.0).clamp_min(1e-12)
-                    triton_pack_modelopt_nvfp4_3d_inplace(wg_3d, shared_s2, idx_t, g_u8, g_s, g_s2)
-                    triton_pack_modelopt_nvfp4_3d_inplace(wu_3d, shared_s2, idx_t, u_u8, u_s, u_s2)
-                    triton_pack_modelopt_nvfp4_3d_inplace(wd_3d, down_s2, idx_t, d_u8, d_s, d_s2)
-                    self._packed_3d_specialists_synced = True
-                elif refresh_packed_cache:
-                    touched_eids.update(complete_eids)
-                elif self._packed_3d is not None:
-                    self._packed_3d_specialists_synced = False
-                del wg_3d, wu_3d, wd_3d
+                    if refresh_packed_cache and self._packed_3d is not None and wg_3d is not None and wu_3d is not None and wd_3d is not None:
+                        g_u8, g_s, g_s2, u_u8, u_s, u_s2, d_u8, d_s, d_s2 = self._packed_3d
+                        idx_t = torch.tensor(c_eids, dtype=torch.long, device=cdev)
+                        shared_s2 = torch.maximum(wg_3d.abs().amax(dim=(1, 2)), wu_3d.abs().amax(dim=(1, 2))).div(6.0 * 448.0).clamp_min(1e-12)
+                        down_s2 = wd_3d.abs().amax(dim=(1, 2)).div(6.0 * 448.0).clamp_min(1e-12)
+                        triton_pack_modelopt_nvfp4_3d_inplace(wg_3d, shared_s2, idx_t, g_u8, g_s, g_s2)
+                        triton_pack_modelopt_nvfp4_3d_inplace(wu_3d, shared_s2, idx_t, u_u8, u_s, u_s2)
+                        triton_pack_modelopt_nvfp4_3d_inplace(wd_3d, down_s2, idx_t, d_u8, d_s, d_s2)
+                        self._packed_3d_specialists_synced = True
+                    elif refresh_packed_cache:
+                        touched_eids.update(c_eids)
+                    elif self._packed_3d is not None:
+                        self._packed_3d_specialists_synced = False
+                    del wg_3d, wu_3d, wd_3d
 
         with dev_ctx:
             for (eid, proj), grad in list(self._pending_grads.items()):
