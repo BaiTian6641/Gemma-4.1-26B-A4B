@@ -390,7 +390,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         for li in range(0, cfg.loop_start):
             h = layer_call_fn(li, layers[li], h, 1)
         h_entry = h
-        telemetry["taps"]["L11"] = h_entry
+        telemetry["taps"]["L11"] = h_entry.detach()
 
         # 2. Core Pass-1 L12..L35 (24L) + optional SB3 [12, 15] Symbolic Formulation micro-loop
         h_mp_entry_p1: torch.Tensor | None = None
@@ -411,10 +411,17 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             ):
                 mf_s, mf_e = cfg.mp_formulation_subloop
                 anchor_f = h_mp_form_entry if h_mp_form_entry is not None else h_entry
-                s_form = torch.sigmoid(self.mp_form_gate((h - anchor_f).detach().to(self.mp_form_gate[0].weight.dtype)).float()).squeeze(-1)
-                mf_mask = force_mp_mask if force_mp_mask is not None else (s_form >= cfg.mp_trigger_threshold)
+                if force_mp_mask is not None:
+                    mf_mask = force_mp_mask
+                else:
+                    with torch.no_grad():
+                        s_form = torch.sigmoid(
+                            self.mp_form_gate((h - anchor_f).detach().to(self.mp_form_gate[0].weight.dtype)).float()
+                        ).squeeze(-1)
+                    mf_mask = s_form >= cfg.mp_trigger_threshold
                 telemetry["mp_form_trigger_ratio"] = float(mf_mask.float().mean().item())
-                if self.training or bool(mf_mask.any()):
+                run_mf = bool(mf_mask.any()) if force_mp_mask is not None else (self.training or bool(mf_mask.any()))
+                if run_mf:
                     h_mf_in = self.bridge_mp_form.prepare_reentry(anchor_f, h)
                     h_mf_run = h_mf_in
                     for mli in range(mf_s, mf_e + 1):
@@ -422,9 +429,9 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                     h_mf_merged = self.bridge_mp_form.merge_output(h, h_mf_run)
                     h = h_mf_merged if (self.training and force_mp_mask is None) else torch.where(mf_mask.unsqueeze(-1), h_mf_merged, h)
             if li == 23:
-                telemetry["taps"]["L23_p1"] = h
+                telemetry["taps"]["L23_p1"] = h.detach()
         h_pass1 = h
-        telemetry["taps"]["L35_p1"] = h_pass1
+        telemetry["taps"]["L35_p1"] = h_pass1.detach()
 
         # 3. Asymmetric Core Pass-2 (`pass2_active_layers`, skipping flat SB4 & protecting L31 Voice Hub!),
         #    with optional SpecLoop MoRD token bypass & zero-init skip-gap alignment bridges
@@ -443,8 +450,23 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 prev_li = li
             return h_cur
 
-        delta_pred, s_mord, s_mp = self.speculator(h_entry, h_pass1)
-        if use_mord_spec and not self.training:
+        # Only invoke `self.speculator` inside `forward_layers` when its outputs are actually consumed
+        # (prevents orphan autograd branches under COAT `saved_tensors_hooks` from leaking 69+ MB/microbatch!).
+        need_mord_spec = bool(use_mord_spec and not self.training)
+        need_mp_gate = bool(
+            enable_mp_subloop
+            and cfg.math_physics_subloop is not None
+            and self.bridge_mp is not None
+            and force_mp_mask is None
+        )
+        delta_pred: torch.Tensor | None = None
+        s_mord: torch.Tensor | None = None
+        s_mp: torch.Tensor | None = None
+        if need_mord_spec or need_mp_gate:
+            with torch.no_grad():
+                delta_pred, s_mord, s_mp = self.speculator(h_entry.detach(), h_pass1.detach())
+
+        if need_mord_spec and delta_pred is not None and s_mord is not None:
             active_mask = s_mord >= cfg.mord_skip_threshold  # [B, T]
             telemetry["mord_skip_ratio"] = float((~active_mask).float().mean().item())
             if not bool(active_mask.any()):
@@ -460,7 +482,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             h_p2_run = _run_pass2_spine(h_p2_in)
             h_after_p2 = self.bridge_pass2.merge_output(h_pass1, h_p2_run)
 
-        telemetry["taps"]["L35_p2_delta"] = h_after_p2 - h_pass1
+        telemetry["taps"]["L35_p2_delta"] = (h_after_p2 - h_pass1).detach()
         h = h_after_p2
 
         # 4. Conditional Math/Physics Targeted Latent Micro-Loop (`SpecLoop-MP`)
@@ -470,10 +492,15 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             and self.bridge_mp is not None
         ):
             mp_s, mp_e = cfg.math_physics_subloop
-            mp_mask = force_mp_mask if force_mp_mask is not None else (s_mp >= cfg.mp_trigger_threshold)
+            if force_mp_mask is not None:
+                mp_mask = force_mp_mask
+            else:
+                assert s_mp is not None
+                mp_mask = s_mp >= cfg.mp_trigger_threshold
             trig_ratio = float(mp_mask.float().mean().item())
             telemetry["mp_trigger_ratio"] = trig_ratio
-            if self.training or bool(mp_mask.any()):
+            run_mp = bool(mp_mask.any()) if force_mp_mask is not None else (self.training or bool(mp_mask.any()))
+            if run_mp:
                 mp_anchor = h_mp_entry_p1 if h_mp_entry_p1 is not None else h_entry
                 h_mp_in = self.bridge_mp.prepare_reentry(mp_anchor, h)
                 h_mp_run = h_mp_in
@@ -485,7 +512,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         # 5. Coda L36..L39 (4L)
         for li in range(cfg.loop_end + 1, cfg.num_physical_layers):
             h = layer_call_fn(li, layers[li], h, 1)
-        telemetry["taps"]["L39"] = h
+        telemetry["taps"]["L39"] = h.detach()
         return h, telemetry
 
 
