@@ -386,11 +386,15 @@ class LoadedQwen4SurgicalBundle:
             adapter = ctrl.get_router_adapter(li, pass_idx) if (ctrl is not None and run_loop) else None
             thal_state = ctrl.current_thalamic_state if (ctrl is not None and run_loop and pass_idx >= 2) else None
             thal_bus = ctrl.thalamic_bus if (ctrl is not None and run_loop and pass_idx >= 2) else None
+            # Capture immutable SFA history snapshot BEFORE checkpointing so backward recomputation matches forward bit-for-bit!
+            fired_snap = tuple(bank.pass_fired_experts)
+            bank._last_routed_indices = None
 
-            def _inner(h_arg: torch.Tensor) -> torch.Tensor:
+            def _inner_with_thal(h_arg: torch.Tensor, z_arg: torch.Tensor) -> torch.Tensor:
                 bank.active_pass_router_adapter = adapter
-                bank.active_thalamic_state = thal_state
+                bank.active_thalamic_state = z_arg
                 bank.active_thalamic_bus = thal_bus
+                bank.active_fired_snapshot = fired_snap
                 try:
                     return _run_decoder_layer_with_segment_isolation(
                         lyr,
@@ -404,32 +408,72 @@ class LoadedQwen4SurgicalBundle:
                     bank.active_pass_router_adapter = None
                     bank.active_thalamic_state = None
                     bank.active_thalamic_bus = None
+                    bank.active_fired_snapshot = None
 
-            return run_checkpointed_layer(_inner, h_in, use_checkpoint=use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
+            def _inner_plain(h_arg: torch.Tensor) -> torch.Tensor:
+                bank.active_pass_router_adapter = adapter
+                bank.active_thalamic_state = None
+                bank.active_thalamic_bus = None
+                bank.active_fired_snapshot = fired_snap
+                try:
+                    return _run_decoder_layer_with_segment_isolation(
+                        lyr,
+                        h_arg,
+                        position_embeddings=pos_emb,
+                        attention_mask=cmask,
+                        ple_input_ids=ids,
+                        batch_spans=batch_spans,
+                    )
+                finally:
+                    bank.active_pass_router_adapter = None
+                    bank.active_fired_snapshot = None
 
-        with self.coat.activation_context(enabled=use_coat):
-            if run_loop and ctrl is not None:
-                h_out, telemetry = ctrl.forward_layers(
-                    self.lm.layers,
-                    h,
-                    _call_layer,
-                    use_mord_spec=use_mord_spec,
-                    enable_mp_subloop=enable_mp_subloop,
-                    enable_mp_formulation=enable_mp_formulation,
-                    enable_plan_peak=enable_plan_peak,
-                    mp_micro_iters=mp_micro_iters,
-                    force_mp_mask=force_mp_mask,
-                    force_plan_mask=force_plan_mask,
-                )
+            do_ckpt = bool(use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
+            if thal_state is not None:
+                out_h = run_checkpointed_layer(_inner_with_thal, h_in, thal_state, use_checkpoint=do_ckpt)
             else:
-                h_cur = h
-                for li in range(len(self.lm.layers)):
-                    h_cur = _call_layer(li, self.lm.layers[li], h_cur, 1)
-                h_out = h_cur
-                telemetry = {"effective_main_layers": len(self.lm.layers), "mord_skip_ratio": 0.0, "mp_trigger_ratio": 0.0}
+                out_h = run_checkpointed_layer(_inner_plain, h_in, use_checkpoint=do_ckpt)
 
-            h_mixed = self.lm.hyper_connection_mixer(h_out)
-        return h_mixed, telemetry
+            # Commit SFA history & CLSRouterBalance load count ONCE in forward (NEVER during backward recomputation!)
+            routed_idx = bank._last_routed_indices
+            bank._last_routed_indices = None
+            if routed_idx is not None:
+                if pass_idx == 1:
+                    bank.last_pass1_selected_experts = routed_idx
+                bank.pass_fired_experts.append(routed_idx)
+                if adapter is not None and bank.training and hasattr(adapter, "record_routed_experts"):
+                    adapter.record_routed_experts(routed_idx)
+            return out_h
+
+        try:
+            with self.coat.activation_context(enabled=use_coat):
+                if run_loop and ctrl is not None:
+                    h_out, telemetry = ctrl.forward_layers(
+                        self.lm.layers,
+                        h,
+                        _call_layer,
+                        use_mord_spec=use_mord_spec,
+                        enable_mp_subloop=enable_mp_subloop,
+                        enable_mp_formulation=enable_mp_formulation,
+                        enable_plan_peak=enable_plan_peak,
+                        mp_micro_iters=mp_micro_iters,
+                        force_mp_mask=force_mp_mask,
+                        force_plan_mask=force_plan_mask,
+                    )
+                else:
+                    h_cur = h
+                    for li in range(len(self.lm.layers)):
+                        h_cur = _call_layer(li, self.lm.layers[li], h_cur, 1)
+                    h_out = h_cur
+                    telemetry = {"effective_main_layers": len(self.lm.layers), "mord_skip_ratio": 0.0, "mp_trigger_ratio": 0.0}
+
+                h_mixed = self.lm.hyper_connection_mixer(h_out)
+            return h_mixed, telemetry
+        finally:
+            for bank in self.moe_banks:
+                bank.pass_fired_experts.clear()
+                bank.last_pass1_selected_experts = None
+                bank._last_routed_indices = None
 
     def chunked_lm_head_ce_loss(
         self,

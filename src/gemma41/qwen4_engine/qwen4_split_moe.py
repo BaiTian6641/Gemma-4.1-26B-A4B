@@ -705,6 +705,9 @@ class Qwen4SurgicalMoEBank(nn.Module):
         self.active_pass_router_adapter: nn.Module | None = None
         self.active_thalamic_state: torch.Tensor | None = None
         self.active_thalamic_bus: nn.Module | None = None
+        # Immutable snapshot & transient forward output for checkpoint-safe Accumulative SFA (0 backward corruption!)
+        self.active_fired_snapshot: tuple[torch.Tensor, ...] | None = None
+        self._last_routed_indices: torch.Tensor | None = None
         # Q28.1 Accumulative Spike-Frequency Adaptation (SFA) refractory trace across ALL prior passes in one forward!
         self.pass_fired_experts: list[torch.Tensor] = []
         self.last_pass1_selected_experts: torch.Tensor | None = None
@@ -1136,11 +1139,14 @@ def wrap_qwen4_router_with_pass_adapter(
         def forward(self, hidden_states: torch.Tensor) -> Any:
             out = self.base_gate(hidden_states)
             adapter = bank.active_pass_router_adapter
+            in_ckpt_managed = bank.active_fired_snapshot is not None
             if adapter is None:
                 if isinstance(out, tuple) and len(out) >= 3:
                     idx0 = out[2].detach()
-                    bank.last_pass1_selected_experts = idx0
-                    bank.pass_fired_experts.append(idx0)
+                    bank._last_routed_indices = idx0
+                    if not in_ckpt_managed:
+                        bank.last_pass1_selected_experts = idx0
+                        bank.pass_fired_experts.append(idx0)
                 return out
             if isinstance(out, torch.Tensor):
                 return out + adapter(hidden_states).to(out.dtype)
@@ -1159,10 +1165,14 @@ def wrap_qwen4_router_with_pass_adapter(
                         if d_thal is not None:
                             logits = logits + d_thal
 
-                # Q28.1 Accumulative Decayed Spike-Frequency Adaptation (SFA) across ALL prior passes (`gamma=0.7`)!
-                fired_list = bank.pass_fired_experts if bank.pass_fired_experts else (
-                    [bank.last_pass1_selected_experts] if bank.last_pass1_selected_experts is not None else []
-                )
+                # Q28.1 Checkpoint-Safe Accumulative Decayed SFA across ALL prior passes (`gamma=0.7`)!
+                # Reads immutable `active_fired_snapshot` under `use_checkpoint=True` so backward recomputation matches forward bit-for-bit!
+                if in_ckpt_managed:
+                    fired_list = list(bank.active_fired_snapshot or ())
+                else:
+                    fired_list = bank.pass_fired_experts if bank.pass_fired_experts else (
+                        [bank.last_pass1_selected_experts] if bank.last_pass1_selected_experts is not None else []
+                    )
                 if fired_list and hasattr(adapter, "inhibit_strength"):
                     sfa_trace = torch.zeros_like(logits)
                     n_prev = len(fired_list)
@@ -1186,20 +1196,22 @@ def wrap_qwen4_router_with_pass_adapter(
                 top_k = min(base_k, int(getattr(adapter, "pass_top_k", base_k)))
                 probs = F.softmax(logits, dim=-1, dtype=torch.float32)
 
-                # Q28.1 CLSRouterBalance: DeepSeek-V3 lossless separation (add cls_expert_bias to selection score ONLY!)
+                # Q28.1 CLSRouterBalance: DeepSeek-V3 lossless separation on LOGIT scale (selection logits only, unbiased probs!)
                 cls_bias = getattr(adapter, "cls_expert_bias", None)
                 if cls_bias is not None:
-                    sel_scores = probs + cls_bias.to(device=probs.device, dtype=probs.dtype).unsqueeze(0)
-                    _, indices = torch.topk(sel_scores, k=top_k, dim=-1)
+                    sel_logits = logits + cls_bias.to(device=logits.device, dtype=logits.dtype).unsqueeze(0)
+                    _, indices = torch.topk(sel_logits, k=top_k, dim=-1)
                     scores = probs.gather(1, indices)
                 else:
                     scores, indices = torch.topk(probs, k=top_k, dim=-1)
 
                 if getattr(self.base_gate, "norm_topk_prob", True):
                     scores = scores / scores.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-                bank.pass_fired_experts.append(indices.detach())
-                if bank.training and hasattr(adapter, "record_routed_experts"):
-                    adapter.record_routed_experts(indices)
+                bank._last_routed_indices = indices.detach()
+                if not in_ckpt_managed:
+                    bank.pass_fired_experts.append(indices.detach())
+                    if bank.training and hasattr(adapter, "record_routed_experts"):
+                        adapter.record_routed_experts(indices)
                 return (logits.to(out[0].dtype), scores.to(hidden_states.dtype), indices)
             return out
 

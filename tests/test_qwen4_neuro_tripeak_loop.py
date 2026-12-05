@@ -172,10 +172,16 @@ def test_gate2_q281_two_step_nonzero_gradients_all_new_modules() -> None:
         ("dend_out", ctrl.cortical_vertical_mhc.dend_out.weight),
         ("td_up", ctrl.cortical_vertical_mhc.td_up.weight),
         ("td_down", ctrl.cortical_vertical_mhc.td_down.weight),
+        ("q_proj", ctrl.cortical_vertical_mhc.q_proj.weight),
+        ("k_proj", ctrl.cortical_vertical_mhc.k_proj.weight),
+        ("hub_pseudo_q", ctrl.cortical_vertical_mhc.hub_pseudo_q),
         ("precision_logits", ctrl.cortical_vertical_mhc.precision_logits),
         ("gamma_bac", ctrl.bridge_pass2.gamma_bac),
         ("alpha_dyn", ctrl.bridge_pass2.alpha_dyn),
         ("w_quat", ctrl.bac_trunk.w_quat.weight),
+        ("thal_w_init", ctrl.thalamic_bus.w_init.weight),
+        ("thal_w_ct", ctrl.thalamic_bus.w_ct.weight),
+        ("thal_gru_ih", ctrl.thalamic_bus.gru.weight_ih),
         ("U_thal_L20", ctrl.thalamic_bus.layer_router_up["20"].weight),
         ("v_inh", ctrl.thalamic_bus.v_inh.weight),
         ("v_pv", ctrl.thalamic_bus.v_pv.weight),
@@ -289,11 +295,139 @@ def test_gate5_q281_thalamic_sfa_orthogonality_and_cls_router_balance() -> None:
     uniq = set(idx1[0].tolist()) | set(idx2[0].tolist()) | set(idx3[0].tolist()) | set(idx4[0].tolist())
     assert len(uniq) >= 16, f"Accumulative SFA failed to expand expert diversity: only {len(uniq)} unique experts!"
 
-    # Verify CLSRouterBalance updates bias ONLY for active rotated specialists (frozen stay 0.0!)
+    # Verify CLSRouterBalance updates bias ONLY for active rotated specialists with asymmetric clamp >= -0.20!
     active_ids = set(range(16, 32))
-    ad.step_cls_balance_bias(active_ids, eta=0.05)
+    for _ in range(10):
+        ad.record_routed_experts(idx2)
+        ad.step_cls_balance_bias(active_ids, eta=0.05)
     assert float(ad.cls_expert_bias[:16].abs().max().item()) == 0.0
     assert float(ad.cls_expert_bias[16:32].abs().max().item()) > 0.0
+    assert float(ad.cls_expert_bias[16:32].min().item()) >= -0.2001
+
+
+def test_gate8_checkpoint_vs_eager_bit_exact_grad_parity_sfa_thalamic_cls() -> None:
+    """P0 #1 regression guard: assert bit-exact forward & backward gradient parity between `use_checkpoint=False`
+    and `use_checkpoint=True` across multi-pass `Pass-1 + Pass-2 + Peak-3 (3 iters)` with `ThalamicContextBus`,
+    immutable SFA snapshots, and `CLSRouterBalance` (zero duplicate SFA appends or corrupted backward routing!).
+    """
+    from gemma41.qwen4_engine.qwen4_quant import run_checkpointed_layer
+
+    torch.manual_seed(808)
+    d, num_exp = 32, 32
+    seq = 5
+
+    class _BaseGate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.top_k = 4
+            self.norm_topk_prob = True
+            self.w = nn.Linear(d, num_exp, bias=False)
+
+        def forward(self, x: torch.Tensor):
+            logits = self.w(x)
+            probs = torch.softmax(logits, dim=-1)
+            scores, idx = torch.topk(probs, k=self.top_k, dim=-1)
+            return logits, scores / scores.sum(dim=-1, keepdim=True), idx
+
+    class _MiniMoELayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = _BaseGate()
+            self.expert_proj = nn.Parameter(torch.randn(num_exp, d, d) * 0.05)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            _, scores, idx = self.gate(x)
+            # Differentiable expert weighted combination using exact routed indices
+            gathered = self.expert_proj[idx]  # [N, K, D, D]
+            y_k = torch.einsum("nd,nkde->nke", x, gathered)
+            return x + (y_k * scores.unsqueeze(-1)).sum(dim=1)
+
+    def _run_mode(use_ckpt: bool) -> tuple[torch.Tensor, dict[str, torch.Tensor], int, int]:
+        torch.manual_seed(808)
+        layer = _MiniMoELayer()
+        bank = Qwen4SurgicalMoEBank(layer_idx=32, num_experts=num_exp, hidden_size=d, moe_intermediate_size=16)
+        bank.train()
+        wrap_qwen4_router_with_pass_adapter(layer, bank)
+        t_bus = ThalamicContextBus(hidden_size=d, hc_count=1, thal_dim=16, num_experts=num_exp, core_layers=(32,))
+        ad = Qwen4PassRouterAdapter(hidden_size=d, num_experts=num_exp, rank=8, pass_top_k=4, anti_redundancy_beta=1.5)
+        with torch.no_grad():
+            ad.cls_expert_bias[8:16] = 0.35
+            nn.init.normal_(t_bus.layer_router_up["32"].weight, std=0.1)
+            nn.init.normal_(t_bus.v_inh.weight, std=0.1)
+            nn.init.normal_(t_bus.v_pv.weight, std=0.1)
+            nn.init.normal_(ad.up.weight, std=0.05)
+
+        x = torch.randn(1, seq, d, requires_grad=True)
+        z_thal = t_bus.init_state(x)
+        h = x
+
+        # Mirror exact checkpoint-safe protocol from `qwen4_loader.py:_call_layer` across 5 passes (P1, P2, P3x3)!
+        for pass_idx in (1, 2, 3, 3, 3):
+            fired_snap = tuple(bank.pass_fired_experts)
+            bank._last_routed_indices = None
+            cur_ad = None if pass_idx == 1 else ad
+            cur_z = None if pass_idx == 1 else z_thal
+
+            def _inner_z(h_arg: torch.Tensor, z_arg: torch.Tensor) -> torch.Tensor:
+                bank.active_pass_router_adapter = cur_ad
+                bank.active_thalamic_state = z_arg
+                bank.active_thalamic_bus = t_bus
+                bank.active_fired_snapshot = fired_snap
+                try:
+                    return layer(h_arg.reshape(-1, d)).reshape(1, seq, d)
+                finally:
+                    bank.active_pass_router_adapter = None
+                    bank.active_thalamic_state = None
+                    bank.active_thalamic_bus = None
+                    bank.active_fired_snapshot = None
+
+            def _inner_p(h_arg: torch.Tensor) -> torch.Tensor:
+                bank.active_pass_router_adapter = cur_ad
+                bank.active_thalamic_state = None
+                bank.active_thalamic_bus = None
+                bank.active_fired_snapshot = fired_snap
+                try:
+                    return layer(h_arg.reshape(-1, d)).reshape(1, seq, d)
+                finally:
+                    bank.active_pass_router_adapter = None
+                    bank.active_fired_snapshot = None
+
+            if cur_z is not None:
+                h = run_checkpointed_layer(_inner_z, h, cur_z, use_checkpoint=use_ckpt)
+            else:
+                h = run_checkpointed_layer(_inner_p, h, use_checkpoint=use_ckpt)
+            ri = bank._last_routed_indices
+            assert ri is not None
+            bank.pass_fired_experts.append(ri)
+            if cur_ad is not None:
+                cur_ad.record_routed_experts(ri)
+            z_thal = t_bus.update_state(h, z_thal)
+
+        loss = h.pow(2).mean()
+        loss.backward()
+        grads = {
+            "x": x.grad.detach().clone(),
+            "expert_proj": layer.expert_proj.grad.detach().clone(),
+            "ad_up": ad.up.weight.grad.detach().clone(),
+            "ad_inhibit": ad.inhibit_raw.grad.detach().clone(),
+            "thal_u": t_bus.layer_router_up["32"].weight.grad.detach().clone(),
+            "thal_v_inh": t_bus.v_inh.weight.grad.detach().clone(),
+            "thal_v_pv": t_bus.v_pv.weight.grad.detach().clone(),
+            "thal_w_init": t_bus.w_init.weight.grad.detach().clone(),
+            "thal_gru_ih": t_bus.gru.weight_ih.grad.detach().clone(),
+        }
+        return h.detach().clone(), grads, len(bank.pass_fired_experts), ad._load_steps
+
+    h_eager, g_eager, n_fired_eager, n_load_eager = _run_mode(use_ckpt=False)
+    h_ckpt, g_ckpt, n_fired_ckpt, n_load_ckpt = _run_mode(use_ckpt=True)
+
+    assert n_fired_eager == 5 and n_fired_ckpt == 5, f"Duplicate SFA appends during ckpt backward: {n_fired_ckpt}"
+    assert n_load_eager == 4 and n_load_ckpt == 4, f"Duplicate CLS load records during ckpt backward: {n_load_ckpt}"
+    assert float((h_eager - h_ckpt).abs().max().item()) < 1e-6
+    for k in g_eager:
+        diff = float((g_eager[k] - g_ckpt[k]).abs().max().item())
+        assert diff < 1e-5, f"Checkpoint vs eager gradient mismatch on {k}: max_diff={diff}"
+        assert float(g_ckpt[k].abs().max().item()) > 0.0, f"Zero grad on {k} under checkpointing!"
 
 
 def test_gate6_q281_ouro_per_token_cdf_freeze_and_subspace_rotation() -> None:

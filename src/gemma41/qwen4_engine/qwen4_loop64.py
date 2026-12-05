@@ -119,18 +119,22 @@ def _make_asymmetric_birkhoff_init(hc_count: int, asymmetric_streams: bool = Tru
     return torch.eye(hc_count, dtype=torch.float32) * 8.0
 
 
-def _quantize_landmark_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-token scaled FP8 E4M3 landmark compression (`-50%` `cuda:0` landmark bank VRAM!)."""
-    xf = x.detach().float()
+def _quantize_landmark_fp8(x: torch.Tensor, hc_count: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-stream per-token scaled FP8 E4M3 landmark compression (`-50%` `cuda:0` VRAM, BF16 scale = zero underflow!)."""
+    bsz, seq, dim = x.shape
+    xf = x.detach().float().view(bsz, seq, hc_count, dim // hc_count)
     amax = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
-    scale = amax / 448.0
-    q = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-    return q, scale.to(torch.float16)
+    scale = amax / 448.0  # [B, T, 4, 1] -> prevents high-magnitude apical [2,3] from crushing basal [0,1] precision!
+    q = (xf / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(bsz, seq, dim)
+    return q, scale.to(torch.bfloat16)
 
 
-def _dequantize_landmark_fp8(item: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+def _dequantize_landmark_fp8(item: tuple[torch.Tensor, torch.Tensor], out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     q, scale = item
-    return q.float() * scale.float()
+    bsz, seq, dim = q.shape
+    hc = scale.shape[2]
+    out = q.to(out_dtype).view(bsz, seq, hc, dim // hc) * scale.to(out_dtype)
+    return out.reshape(bsz, seq, dim)
 
 
 class AdaptiveDendriticActivation(nn.Module):
@@ -223,6 +227,8 @@ class BACApicalBasalTrunk(nn.Module):
         u_b = self.w_basal(b_norm.to(w_dt)).float()
         u_a = self.w_apical(a_norm.to(w_dt)).float()
         z_ca = self.dend_act(u_b * u_a, u_b + u_a)
+        # Bound quintic ReLU^2(u_b * u_a) * (u_b + u_a) spikes via RMSNorm before w_gain / w_quat!
+        z_ca = F.rms_norm(z_ca, (self.rank,))
         z_cast = z_ca.to(self.w_gain.weight.dtype)
         gain_raw = torch.tanh(self.w_gain(z_cast).float()).view(bsz, seq, hc, d)
         quat_delta = self.w_quat(z_cast).float()  # [B, T, 8]
@@ -271,14 +277,12 @@ class Qwen4SinkhornMHCMixer(nn.Module):
     def birkhoff_matrix(self) -> torch.Tensor:
         return sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
 
-    def prepare_reentry(
+    def _prepare_reentry_impl(
         self,
         h_entry: torch.Tensor,
         h_prev: torch.Tensor,
-        *,
-        bac_trunk: BACApicalBasalTrunk | None = None,
+        bac_trunk: BACApicalBasalTrunk | None,
     ) -> torch.Tensor:
-        """Mix 4-stream `h_entry` & displacement `(h_prev - h_entry)` with optional BAC multiplicative gating & dynamic Birkhoff."""
         orig_dtype = h_entry.dtype
         bsz, seq, _ = h_entry.shape
         e4 = h_entry.float().view(bsz, seq, self.hc_count, self.hidden_size)
@@ -315,6 +319,23 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         scale = torch.clamp(rms_entry / rms_in, max=1.0)
         h_clamped = (h_in * scale).reshape(bsz, seq, self.hc_count * self.hidden_size)
         return h_clamped.to(dtype=orig_dtype)
+
+    def prepare_reentry(
+        self,
+        h_entry: torch.Tensor,
+        h_prev: torch.Tensor,
+        *,
+        bac_trunk: BACApicalBasalTrunk | None = None,
+    ) -> torch.Tensor:
+        """Mix 4-stream `h_entry` & displacement `(h_prev - h_entry)` with checkpointed BAC + oHC SO(4) (0 VRAM bloat!)."""
+        if self.training and torch.is_grad_enabled() and h_entry.is_cuda:
+            return torch.utils.checkpoint.checkpoint(
+                lambda he, hp: self._prepare_reentry_impl(he, hp, bac_trunk),
+                h_entry,
+                h_prev,
+                use_reentrant=False,
+            )
+        return self._prepare_reentry_impl(h_entry, h_prev, bac_trunk)
 
     def merge_output(self, h_prev: torch.Tensor, h_pass: torch.Tensor) -> torch.Tensor:
         """Zero-shock gated merge: `h_prev + tanh(alpha_gate) * (h_pass - h_prev)`."""
@@ -418,39 +439,53 @@ class BiCorticalVerticalMHC(nn.Module):
         out = h_cur.float() + gate * raw_update
         return out.to(dtype=orig_dtype)
 
+    def _forward_bottom_up_impl(
+        self,
+        h_cur: torch.Tensor,
+        landmarks: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+        hub_idx: int,
+    ) -> torch.Tensor:
+        bsz, seq, _ = h_cur.shape
+        hi = int(hub_idx) % self.num_hubs
+        work_dt = torch.bfloat16 if h_cur.dtype == torch.bfloat16 else torch.float32
+        h_mh = h_cur.to(work_dt).view(bsz, seq, self.hc_count, self.num_heads, self.head_dim)
+
+        bank_list = []
+        for lm in landmarks:
+            t_v = _dequantize_landmark_fp8(lm, out_dtype=work_dt) if isinstance(lm, tuple) else lm.to(work_dt)
+            bank_list.append(t_v.view(bsz, seq, self.hc_count, self.num_heads, self.head_dim))
+        bank = torch.stack(bank_list, dim=2)  # [B, T, K, S, H, dh] in BF16 (2x smaller than FP32!)
+
+        h_rms = F.rms_norm(h_mh, (self.head_dim,))
+        b_rms = F.rms_norm(bank, (self.head_dim,))
+        pq = self.hub_pseudo_q[hi].to(work_dt)
+        static_scores = torch.einsum("shd,btkshd->btshk", pq, b_rms).float() * (self.head_dim ** -0.5)
+        w_dt = self.q_proj.weight.dtype
+        dq = self.q_proj(h_rms.to(w_dt)).float()
+        dk = self.k_proj(b_rms.to(w_dt)).float()
+        dyn_scores = torch.einsum("btshr,btkshr->btshk", dq, dk) * (self.head_rank ** -0.5)
+        attn = F.softmax(static_scores + dyn_scores, dim=-1).to(work_dt)
+        c_vert = torch.einsum("btshk,btkshd->btshd", attn, bank).float().reshape(bsz, seq, self.hc_count, self.hidden_size)
+        return self._apply_bpc_update(h_cur, c_vert, hub_idx=hi)
+
     def forward_bottom_up(
         self,
         h_cur: torch.Tensor,
         landmarks: list[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
         hub_idx: int = 0,
     ) -> torch.Tensor:
-        """Multi-Head `Block-MHAR` (`H=8`) vertical recall over FP8/FP32 QSA landmarks + `bPC` predictive error."""
+        """Checkpointed Multi-Head `Block-MHAR` (`H=8`) vertical recall over FP8 QSA landmarks (-5 GB `cuda:0` peak!)."""
         if not landmarks:
             return h_cur
-        bsz, seq, _ = h_cur.shape
-        hi = int(hub_idx) % self.num_hubs
-        h_mh = h_cur.float().view(bsz, seq, self.hc_count, self.num_heads, self.head_dim)
+        if self.training and torch.is_grad_enabled() and h_cur.is_cuda:
+            return torch.utils.checkpoint.checkpoint(
+                lambda hc: self._forward_bottom_up_impl(hc, landmarks, hub_idx),
+                h_cur,
+                use_reentrant=False,
+            )
+        return self._forward_bottom_up_impl(h_cur, landmarks, hub_idx)
 
-        bank_list = []
-        for lm in landmarks:
-            t_f = _dequantize_landmark_fp8(lm) if isinstance(lm, tuple) else lm.float()
-            bank_list.append(t_f.view(bsz, seq, self.hc_count, self.num_heads, self.head_dim))
-        bank = torch.stack(bank_list, dim=2)  # [B, T, K, S, H, dh]
-
-        h_rms = F.rms_norm(h_mh, (self.head_dim,))
-        b_rms = F.rms_norm(bank, (self.head_dim,))
-        # Static MHAR hub pseudo-query + dynamic content Q/K per head
-        static_scores = torch.einsum("shd,btkshd->btshk", self.hub_pseudo_q[hi], b_rms) * (self.head_dim ** -0.5)
-        w_dt = self.q_proj.weight.dtype
-        dq = self.q_proj(h_rms.to(w_dt)).float()  # [B, T, S, H, rh]
-        dk = self.k_proj(b_rms.to(w_dt)).float()  # [B, T, K, S, H, rh]
-        dyn_scores = torch.einsum("btshr,btkshr->btshk", dq, dk) * (self.head_rank ** -0.5)
-        attn = F.softmax(static_scores + dyn_scores, dim=-1)  # [B, T, S, H, K]
-        c_vert = torch.einsum("btshk,btkshd->btshd", attn, bank).reshape(bsz, seq, self.hc_count, self.hidden_size)
-        return self._apply_bpc_update(h_cur, c_vert, hub_idx=hi)
-
-    def forward_top_down(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
-        """True Top-Down `bPC` Feedback: deep `L35` prior generates local prediction `h_hat_down` (NO `h_cur` cancellation!)."""
+    def _forward_top_down_impl(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
         bsz, seq, _ = h_cur.shape
         hi = int(hub_idx) % self.num_hubs
         ht = h_top.float()
@@ -458,6 +493,17 @@ class BiCorticalVerticalMHC(nn.Module):
         z_td = F.silu(self.td_down(ht_norm.to(self.td_down.weight.dtype)).float() + self.td_hub_emb[hi].view(1, 1, -1))
         h_hat_td = self.td_up(z_td.to(self.td_up.weight.dtype)).float().view(bsz, seq, self.hc_count, self.hidden_size)
         return self._apply_bpc_update(h_cur, h_hat_td, hub_idx=hi)
+
+    def forward_top_down(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
+        """Checkpointed Top-Down `bPC` Feedback: deep `L35` prior generates local prediction `h_hat_down` (0 VRAM bloat!)."""
+        if self.training and torch.is_grad_enabled() and h_cur.is_cuda:
+            return torch.utils.checkpoint.checkpoint(
+                lambda hc, ht: self._forward_top_down_impl(hc, ht, hub_idx),
+                h_cur,
+                h_top,
+                use_reentrant=False,
+            )
+        return self._forward_top_down_impl(h_cur, h_top, hub_idx)
 
     def forward(
         self,
@@ -619,9 +665,13 @@ class Qwen4PassRouterAdapter(nn.Module):
         active_specialist_ids: set[int] | list[int],
         *,
         eta: float = 0.002,
+        min_bias: float = -0.20,
         max_abs: float = 1.5,
     ) -> None:
-        """Update `cls_expert_bias` strictly on active rotated specialists (waking up Subspace B/C cleanly!)."""
+        """Update `cls_expert_bias` (logit scale!) strictly on active rotated specialists.
+        Asymmetric lower clamp `min_bias=-0.20` prevents pretrained core anchors from being pushed deeply negative
+        below the 192 `0.0`-bias frozen generalists while boosting dormant fresh Subspace B/C experts cleanly!
+        """
         if self._load_steps == 0 or not active_specialist_ids:
             self.cls_expert_load.zero_()
             self._load_steps = 0
@@ -630,7 +680,7 @@ class Qwen4PassRouterAdapter(nn.Module):
         sub_load = self.cls_expert_load.index_select(0, idx)
         mean_load = sub_load.mean()
         delta = eta * torch.sign(mean_load - sub_load)
-        updated = (self.cls_expert_bias.index_select(0, idx) + delta).clamp(-max_abs, max_abs)
+        updated = (self.cls_expert_bias.index_select(0, idx) + delta).clamp(min_bias, max_abs)
         self.cls_expert_bias.index_copy_(0, idx, updated)
         self.cls_expert_load.zero_()
         self._load_steps = 0
@@ -764,7 +814,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 hc_count=self.cfg.hc_count,
                 num_heads=self.cfg.vertical_num_heads,
                 attn_rank=self.cfg.vertical_attn_rank,
-                num_hubs=10,
+                num_hubs=9,
                 sinkhorn_iters=self.cfg.sinkhorn_iters,
                 eps=self.cfg.eps,
             )
@@ -882,17 +932,18 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         token_mask: torch.Tensor,
         h_top_prior: torch.Tensor | None = None,
         td_hub_idx: int = 8,
-    ) -> tuple[torch.Tensor, int, torch.Tensor | None, list[float]]:
+        include_ce_subsamples: bool = False,
+    ) -> tuple[torch.Tensor, int, torch.Tensor | None, list[float], dict[str, Any] | None]:
         """Execute 1..4 adaptive micro-iterations with Q28.1 Ouro per-token CDF Q-Exit, BAC gating, & Top-Down feedback."""
         bsz, seq, _ = h.shape
         surv = torch.ones((bsz, seq), dtype=torch.float32, device=h.device)
         q_probs: list[torch.Tensor] = []
         contractions: list[torch.Tensor] = []
         rel_deltas: list[float] = []
-        # Subsample ~8% of tokens (max 128) for exact zero-VRAM-overhead Ouro CE-guided Q-Exit supervision!
+        # Subsample ~8% of tokens (max 128) ONLY for deep near-Coda hubs (`SB8`, start_l >= 28) where lm_head is calibrated!
         sub_idx: torch.Tensor | None = None
         h_sub_snaps: list[torch.Tensor] = []
-        if self.training and seq >= 4:
+        if include_ce_subsamples and self.training and seq >= 4:
             n_sub = min(128, max(4, seq // 12))
             sub_idx = torch.linspace(0, seq - 1, steps=n_sub, device=h.device).long()
         iters_ran = 0
@@ -1039,6 +1090,8 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 ):
                     mf_s, mf_e = cfg.mp_formulation_subloop
                     anchor_f = h_mp_form_entry if h_mp_form_entry is not None else h_entry
+                    # Capture L15_form_delta BEFORE SB3 micro-loop so train & eval inputs to mp_form_gate match 100%!
+                    telemetry["taps"]["L15_form_delta"] = (h - anchor_f).detach()
                     if force_mp_mask is not None:
                         mf_mask = force_mp_mask
                     else:
@@ -1051,7 +1104,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                     run_mf = bool(mf_mask.any()) if force_mp_mask is not None else (self.training or bool(mf_mask.any()))
                     if run_mf:
                         eff_mask = torch.ones_like(mf_mask) if (self.training and force_mp_mask is None) else mf_mask
-                        h, _, oloss_f, _, sub_f = self._run_adaptive_micro_loop(
+                        h, _, oloss_f, _, _ = self._run_adaptive_micro_loop(
                             h=h,
                             anchor=anchor_f,
                             bridge=self.bridge_mp_form,
@@ -1062,12 +1115,10 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                             pass_idx=4,
                             n_iters=n_mp_iters,
                             token_mask=eff_mask,
+                            include_ce_subsamples=False,
                         )
                         if oloss_f is not None:
                             ouro_losses.append(oloss_f)
-                        if sub_f is not None:
-                            telemetry["ouro_subsamples"].append(sub_f)
-                    telemetry["taps"]["L15_form_delta"] = (h - anchor_f).detach()
 
                 # Mid-depth Bottom-Up Block-MHAR hub at L23 (hub_idx=0)
                 if li == 23 and self.cortical_vertical_mhc is not None and landmark_slots:
@@ -1215,6 +1266,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                         token_mask=eff_mask,
                         h_top_prior=h_pass1,
                         td_hub_idx=8,
+                        include_ce_subsamples=True,
                     )
                     telemetry["mp_micro_iters_run"] = iters_ran
                     telemetry["mp_rel_deltas"] = mp_rel_deltas

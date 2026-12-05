@@ -153,8 +153,19 @@ def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, A
     loop_path = ckpt_dir / "loop64_controller.pt"
     if loop_path.exists() and bundle.loop_controller is not None:
         obj = torch.load(loop_path, map_location=bundle.device, weights_only=False)
-        # strict=False seamlessly loads v2 checkpoints into Q28 CorticalVerticalMHC + TriPeak-Loop (zero-init new gates!)
-        bundle.loop_controller.load_state_dict(obj["state_dict"], strict=False)
+        raw_sd = obj.get("state_dict") or {}
+        cur_sd = bundle.loop_controller.state_dict()
+        # Shape-safe filter: prevents RuntimeError when warm-loading older Q27/Q28 checkpoints into Q28.1 BiCortical!
+        compat_sd: dict[str, torch.Tensor] = {}
+        skipped_shape: list[str] = []
+        for k, v in raw_sd.items():
+            if k in cur_sd and tuple(v.shape) == tuple(cur_sd[k].shape):
+                compat_sd[k] = v
+            elif k in cur_sd:
+                skipped_shape.append(f"{k}:{tuple(v.shape)}->{tuple(cur_sd[k].shape)}")
+        if skipped_shape:
+            print(f"[Train] Shape-filtered {len(skipped_shape)} upgraded loop64 keys: {skipped_shape[:6]}", flush=True)
+        bundle.loop_controller.load_state_dict(compat_sd, strict=False)
     spec_path = ckpt_dir / "specialist_fp8_masters.pt"
     if spec_path.exists():
         payload = torch.load(spec_path, map_location="cpu", weights_only=False)
@@ -274,9 +285,11 @@ def main() -> None:
         meta = _load_surgical_delta_into_bundle(bundle, args.resume_ckpt)
         # Ensure current round's rotated specialists are promoted cleanly while preserving all prior active_masters!
         bundle.configure_domain_specialists(probe_report_path=args.probe_json, subspace_round=args.subspace_round)
-        if args.subspace_round > 0:
-            # Reset CLSRouterBalance biases on subspace rotation so prior round biases never saturate new specialists!
+        prev_subspace_round = int((meta.get("metadata") or {}).get("subspace_round", 0))
+        if args.stage == "stage1" and int(args.subspace_round) != prev_subspace_round:
+            # Reset CLSRouterBalance biases ONLY on true Stage-1 round rotation (never wipe on Stage-2 or crash resume!)
             bundle.reset_cls_router_biases()
+            print(f"[Train] Reset CLSRouterBalance biases for subspace rotation {prev_subspace_round} -> {args.subspace_round}", flush=True)
         for bank in bundle.moe_banks:
             if bank.active_masters:
                 sync_dev = bundle.secondary_device if (bundle.secondary_device is not None and bundle.secondary_device.type == "cuda") else bundle.device
@@ -367,9 +380,12 @@ def main() -> None:
                 mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_fast_path), dtype=torch.bool)
                 plan_mask = torch.full_like(ids_b, fill_value=(is_plan and not is_fast_path), dtype=torch.bool)
                 # Adaptive 2..mp_micro_iters (up to 3-4 rounds!) on hard STEM/Math/Physics/Chem/Chip-PCB/ESP32 derivations
+                # Plus 20% 2-iter sampling on medium `is_mp` prompts so `ouro_qexit` learns clean early-exit positives!
                 is_hard_stem = any(k in dom for k in ("math", "physics", "chem", "stem", "sirsi", "chip_pcb", "esp32", "mcu"))
                 if is_hard_stem and not is_fast_path and args.mp_micro_iters > 1:
                     step_mp_iters = rng.randint(2, min(4, int(args.mp_micro_iters)))
+                elif is_mp and not is_fast_path and args.mp_micro_iters > 1 and rng.random() < 0.20:
+                    step_mp_iters = 2
                 else:
                     step_mp_iters = 1
                 h_mixed, tel = bundle.forward_hidden(
@@ -486,9 +502,17 @@ def main() -> None:
                     flush=True,
                 )
             if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-                bundle.save_surgical_checkpoint(args.save_ckpt, step=step, metadata={"stage": "stage1_mid", "loss": row["loss"]})
+                bundle.save_surgical_checkpoint(
+                    args.save_ckpt,
+                    step=step,
+                    metadata={"stage": "stage1_mid", "loss": row["loss"], "subspace_round": int(args.subspace_round)},
+                )
 
-        ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage1"})
+        ckpt_meta = bundle.save_surgical_checkpoint(
+            args.save_ckpt,
+            step=args.steps,
+            metadata={"stage": "stage1", "subspace_round": int(args.subspace_round)},
+        )
         report = {
             "stage": "stage1",
             "status": "COMPLETED",
@@ -611,7 +635,11 @@ def main() -> None:
             flush=True,
         )
 
-    ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage2_voice_v3"})
+    ckpt_meta = bundle.save_surgical_checkpoint(
+        args.save_ckpt,
+        step=args.steps,
+        metadata={"stage": "stage2_voice_v3", "subspace_round": int(args.subspace_round)},
+    )
     report = {
         "stage": "stage2_voice_v3",
         "status": "COMPLETED",
