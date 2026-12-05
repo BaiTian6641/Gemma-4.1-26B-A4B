@@ -557,37 +557,20 @@ def test_gate7_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() ->
 def test_gate9_coat_saved_tensors_zero_leak_under_unconsumed_branches() -> None:
     """Ensure CoatQwen4Controller never forms C++<->Python ref cycles on unconsumed autograd branches."""
     import gc
+    import torch.nn.functional as F
     from gemma41.qwen4_engine.qwen4_quant import CoatQwen4Controller
 
     dev = torch.device("cuda:0")
     coat = CoatQwen4Controller()
     lin = nn.Linear(512, 512, bias=False, device=dev, dtype=torch.float32)
-    ctrl = Qwen4MiddleLoop64Controller(
-        Qwen4Loop64Config(
-            hidden_size=32,
-            hc_count=4,
-            num_physical_layers=40,
-            loop_start=12,
-            loop_end=35,
-            pass2_active_layers=(12, 15, 20, 23, 27, 32, 35),
-            math_physics_subloop=(32, 35),
-            mp_formulation_subloop=(12, 15),
-            planning_subloop=(20, 27),
-            num_experts=16,
-            router_adapter_rank=8,
-            spec_rank=16,
-            bac_rank=8,
-            thalamic_dim=16,
-            vertical_num_heads=4,
-            vertical_attn_rank=8,
-        )
-    ).to(dev)
-    layers = nn.ModuleList([_TinyBlock(128).to(dev) for _ in range(40)])
+    ctrl = Qwen4MiddleLoop64Controller(_tiny_cfg()).to(dev)
+    layers = nn.ModuleList([_ToyLayer(128, seed=100 + i).to(dev) for i in range(40)])
 
     def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
         return lyr(h_in)
 
     # Warmup 1 iteration to settle CUDA allocator caches
+    base_alloc = 0
     for step_i in range(5):
         x = torch.randn(1, 64, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
         z = torch.randn(1, 64, 512, device=dev, dtype=torch.float32, requires_grad=True)
