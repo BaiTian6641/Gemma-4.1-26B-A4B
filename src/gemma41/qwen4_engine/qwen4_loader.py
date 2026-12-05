@@ -438,10 +438,12 @@ class LoadedQwen4SurgicalBundle:
         lr: float = 2e-5,
         weight_decay: float = 0.01,
         apollo_rank: int = 64,
+        loop_lr_mult: float = 1.0,
     ) -> ApolloMergedOptimizer:
         """Build `ApolloMergedOptimizer` enforcing exact AdamW on routers/HC/GDN-state/loop64 and APOLLO on large 2D matrices."""
         adamw_std: list[nn.Parameter] = []
         adamw_hc: list[nn.Parameter] = []
+        adamw_loop64: list[nn.Parameter] = []
         apollo_2d: list[nn.Parameter] = []
 
         modules_to_scan: list[tuple[str, nn.Module]] = [("lm", self.lm), ("lm_head", self.lm_head)]
@@ -456,10 +458,13 @@ class LoadedQwen4SurgicalBundle:
                 seen.add(id(p))
                 full_name = f"{prefix}.{name}".lower()
                 is_hc = "hyper_connection" in full_name
+                is_loop = prefix == "loop64"
                 is_protected = (p.ndim < 2) or (min(p.shape) <= apollo_rank) or any(
                     pat in full_name for pat in PROTECT_EXACT_ADAMW_PATTERNS
                 )
-                if is_hc:
+                if is_loop:
+                    adamw_loop64.append(p)
+                elif is_hc:
                     adamw_hc.append(p)
                 elif is_protected:
                     adamw_std.append(p)
@@ -474,6 +479,13 @@ class LoadedQwen4SurgicalBundle:
                 "params": adamw_hc,
                 "kind": "adamw",
                 "lr": lr * self.freeze_cfg.hyper_connection_lr_mult,
+                "weight_decay": weight_decay,
+            })
+        if adamw_loop64:
+            groups.append({
+                "params": adamw_loop64,
+                "kind": "adamw",
+                "lr": lr * float(loop_lr_mult),
                 "weight_decay": weight_decay,
             })
         if apollo_2d:

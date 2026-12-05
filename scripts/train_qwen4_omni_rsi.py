@@ -173,6 +173,7 @@ def main() -> None:
     ap.add_argument("--extra-distill-ratio", type=float, default=0.60, help="Fraction of microbatches from GUARD RSI distill vs replay")
     ap.add_argument("--orpo-extra-jsonl", type=Path, default=None, help="Optional on-policy harvested Voice v3 ORPO pairs JSONL")
     ap.add_argument("--loop64-prob", type=float, default=0.60, help="Matryoshka dual-path co-training prob (60% AsymLoop-64 + 40% native 40L)")
+    ap.add_argument("--loop-lr-mult", type=float, default=20.0, help="Dedicated LR multiplier for zero-init AsymLoop-64 bridges & SpecLoop-MP gates")
     ap.add_argument("--seed", type=int, default=41026)
     args = ap.parse_args()
 
@@ -212,7 +213,7 @@ def main() -> None:
     for b in bundle.moe_banks:
         b.train()
 
-    opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64)
+    opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64, loop_lr_mult=args.loop_lr_mult)
     base_group_lrs = [float(pg["lr"]) for pg in opt.param_groups]
     trainable_params = [p for p in list(bundle.lm.parameters()) + list(ctrl.parameters()) if p.requires_grad]
 
@@ -271,14 +272,14 @@ def main() -> None:
                 ids, labels = pair
                 ids_b = ids.unsqueeze(0).to(bundle.device)
                 lbl_b = labels.unsqueeze(0).to(bundle.device)
-                # Activate SpecLoop-MP strictly on silicon/math/physics/stem/code/hdl/mlir/longctx; 0 trigger on casual voice!
+                # Activate SpecLoop-MP strictly on silicon/pcb/math/physics/stem/code/hdl/mlir/longctx/sirsi;
+                # Tier-0 HFE brain-teasers & casual voice stay strictly on native 40L fast path (anti-overthinking!).
                 dom = str(rec.get("domain", "")).lower()
-                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "code"))
-                is_casual_voice = "voice" in dom or "feel" in dom
-                # Matryoshka Dual-Path Co-Training: casual voice always takes fast 40L path;
-                # hard domain tracks mix 60% AsymLoop-64+SpecLoop-MP & 40% native 40L so BOTH vLLM 40L & AsymLoop-64 peak!
-                run_asym_loop = (not is_casual_voice) and (rng.random() < args.loop64_prob)
-                mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_casual_voice), dtype=torch.bool)
+                rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
+                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science"))
+                is_fast_path = ("voice" in dom) or ("feel" in dom) or ("hfe_anti_overthink" in dom and rec_tier == 0)
+                run_asym_loop = (not is_fast_path) and (rng.random() < args.loop64_prob)
+                mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_fast_path), dtype=torch.bool)
                 h_mixed, tel = bundle.forward_hidden(
                     ids_b,
                     use_loop64=run_asym_loop,
@@ -298,7 +299,7 @@ def main() -> None:
                     mse_delta = F.mse_loss(d_pred.float(), true_delta.float())
                     # High-curvature tokens trigger Pass-2; math/physics/silicon tokens trigger SpecLoop-MP (0 on casual voice!)
                     curv_target = (true_delta.float().norm(dim=-1) > true_delta.float().norm(dim=-1).median()).float()
-                    mp_target = torch.full_like(s_mp, fill_value=(1.0 if (is_mp and not is_casual_voice) else 0.0))
+                    mp_target = torch.full_like(s_mp, fill_value=(1.0 if (is_mp and not is_fast_path) else 0.0))
                     bce_gates = F.binary_cross_entropy(s_mord.clamp(1e-5, 1.0 - 1e-5), curv_target) + F.binary_cross_entropy(
                         s_mp.clamp(1e-5, 1.0 - 1e-5), mp_target
                     )

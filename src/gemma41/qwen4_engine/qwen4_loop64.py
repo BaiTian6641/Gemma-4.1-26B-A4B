@@ -536,6 +536,7 @@ class Qwen4DSparkDrafter(nn.Module):
         self.markov_u = nn.Linear(d_draft, markov_rank, bias=False)
         self.markov_prev = nn.Linear(target_hidden, markov_rank, bias=False)
         self.markov_up = nn.Linear(d_draft + markov_rank, target_hidden, bias=False)
+        self.out_norm = nn.RMSNorm(target_hidden)
         self.survival_head = nn.Sequential(nn.Linear(d_draft + markov_rank, 64), nn.SiLU(), nn.Linear(64, 1))
 
         # Registered buffer holding Top-32K hot vocab indices into Qwen4's 248,320 vocab
@@ -561,13 +562,17 @@ class Qwen4DSparkDrafter(nn.Module):
         u_k: torch.Tensor,          # [B, d_draft]
         prev_embed: torch.Tensor,   # [B, target_hidden]
         hot_lm_weight: torch.Tensor, # [32768, target_hidden]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Single `<3us` semi-autoregressive Markov refinement step -> `(logits_32k, survival_prob)`."""
+        *,
+        return_hidden: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
+        """Single `<3us` semi-autoregressive Markov refinement step -> `(logits_32k, survival_prob[, h_k])`."""
         z_k = F.silu(self.markov_u(u_k) + self.markov_prev(prev_embed))
         cat = torch.cat([u_k, z_k], dim=-1)
-        h_k = self.markov_up(cat)
+        h_k = self.out_norm(self.markov_up(cat))
         logits_32k = F.linear(h_k, hot_lm_weight)
         surv_prob = torch.sigmoid(self.survival_head(cat).float()).squeeze(-1)
+        if return_hidden:
+            return logits_32k, surv_prob, h_k
         return logits_32k, surv_prob
 
     @staticmethod
