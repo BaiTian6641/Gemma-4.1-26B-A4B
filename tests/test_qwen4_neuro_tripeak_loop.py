@@ -564,7 +564,7 @@ def test_gate9_coat_saved_tensors_zero_leak_under_unconsumed_branches() -> None:
     coat = CoatQwen4Controller()
     lin = nn.Linear(512, 512, bias=False, device=dev, dtype=torch.float32)
     ctrl = Qwen4MiddleLoop64Controller(_tiny_cfg()).to(dev)
-    layers = nn.ModuleList([_ToyLayer(128, seed=100 + i).to(dev) for i in range(40)])
+    layers = nn.ModuleList([_ToyLayer(128, seed=100 + i).to(dev, dtype=torch.bfloat16) for i in range(40)])
 
     def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
         return lyr(h_in)
