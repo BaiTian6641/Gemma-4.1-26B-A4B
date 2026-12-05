@@ -227,7 +227,7 @@ def main() -> None:
     args = ap.parse_args()
 
     t0 = time.perf_counter()
-    bundle = load_surgical_qwen4_nvfp4(args.model_dir, device=args.device)
+    bundle = load_surgical_qwen4_nvfp4(args.model_dir, device=args.device, compile_cpu_packed_3d=True)
     ctrl = bundle.attach_loop64_controller(Qwen4Loop64Config(), enable=True)
     ckpt_meta = _load_surgical_delta_into_bundle(bundle, args.surgical_ckpt) if args.surgical_ckpt.exists() else {}
     bundle.lm.eval()

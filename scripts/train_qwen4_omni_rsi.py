@@ -167,6 +167,8 @@ def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, A
                 md = Block16FP8MasterMatrix(q_fp8=mats["down"][0], scale_f32=mats["down"][1], input_scale_f32=mats["down"][2])
                 bank.active_masters[eid_i] = (mg, mu, md)
                 bank.trainable_specialist_ids.add(eid_i)
+            sync_dev = bundle.secondary_device if (bundle.secondary_device is not None and bundle.secondary_device.type == "cuda") else bundle.device
+            bank.sync_active_masters_to_packed_3d(compute_device=sync_dev)
     manifest_path = ckpt_dir / "surgical_manifest.json"
     return json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
 

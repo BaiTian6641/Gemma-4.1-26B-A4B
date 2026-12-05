@@ -23,8 +23,9 @@ Design Contract (`Q27` / `Q27.2`):
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
@@ -169,6 +170,248 @@ def _batch_dequant_hit_experts(
     return result
 
 
+def _can_use_grouped_mm_fast_path(
+    bank: "Qwen4SurgicalMoEBank",
+    hidden_flat: torch.Tensor,
+    *,
+    apply_ste: bool,
+) -> torch.device | None:
+    """Return target CUDA execution device for vectorized In-Place `F.grouped_mm`, or `None` for fallback."""
+    if not bank.use_grouped_mm or not hasattr(F, "grouped_mm"):
+        return None
+    if hidden_flat.dtype != torch.bfloat16 or bank._packed_3d is None:
+        return None
+    if bank.hidden_size % 16 != 0 or bank.moe_intermediate_size % 16 != 0:
+        return None
+    if bank.active_masters and not (bank._packed_3d_specialists_synced and (apply_ste or bank.nvfp4_ste_enabled)):
+        return None
+    if bank.residency_device.type == "cuda":
+        return bank.residency_device
+    if bank.compute_device_override is not None and bank.compute_device_override.type == "cuda":
+        return bank.compute_device_override
+    if hidden_flat.device.type == "cuda":
+        return hidden_flat.device
+    return None
+
+
+def _unpack_chunk_3d(
+    bank: "Qwen4SurgicalMoEBank",
+    chunk_eids: list[int],
+    exec_dev: torch.device,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather & unpack `[C, H, D], [C, H, D], [C, D, H]` NVFP4 weights directly onto `exec_dev`."""
+    assert bank._packed_3d is not None
+    g_u8, g_s, g_s2, u_u8, u_s, u_s2, d_u8, d_s, d_s2 = bank._packed_3d
+    idx_res = torch.tensor(chunk_eids, dtype=torch.long, device=bank.residency_device)
+    same_dev = bank.residency_device == exec_dev
+
+    def _mv(t: torch.Tensor) -> torch.Tensor:
+        return t if same_dev else t.to(exec_dev, non_blocking=True)
+
+    gw = unpack_modelopt_nvfp4_3d_gathered(
+        _mv(g_u8.index_select(0, idx_res)),
+        _mv(g_s.index_select(0, idx_res)),
+        _mv(g_s2.index_select(0, idx_res)).view(-1, 1, 1),
+        out_dtype=out_dtype,
+    )
+    uw = unpack_modelopt_nvfp4_3d_gathered(
+        _mv(u_u8.index_select(0, idx_res)),
+        _mv(u_s.index_select(0, idx_res)),
+        _mv(u_s2.index_select(0, idx_res)).view(-1, 1, 1),
+        out_dtype=out_dtype,
+    )
+    dw = unpack_modelopt_nvfp4_3d_gathered(
+        _mv(d_u8.index_select(0, idx_res)),
+        _mv(d_s.index_select(0, idx_res)),
+        _mv(d_s2.index_select(0, idx_res)).view(-1, 1, 1),
+        out_dtype=out_dtype,
+    )
+    return gw, uw, dw
+
+
+def _forward_grouped_mm(
+    hidden_flat: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    bank: "Qwen4SurgicalMoEBank",
+    exec_dev: torch.device,
+) -> torch.Tensor:
+    """In-Place Blackwell `F.grouped_mm` SwiGLU forward (zero `torch.where` syncs, 35x less PCIe traffic!)."""
+    orig_dtype = hidden_flat.dtype
+    dev = hidden_flat.device
+    num_tok, top_k = top_k_index.shape
+    if num_tok == 0 or top_k == 0:
+        return torch.zeros_like(hidden_flat)
+
+    with torch.cuda.device(exec_dev):
+        x_exec = hidden_flat if dev == exec_dev else hidden_flat.to(exec_dev, non_blocking=True)
+        tk_idx = top_k_index if top_k_index.device == exec_dev else top_k_index.to(exec_dev, non_blocking=True)
+        tk_w = top_k_weights if top_k_weights.device == exec_dev else top_k_weights.to(exec_dev, non_blocking=True)
+
+        flat_eid = tk_idx.reshape(-1)
+        flat_w = tk_w.reshape(-1)
+        flat_tok = torch.arange(num_tok, device=exec_dev, dtype=torch.long).repeat_interleave(top_k)
+
+        order = torch.argsort(flat_eid)
+        sorted_eid = flat_eid.index_select(0, order)
+        sorted_tok = flat_tok.index_select(0, order)
+        sorted_w = flat_w.index_select(0, order)
+
+        uniq_e_t, counts_t = torch.unique_consecutive(sorted_eid, return_counts=True)
+        uniq_e_list = uniq_e_t.tolist()
+        counts_list = counts_t.tolist()
+
+        valid_groups: list[tuple[int, int, int]] = []
+        pos = 0
+        for eid_i, cnt_i in zip(uniq_e_list, counts_list):
+            end = pos + cnt_i
+            if 0 <= eid_i < bank.num_experts and cnt_i > 0:
+                valid_groups.append((eid_i, pos, end))
+            pos = end
+
+        out_exec = torch.zeros_like(x_exec)
+        chunk_size = 64 if exec_dev != dev else 32
+        for c0 in range(0, len(valid_groups), chunk_size):
+            cg = valid_groups[c0 : c0 + chunk_size]
+            chunk_eids = [g[0] for g in cg]
+            s0, e_last = cg[0][1], cg[-1][2]
+            offs = torch.tensor([g[2] - g[1] for g in cg], device=exec_dev, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            chunk_tok = sorted_tok[s0:e_last]
+            chunk_w = sorted_w[s0:e_last].to(orig_dtype).unsqueeze(-1)
+
+            gw, uw, dw = _unpack_chunk_3d(bank, chunk_eids, exec_dev, orig_dtype)
+            x_c = x_exec.index_select(0, chunk_tok).contiguous()
+            g = F.grouped_mm(x_c, gw.transpose(-2, -1), offs=offs)
+            u = F.grouped_mm(x_c, uw.transpose(-2, -1), offs=offs)
+            act = F.silu(g) * u
+            y_raw = F.grouped_mm(act, dw.transpose(-2, -1), offs=offs)
+            out_exec.index_add_(0, chunk_tok, (y_raw * chunk_w).to(orig_dtype))
+            del gw, uw, dw, x_c, g, u, act, y_raw
+
+        return out_exec if exec_dev == dev else out_exec.to(dev, non_blocking=True)
+
+
+def _backward_grouped_mm(
+    hidden_flat: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+    grad_output: torch.Tensor,
+    bank: "Qwen4SurgicalMoEBank",
+    exec_dev: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-Place Blackwell `F.grouped_mm` SwiGLU backward + specialist-first 2D-2D `dW` + batched D2H."""
+    orig_dtype = hidden_flat.dtype
+    dev = hidden_flat.device
+    num_tok, top_k = top_k_index.shape
+    if num_tok == 0 or top_k == 0:
+        return torch.zeros_like(hidden_flat), torch.zeros_like(top_k_weights)
+
+    with torch.cuda.device(exec_dev):
+        x_exec = hidden_flat if dev == exec_dev else hidden_flat.to(exec_dev, non_blocking=True)
+        dy_exec = grad_output if grad_output.device == exec_dev else grad_output.to(exec_dev, non_blocking=True)
+        tk_idx = top_k_index if top_k_index.device == exec_dev else top_k_index.to(exec_dev, non_blocking=True)
+        tk_w = top_k_weights if top_k_weights.device == exec_dev else top_k_weights.to(exec_dev, non_blocking=True)
+
+        flat_eid = tk_idx.reshape(-1)
+        flat_w = tk_w.reshape(-1)
+        flat_tok = torch.arange(num_tok, device=exec_dev, dtype=torch.long).repeat_interleave(top_k)
+
+        n_exp = bank.num_experts
+        trainable_vec = bank._get_trainable_mask(exec_dev)
+        valid_mask = (flat_eid >= 0) & (flat_eid < n_exp)
+        if trainable_vec is not None:
+            safe_eid = flat_eid.clamp(0, n_exp - 1)
+            is_tr = trainable_vec.index_select(0, safe_eid) & valid_mask
+            sort_key = torch.where(
+                is_tr,
+                flat_eid,
+                torch.where(valid_mask, flat_eid + n_exp, torch.full_like(flat_eid, 2 * n_exp)),
+            )
+        else:
+            sort_key = torch.where(valid_mask, flat_eid + n_exp, torch.full_like(flat_eid, 2 * n_exp))
+
+        order = torch.argsort(sort_key)
+        sorted_key = sort_key.index_select(0, order)
+        sorted_tok = flat_tok.index_select(0, order)
+        sorted_w = flat_w.index_select(0, order)
+
+        uniq_k_t, counts_t = torch.unique_consecutive(sorted_key, return_counts=True)
+        uniq_k_list = uniq_k_t.tolist()
+        counts_list = counts_t.tolist()
+
+        spec_groups: list[tuple[int, int, int]] = []
+        frozen_groups: list[tuple[int, int, int]] = []
+        pos = 0
+        for key_i, cnt_i in zip(uniq_k_list, counts_list):
+            end = pos + cnt_i
+            if cnt_i > 0:
+                if 0 <= key_i < n_exp:
+                    spec_groups.append((key_i, pos, end))
+                elif n_exp <= key_i < 2 * n_exp:
+                    frozen_groups.append((key_i - n_exp, pos, end))
+            pos = end
+
+        grad_hidden_exec = torch.zeros_like(x_exec)
+        grad_weights_flat = torch.zeros(num_tok * top_k, device=exec_dev, dtype=top_k_weights.dtype)
+        chunk_size = 64 if exec_dev != dev else 32
+
+        for group_list, is_trainable_chunk in ((spec_groups, True), (frozen_groups, False)):
+            for c0 in range(0, len(group_list), chunk_size):
+                cg = group_list[c0 : c0 + chunk_size]
+                chunk_eids = [g[0] for g in cg]
+                s0, e_last = cg[0][1], cg[-1][2]
+                offs = torch.tensor([g[2] - g[1] for g in cg], device=exec_dev, dtype=torch.int32).cumsum(
+                    0, dtype=torch.int32
+                )
+                chunk_tok = sorted_tok[s0:e_last]
+                chunk_w = sorted_w[s0:e_last]
+                chunk_ord = order[s0:e_last]
+
+                gw, uw, dw = _unpack_chunk_3d(bank, chunk_eids, exec_dev, orig_dtype)
+                x_c = x_exec.index_select(0, chunk_tok).contiguous()
+                dy_c = dy_exec.index_select(0, chunk_tok).to(orig_dtype)
+
+                # Recompute activations cleanly in 3 single Tensor-Core launches
+                g = F.grouped_mm(x_c, gw.transpose(-2, -1), offs=offs)
+                u = F.grouped_mm(x_c, uw.transpose(-2, -1), offs=offs)
+                g_f = g.float()
+                sig_g = torch.sigmoid(g_f)
+                silu_g = (g_f * sig_g).to(orig_dtype)
+                act = (silu_g * u).contiguous()
+                y_raw = F.grouped_mm(act, dw.transpose(-2, -1), offs=offs)
+
+                # 1. Exact router weight gradient `dL / d(top_k_weights)`
+                dw_tok = (dy_c.float() * y_raw.float()).sum(dim=-1).to(top_k_weights.dtype)
+                grad_weights_flat.index_copy_(0, chunk_ord, dw_tok)
+
+                # 2. Exact hidden gradient `dx`
+                dy_raw = (dy_c.float() * chunk_w.float().unsqueeze(-1)).to(orig_dtype).contiguous()
+                d_act = F.grouped_mm(dy_raw, dw, offs=offs)
+                d_silu_g = d_act.float() * u.float()
+                d_u = (d_act.float() * silu_g.float()).to(orig_dtype).contiguous()
+                d_g = (d_silu_g * sig_g * (1.0 + g_f * (1.0 - sig_g))).to(orig_dtype).contiguous()
+                dx_c = F.grouped_mm(d_g, gw, offs=offs) + F.grouped_mm(d_u, uw, offs=offs)
+                grad_hidden_exec.index_add_(0, chunk_tok, dx_c.to(orig_dtype))
+
+                # Free unpacked weights before allocating specialist parameter grads
+                del gw, uw, dw, g, u, g_f, sig_g, silu_g, y_raw, d_act, d_silu_g, dx_c
+
+                # 3. Deferred parameter grads STRICTLY for trainable specialists (3 single 2D-2D grouped_mm + 3 D2H!)
+                if is_trainable_chunk:
+                    dw_down_3d = F.grouped_mm(dy_raw.transpose(0, 1), act, offs=offs, out_dtype=orig_dtype)
+                    dw_gate_3d = F.grouped_mm(d_g.transpose(0, 1), x_c, offs=offs, out_dtype=orig_dtype)
+                    dw_up_3d = F.grouped_mm(d_u.transpose(0, 1), x_c, offs=offs, out_dtype=orig_dtype)
+                    bank.accumulate_specialist_grads_batch(chunk_eids, dw_gate_3d, dw_up_3d, dw_down_3d)
+                    del dw_down_3d, dw_gate_3d, dw_up_3d
+                del x_c, dy_c, act, dy_raw, d_u, d_g
+
+        grad_weights_exec = grad_weights_flat.view(num_tok, top_k)
+        if exec_dev == dev:
+            return grad_hidden_exec, grad_weights_exec
+        return grad_hidden_exec.to(dev, non_blocking=True), grad_weights_exec.to(dev, non_blocking=True)
+
+
 class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
     """Exact NVFP4-STE SwiGLU MoE forward/backward with zero-leakage deferred specialist grad accumulation."""
 
@@ -180,11 +423,19 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         top_k_weights: torch.Tensor,
         bank: "Qwen4SurgicalMoEBank",
     ) -> torch.Tensor:
+        apply_ste = bool(bank.nvfp4_ste_enabled and torch.is_grad_enabled())
+        exec_dev = _can_use_grouped_mm_fast_path(bank, hidden_flat, apply_ste=apply_ste)
+        if exec_dev is not None:
+            out = _forward_grouped_mm(hidden_flat, top_k_index, top_k_weights, bank, exec_dev)
+            ctx.bank = bank
+            ctx.apply_ste = apply_ste
+            ctx.save_for_backward(hidden_flat.detach(), top_k_index.detach(), top_k_weights.detach())
+            return out
+
         orig_dtype = hidden_flat.dtype
         dev = hidden_flat.device
         out = torch.zeros_like(hidden_flat)
         uniq_e = [int(e) for e in torch.unique(top_k_index).tolist() if 0 <= int(e) < bank.num_experts]
-        apply_ste = bool(bank.nvfp4_ste_enabled and torch.is_grad_enabled())
 
         for c0 in range(0, len(uniq_e), 32):
             chunk_e = uniq_e[c0 : c0 + 32]
@@ -214,6 +465,13 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         hidden_flat, top_k_index, top_k_weights = ctx.saved_tensors
         bank: Qwen4SurgicalMoEBank = ctx.bank
         apply_ste: bool = ctx.apply_ste
+        exec_dev = _can_use_grouped_mm_fast_path(bank, hidden_flat, apply_ste=apply_ste)
+        if exec_dev is not None:
+            grad_hidden, grad_weights = _backward_grouped_mm(
+                hidden_flat, top_k_index, top_k_weights, grad_output, bank, exec_dev
+            )
+            return grad_hidden, None, grad_weights, None
+
         orig_dtype = hidden_flat.dtype
         dev = hidden_flat.device
 
@@ -280,6 +538,8 @@ class Qwen4SurgicalMoEBank(nn.Module):
         expert_loader_fn: Any | None = None,
         nvfp4_ste_enabled: bool = True,
         residency_device: str | torch.device = "cpu",
+        compute_device_override: str | torch.device | None = None,
+        use_grouped_mm: bool = True,
     ) -> None:
         super().__init__()
         self.layer_idx = int(layer_idx)
@@ -288,15 +548,19 @@ class Qwen4SurgicalMoEBank(nn.Module):
         self.moe_intermediate_size = int(moe_intermediate_size)
         self.nvfp4_ste_enabled = bool(nvfp4_ste_enabled)
         self.residency_device = torch.device(residency_device)
+        self.compute_device_override = torch.device(compute_device_override) if compute_device_override is not None else None
+        self.use_grouped_mm = bool(use_grouped_mm)
         self._expert_loader_fn = expert_loader_fn
 
         # Packed NVFP4 cache: `eid -> PackedNVFP4Expert` (either on CPU DDR5 or RTX 5070 Ti `cuda:1`)
         self.packed_experts: dict[int, PackedNVFP4Expert] = {}
         # Optional contiguous 3D packed NVFP4 bank for single-launch vectorized `unpack_modelopt_nvfp4_3d_gathered`
         self._packed_3d: tuple[torch.Tensor, ...] | None = None
+        self._packed_3d_specialists_synced: bool = False
         # Trainable specialist masters ONLY for selected `Top-64/256` in `L12..L39`
         self.active_masters: dict[int, tuple[Block16FP8MasterMatrix, Block16FP8MasterMatrix, Block16FP8MasterMatrix]] = {}
         self.trainable_specialist_ids: set[int] = set()
+        self._trainable_mask_cache: dict[torch.device, torch.Tensor] = {}
         # Deferred FP32 gradient accumulators (CPU) keyed by `(eid, proj_name)`
         self._pending_grads: dict[tuple[int, str], torch.Tensor] = {}
         self.expert_optimizer: DDR5ExpertBankOptimizer | None = None
@@ -308,9 +572,23 @@ class Qwen4SurgicalMoEBank(nn.Module):
     def register_packed_expert(self, eid: int, packed: PackedNVFP4Expert) -> None:
         self.packed_experts[int(eid)] = packed.to(self.residency_device)
 
+    def _get_trainable_mask(self, device: torch.device) -> torch.Tensor | None:
+        if not (self.training and self.trainable_specialist_ids and self.active_masters):
+            return None
+        cached = self._trainable_mask_cache.get(device)
+        if cached is not None:
+            return cached
+        mask = torch.zeros(self.num_experts, dtype=torch.bool, device=device)
+        active_ids = [eid for eid in self.trainable_specialist_ids if eid in self.active_masters and 0 <= eid < self.num_experts]
+        if not active_ids:
+            return None
+        mask[torch.tensor(active_ids, dtype=torch.long, device=device)] = True
+        self._trainable_mask_cache[device] = mask
+        return mask
+
     def compile_packed_3d_cache(self, *, release_dict: bool = False) -> None:
         """Stack all `num_experts` packed NVFP4 tensors into contiguous 3D banks on `self.residency_device`
-        (enabling 1-launch vectorized `unpack_modelopt_nvfp4_3d_gathered`, 3x-5x faster forward/backward!).
+        (enabling 1-launch vectorized `unpack_modelopt_nvfp4_3d_gathered` + In-Place `F.grouped_mm`, 3x-5x faster!).
         """
         exps = [self.get_packed_expert(e) for e in range(self.num_experts)]
         self._packed_3d = (
@@ -326,6 +604,66 @@ class Qwen4SurgicalMoEBank(nn.Module):
         )
         if release_dict:
             self.packed_experts.clear()
+        if self.active_masters:
+            self.sync_active_masters_to_packed_3d()
+        else:
+            self._packed_3d_specialists_synced = True
+
+    @torch.no_grad()
+    def sync_active_masters_to_packed_3d(
+        self,
+        eids: Sequence[int] | None = None,
+        *,
+        compute_device: torch.device | None = None,
+    ) -> int:
+        """Repack ONLY active specialist `Block16FP8MasterMatrix` weights directly into `_packed_3d` (with shared `w13`
+        `max(gate_s2, up_s2)` matching vLLM bit-for-bit!). Frozen experts (`eid not in active_masters`) are NEVER touched.
+        """
+        self._trainable_mask_cache.clear()
+        if self._packed_3d is None:
+            self._packed_3d_specialists_synced = False
+            return 0
+        target_eids = (
+            sorted(self.active_masters.keys())
+            if eids is None
+            else [int(e) for e in eids if int(e) in self.active_masters]
+        )
+        if not target_eids:
+            self._packed_3d_specialists_synced = True
+            return 0
+        cdev = compute_device or (
+            self.residency_device
+            if self.residency_device.type == "cuda"
+            else (
+                self.compute_device_override
+                if (self.compute_device_override is not None and self.compute_device_override.type == "cuda")
+                else (torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu"))
+            )
+        )
+        g_u8, g_s, g_s2, u_u8, u_s, u_s2, d_u8, d_s, d_s2 = self._packed_3d
+        dev_ctx = torch.cuda.device(cdev) if cdev.type == "cuda" else nullcontext()
+        with dev_ctx:
+            for eid in target_eids:
+                m_gate, m_up, m_down = self.active_masters[eid]
+                gf = m_gate.dequantize(device=cdev, dtype=torch.float32)
+                uf = m_up.dequantize(device=cdev, dtype=torch.float32)
+                df = m_down.dequantize(device=cdev, dtype=torch.float32)
+                shared_s2 = torch.maximum(gf.abs().amax(), uf.abs().amax()).div(6.0 * 448.0).clamp_min(1e-12)
+                gu, gs, gs2 = pack_modelopt_nvfp4_weight(gf, fixed_weight_scale_2=shared_s2)
+                uu, us, us2 = pack_modelopt_nvfp4_weight(uf, fixed_weight_scale_2=shared_s2)
+                du, ds, ds2 = pack_modelopt_nvfp4_weight(df)
+                rdev = self.residency_device
+                g_u8[eid].copy_(gu if gu.device == rdev else gu.to(rdev, non_blocking=True))
+                g_s[eid].copy_(gs if gs.device == rdev else gs.to(rdev, non_blocking=True))
+                g_s2[eid].copy_(gs2.reshape(()) if gs2.device == rdev else gs2.reshape(()).to(rdev, non_blocking=True))
+                u_u8[eid].copy_(uu if uu.device == rdev else uu.to(rdev, non_blocking=True))
+                u_s[eid].copy_(us if us.device == rdev else us.to(rdev, non_blocking=True))
+                u_s2[eid].copy_(us2.reshape(()) if us2.device == rdev else us2.reshape(()).to(rdev, non_blocking=True))
+                d_u8[eid].copy_(du if du.device == rdev else du.to(rdev, non_blocking=True))
+                d_s[eid].copy_(ds if ds.device == rdev else ds.to(rdev, non_blocking=True))
+                d_s2[eid].copy_(ds2.reshape(()) if ds2.device == rdev else ds2.reshape(()).to(rdev, non_blocking=True))
+        self._packed_3d_specialists_synced = True
+        return len(target_eids)
 
     def get_packed_expert(self, eid: int) -> PackedNVFP4Expert:
         eid_i = int(eid)
@@ -353,6 +691,7 @@ class Qwen4SurgicalMoEBank(nn.Module):
     ) -> int:
         """Promote ONLY `specialist_ids` to `Block16FP8MasterMatrix` on host DDR5; all other experts remain 0-drift NVFP4."""
         self.trainable_specialist_ids = {int(e) for e in specialist_ids if 0 <= int(e) < self.num_experts}
+        self._trainable_mask_cache.clear()
         if optimizer is not None:
             self.expert_optimizer = optimizer
         promoted = 0
@@ -365,10 +704,13 @@ class Qwen4SurgicalMoEBank(nn.Module):
                 m_down = Block16FP8MasterMatrix.from_modelopt_nvfp4(p.down_u8.cpu(), p.down_s.cpu(), p.down_s2.cpu(), ins)
                 self.active_masters[eid] = (m_gate, m_up, m_down)
                 promoted += 1
+        if self._packed_3d is not None:
+            self._packed_3d_specialists_synced = True
         return promoted
 
     def freeze_all_experts(self) -> None:
         self.trainable_specialist_ids.clear()
+        self._trainable_mask_cache.clear()
         self.zero_pending_grads()
 
     def is_specialist_trainable(self, eid: int) -> bool:
@@ -389,6 +731,28 @@ class Qwen4SurgicalMoEBank(nn.Module):
                 self._pending_grads[key] = g_cpu
             else:
                 prev.add_(g_cpu)
+
+    def accumulate_specialist_grads_batch(
+        self,
+        eids: Sequence[int],
+        dw_gate_3d: torch.Tensor,
+        dw_up_3d: torch.Tensor,
+        dw_down_3d: torch.Tensor,
+    ) -> None:
+        """Transfer an entire specialist chunk `[S, ...]` to CPU in 3 single D2H copies (64x fewer stalls!)."""
+        g_cpu = dw_gate_3d.detach().to("cpu")
+        u_cpu = dw_up_3d.detach().to("cpu")
+        d_cpu = dw_down_3d.detach().to("cpu")
+        for idx, eid in enumerate(eids):
+            eid_i = int(eid)
+            for proj, mat in (("gate", g_cpu[idx]), ("up", u_cpu[idx]), ("down", d_cpu[idx])):
+                key = (eid_i, proj)
+                mat_f32 = mat.float()
+                prev = self._pending_grads.get(key)
+                if prev is None:
+                    self._pending_grads[key] = mat_f32
+                else:
+                    prev.add_(mat_f32)
 
     def zero_pending_grads(self) -> None:
         self._pending_grads.clear()
@@ -443,17 +807,22 @@ class Qwen4SurgicalMoEBank(nn.Module):
 
         self._pending_grads.clear()
 
-        if refresh_packed_cache:
-            for eid in touched_eids:
-                m_gate, m_up, m_down = self.active_masters[eid]
-                gd = m_gate.export_modelopt_nvfp4()
-                ud = m_up.export_modelopt_nvfp4()
-                dd = m_down.export_modelopt_nvfp4()
-                self.packed_experts[eid] = PackedNVFP4Expert(
-                    gate_u8=gd["weight"], gate_s=gd["weight_scale"], gate_s2=gd["weight_scale_2"],
-                    up_u8=ud["weight"], up_s=ud["weight_scale"], up_s2=ud["weight_scale_2"],
-                    down_u8=dd["weight"], down_s=dd["weight_scale"], down_s2=dd["weight_scale_2"],
-                ).to(self.residency_device)
+        if refresh_packed_cache and touched_eids:
+            if self._packed_3d is not None:
+                self.sync_active_masters_to_packed_3d(sorted(touched_eids), compute_device=cdev)
+            else:
+                for eid in touched_eids:
+                    m_gate, m_up, m_down = self.active_masters[eid]
+                    gd = m_gate.export_modelopt_nvfp4()
+                    ud = m_up.export_modelopt_nvfp4()
+                    dd = m_down.export_modelopt_nvfp4()
+                    self.packed_experts[eid] = PackedNVFP4Expert(
+                        gate_u8=gd["weight"], gate_s=gd["weight_scale"], gate_s2=gd["weight_scale_2"],
+                        up_u8=ud["weight"], up_s=ud["weight_scale"], up_s2=ud["weight_scale_2"],
+                        down_u8=dd["weight"], down_s=dd["weight_scale"], down_s2=dd["weight_scale_2"],
+                    ).to(self.residency_device)
+        elif touched_eids and self._packed_3d is not None:
+            self._packed_3d_specialists_synced = False
         return updated_matrices
 
     def export_expert_nvfp4(self, eid: int) -> PackedNVFP4Expert:

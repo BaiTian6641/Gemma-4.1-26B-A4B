@@ -517,7 +517,7 @@ class LoadedQwen4SurgicalBundle:
                 lr=lr,
                 global_clip_scale=clip_scale,
                 grad_scale=grad_scale,
-                refresh_packed_cache=False,
+                refresh_packed_cache=True,
                 compute_device=step_dev,
             )
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
@@ -702,6 +702,7 @@ def load_surgical_qwen4_nvfp4(
     secondary_device: str | None = None,
     freeze_cfg: Qwen4SurgicalFreezeConfig | None = None,
     preload_core_experts_to_secondary: bool = False,
+    compile_cpu_packed_3d: bool = False,
 ) -> LoadedQwen4SurgicalBundle:
     """Load `local-inference-lab/Qwen4-35B-A3B-NVFP4` for exact surgical Split-Memory NVFP4-QAT training."""
     from safetensors import safe_open
@@ -839,10 +840,11 @@ def load_surgical_qwen4_nvfp4(
 
     moe_banks: list[Qwen4SurgicalMoEBank] = []
     for li, lyr in enumerate(lm.layers):
-        # Core loop layers L12..L35 can reside directly in RTX 5070 Ti 16GB HBM (`11.8 GB`)!
-        res_dev: torch.device | str = (
-            sec_dev if (sec_dev is not None and preload_core_experts_to_secondary and 12 <= li <= 35) else "cpu"
-        )
+        # ALL 28 trainable layers L12..L39 (`28 x 432 MiB = 11.81 GiB`) fit natively inside RTX 5070 Ti 16GB HBM
+        # leaving ~4.1 GiB free scratch for In-Place `F.grouped_mm`; frozen L0..L11 stay in DDR5 3D packed cache!
+        on_secondary = bool(sec_dev is not None and preload_core_experts_to_secondary and li >= fcfg.freeze_layers_below)
+        res_dev: torch.device | str = sec_dev if on_secondary else "cpu"
+        exec_override: torch.device | None = sec_dev if (sec_dev is not None and preload_core_experts_to_secondary) else None
         bank = Qwen4SurgicalMoEBank(
             layer_idx=li,
             num_experts=int(qcfg.text_config.num_experts),
@@ -851,8 +853,9 @@ def load_surgical_qwen4_nvfp4(
             expert_loader_fn=_load_one_packed_expert,
             nvfp4_ste_enabled=fcfg.nvfp4_ste_enabled,
             residency_device=res_dev,
+            compute_device_override=exec_override,
         )
-        if preload_core_experts_to_secondary and sec_dev is not None and 12 <= li <= 35:
+        if preload_core_experts_to_secondary or compile_cpu_packed_3d:
             bank.compile_packed_3d_cache(release_dict=True)
         lyr.mlp.experts = bank
         wrap_qwen4_router_with_pass_adapter(lyr.mlp, bank)

@@ -73,7 +73,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     draft_dev = torch.device(args.draft_device if torch.cuda.device_count() > 1 else args.target_device)
 
-    bundle = load_surgical_qwen4_nvfp4(args.model_dir, device=args.target_device)
+    bundle = load_surgical_qwen4_nvfp4(args.model_dir, device=args.target_device, compile_cpu_packed_3d=True)
     ctrl = bundle.attach_loop64_controller(Qwen4Loop64Config(), enable=True)
     if args.surgical_ckpt is not None and args.surgical_ckpt.exists():
         _load_surgical_delta_into_bundle(bundle, args.surgical_ckpt)
