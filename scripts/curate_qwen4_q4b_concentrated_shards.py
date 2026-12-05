@@ -27,7 +27,7 @@ from gemma41.qwen4_engine.qwen4_hfe_pcb_overthink_rsi import (
     HFE_TRICK_EVAL_SUITE,
     generate_disjoint_q4b_concentrated_corpus,
 )
-from gemma41.rolling_shuffle import scatter_records_to_stratified_shards
+from gemma41.rolling_shuffle import audit_shard_domain_drift, scatter_records_to_stratified_shards
 
 
 def main() -> None:
@@ -109,11 +109,18 @@ def main() -> None:
         clean_records.append(rec)
 
     rng.shuffle(clean_records)
+    # Assign deterministic unique sample_id for cryptographic MoE-safe scatter bucketing
+    unique_records: list[dict[str, Any]] = []
+    for idx, rec in enumerate(clean_records):
+        r2 = dict(rec)
+        r2["sample_id"] = f"q4b_{idx:06d}_{str(r2.get('domain', 'gen'))[:20]}"
+        unique_records.append(r2)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for old in args.out_dir.glob("shard_*.jsonl"):
         old.unlink()
 
-    buckets, drift_pct = scatter_records_to_stratified_shards(clean_records, num_shards=args.num_shards, seed=args.seed)
+    buckets = scatter_records_to_stratified_shards(unique_records, num_shards=args.num_shards, seed=args.seed)
+    drift_pct = float(audit_shard_domain_drift(buckets)["max_abs_drift_pct"])
     for si, rows in enumerate(buckets):
         out_p = args.out_dir / f"shard_{si:03d}.jsonl"
         with out_p.open("w", encoding="utf-8") as f:
