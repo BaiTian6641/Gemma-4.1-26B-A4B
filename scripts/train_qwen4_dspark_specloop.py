@@ -115,7 +115,8 @@ def main() -> None:
         with torch.no_grad():
             h_target_all, tel = bundle.forward_hidden(ids, use_loop64=True)
             taps = tel["taps"]
-            tap_list = [taps[k].float().view(1, -1, 4, 2048).mean(dim=2) for k in ("L11", "L23_p1", "L35_p1", "L35_p2_delta", "L39")]
+            tap_list = [taps[k].float().view(1, -1, 4, 2048).mean(dim=2) for k in ("L11", "L23_p1", "L35_p1", "L35_p2_delta")]
+            tap_list.append(h_target_all.float())  # Exact post-mixer final hidden state for lossless slot-0 alignment!
             fused_all = torch.cat(tap_list, dim=-1).to(draft_dev)  # [1, T, 5*2048]
             emb_all = bundle.lm.embed_tokens(ids).float().to(draft_dev)  # [1, T, 2048]
             h_tgt_dev = h_target_all.float().to(draft_dev)  # [1, T, 2048]
@@ -143,11 +144,10 @@ def main() -> None:
             with torch.no_grad():
                 tgt_logits_32k = F.linear(tgt_h_k, hot_lm_w)
                 tgt_probs_32k = F.softmax(tgt_logits_32k / 1.5, dim=-1)
-                tgt_h_norm = F.rms_norm(tgt_h_k, (tgt_h_k.shape[-1],))
 
             logits_32k, surv_p, h_pred = drafter.dspark_markov_step(u_slots[:, k, :], prev_emb, hot_lm_w, return_hidden=True)
             decay = 0.80 ** k
-            loss_feat = loss_feat + decay * F.smooth_l1_loss(h_pred, tgt_h_norm)
+            loss_feat = loss_feat + decay * F.smooth_l1_loss(h_pred, tgt_h_k)
             loss_kl = loss_kl + decay * F.kl_div(F.log_softmax(logits_32k / 1.5, dim=-1), tgt_probs_32k, reduction="batchmean") * (1.5 ** 2)
             if bool(hot_mask.any()):
                 loss_ce = loss_ce + decay * F.cross_entropy(logits_32k[hot_mask], tgt_hot[hot_mask])

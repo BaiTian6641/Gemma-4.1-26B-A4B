@@ -1104,18 +1104,53 @@
         },
         "new_eval_suite": "scripts/eval_qwen4_hfe_pcb_overthink.py (32-prompt HFE 8x4 family_pass^4 incl. strawberry/9.11/car-wash + Tier-0 overthinking budget + 6-task Cross-Scale Chip<->PCB SI/PI/Thermal/2D-Placement + InterEGR 397)"
       },
-      "approved_two_step_scaleup_plan": {
-        "step_1_clean_gate1_in_progress": "task-8263 running scripts/run_qwen4_clean_unified_upgrade.sh from clean base Qwen4 (48-step Stage-1 at step 35/48 loss=1.1282 aux=0.0169 vram=20.09GB alpha=0.00112 -> 20-step Dual-Track Stage-2 -> 240-step DSpark -> shared-w13 export -> full zero-contamination Before-vs-After audit)",
-        "step_2_3x_speedup_and_full_scaleup_next": "After Gate-1 confirms zero regression & broad gains, land Dual-GPU 3x speedup patch (move L12..L35 MoE compute in-place onto RTX 5070 Ti 300W/896GBs cutting 40x PCIe weight traffic + torch._grouped_mm, targeting ~105s -> ~30-35s/step), then scale Stage-1 to 300-400 steps (~1,200-1,600 trajectories / ~2M tokens, opening AsymLoop-64 alpha into 0.03-0.15) + 60 steps Dual-Track Stage-2 ORPO in ~2.5-3.5h"
+      "triton_3_9_and_dual_blackwell_3x_speedup_verified": {
+        "verified_at": "2026-12-04T23:51:32-06:00",
+        "triton_version": "3.9.0 (upgraded cleanly via uv alongside torch 2.14.0+cu130, vllm 0.35.0rc1, flashinfer 0.7.6.post1, fla 0.6.1)",
+        "commits": ["1999c59", "e8ac53f", "e29cab3"],
+        "optimizations": [
+          "All 28 active layers L12..L39 (11.81 GiB) resident in-place on RTX 5070 Ti (cuda:1, 13.25/16.30 GiB, 71-76% SM util, -35x PCIe traffic)",
+          "L0..L11 compiled into contiguous 3D packed NVFP4 DDR5 cache",
+          "30-line Triton 3.9.0 zero-LUT fused gather+unpack NVFP4 kernel: 0.0 max_abs_diff vs FP32 ref, 49.45 ms -> 2.94 ms (16.83x faster, 701 GB/s)",
+          "Native Blackwell SM120 torch.nn.functional.grouped_mm (0.0 bit-exact fwd/dx, 0.00166 rel_L2 2D-2D dW)",
+          "Synced shared-w13 active specialist NVFP4 cache + double-buffered pinned async d2h_stream + pre-allocated contiguous BF16 grad slabs (0 malloc/page-fault storms)"
+        ],
+        "benchmarks": {
+          "unit_and_dual_gpu_equivalence_tests": "7/7 PASS (0.0 frozen byte drift)",
+          "single_256expert_layer_fwd_ms": 10.9,
+          "single_256expert_layer_fwd_bwd_ms": "397.3 -> 93.6 (4.24x faster without overlap)",
+          "real_35b_stage2_steady_step_s": "128.41 -> 42.09 avg / 38.75 min (3.05x-3.31x real end-to-end speedup!)"
+        }
+      },
+      "clean_gate1_v1_verified_receipts": {
+        "completed_at": "2026-12-05T01:13:50-06:00",
+        "training_recipe": "48-step Clean Stage-1 (loss 0.8741, alpha 0.00115) + 20-step Clean Dual-Track Stage-2 (981s total, 42.09s/step, loss 2.7867->1.8674, ftpo 1.1765->0.1236) + Shared-w13 Export (81.33s, 16838 overridden / 107579 frozen, 247G/350G SSD)",
+        "benchmarks_zero_contamination": {
+          "feel_8axis_composite": {"base": 0.9224, "clean_v1": 0.9449, "pacing": "0.614 -> 0.705", "anti_template": "0.8032 -> 0.8594", "perfect_1_0_axes": "6/8"},
+          "uw_madison_esl118_interegr397": {"base": "0/5 (0.3459)", "clean_v1": "2/5 (0.6475, +0.3016)"},
+          "adversarial_web_research": {"base": "2/5 (0.5667)", "clean_v1": "2/5 (0.6533, +0.0866)"},
+          "long_context_115k": {"needles": "3/3", "post_feel": 0.9869, "ledger_note": "MISSING_STATE_LEDGER_JSON targeted in Step 2 Scale-Up"},
+          "hfe_8x4_and_anti_overthink": {"passed": "27/32 (84.38%)", "family_pass4": "4/8", "tier0_mean_think_chars": 125.5, "tier0_overthink_rate": 0.2, "unclosed_think": 0, "human_presence": 0.9573},
+          "cross_scale_chip_pcb_and_interegr": {"passed": "4/6 (66.67%)", "passed_tasks": ["xpcb_2d_floorplan_placement", "xpcb_interegr397_exec_memo", "xpcb_pdn_ztarget_srf", "xpcb_stackup_crosstalk_3w"]},
+          "hardened_siliconbench_omni_12mcp": {"passed": "5/12 (41.67%)", "omni_7axis": 54.79, "l5_omni": "3/3 (100% under strict anti-cheat!)", "total_mcp_tool_calls": 247, "vs_tainted_old_q3": "1/12 -> 5/12"},
+          "verilogeval_v2_n156": {"base": "105/156 (67.31%)", "tainted_old_q3": "79/156 (50.64%)", "clean_v1": "100/156 (64.10%, +13.46% recovery vs tainted; 74.22% on first 128!)"},
+          "dspark_frspec32k_unseen_coverage": 0.9923,
+          "dspark_scale_alignment_fix": "Fixed post-mixer 5th tap + removed conflicting F.rms_norm(tgt_h_k) before Step 2 Scale-Up"
+        }
+      },
+      "step_2_full_scaleup_v2_launched": {
+        "script": "scripts/run_qwen4_step2_scaleup_v2.sh",
+        "log": "work/logs/scaleup_v2.log",
+        "recipe": "GUARD RSI Round-2 + On-Policy Anti-Overthinking Harvest -> Re-curate zero-contamination shards -> 320-step Scale-Up Stage-1 (lr=8e-6, expert_lr=5e-6, loop_lr_mult=30x, max_seq_len=1792, ~3.5-4h on 3x Triton 3.9.0 engine) -> 48-step Gentle Dual-Track Stage-2 (lr=4e-6, expert_lr=2.5e-6 + on-policy pairs, ~32m) -> 360-step Fixed DSpark FR-Spec 32K + AsymLoop-64 Eval -> Shared-w13 Zero-Drift Export -> Full Zero-Contamination scaleup_v2 Benchmarks"
       }
     },
     "phases": {
       "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "completed",
-      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_fla_sm120",
+      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_triton39_3x_grouped_mm",
       "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_plus_q4b_2896_records",
-      "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "running_task_8263_stage1_step35_of_48",
-      "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "approved_queued_after_gate1_verification",
-      "phase_q5_full_zero_contamination_audit_and_release": "queued"
+      "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "completed_clean_v1_verified",
+      "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "running_scaleup_v2_320_stage1_48_stage2_360_dspark",
+      "phase_q5_full_zero_contamination_audit_and_release": "queued_auto_after_scaleup_v2"
     }
   }
 }

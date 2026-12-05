@@ -167,9 +167,10 @@ def _eval_dspark_heldout(
                 continue
             used_docs += 1
             ids = pair[0].unsqueeze(0).to(bundle.device)
-            _, tel = bundle.forward_hidden(ids, use_loop64=True)
+            h_target_all, tel = bundle.forward_hidden(ids, use_loop64=True)
             taps = tel["taps"]
-            tap_list = [taps[k].float().view(1, -1, 4, 2048).mean(dim=2) for k in ("L11", "L23_p1", "L35_p1", "L35_p2_delta", "L39")]
+            tap_list = [taps[k].float().view(1, -1, 4, 2048).mean(dim=2) for k in ("L11", "L23_p1", "L35_p1", "L35_p2_delta")]
+            tap_list.append(h_target_all.float())
             fused_all = torch.cat(tap_list, dim=-1).to(draft_dev)
             emb_all = bundle.lm.embed_tokens(ids).float().to(draft_dev)
             seq_len = ids.shape[1]
