@@ -368,11 +368,11 @@ def test_gate8_checkpoint_vs_eager_bit_exact_grad_parity_sfa_thalamic_cls() -> N
             cur_ad = None if pass_idx == 1 else ad
             cur_z = None if pass_idx == 1 else z_thal
 
-            def _inner_z(h_arg: torch.Tensor, z_arg: torch.Tensor) -> torch.Tensor:
-                bank.active_pass_router_adapter = cur_ad
+            def _inner_z(h_arg: torch.Tensor, z_arg: torch.Tensor, _ad=cur_ad, _snap=fired_snap) -> torch.Tensor:
+                bank.active_pass_router_adapter = _ad
                 bank.active_thalamic_state = z_arg
                 bank.active_thalamic_bus = t_bus
-                bank.active_fired_snapshot = fired_snap
+                bank.active_fired_snapshot = _snap
                 try:
                     return layer(h_arg.reshape(-1, d)).reshape(1, seq, d)
                 finally:
@@ -381,11 +381,11 @@ def test_gate8_checkpoint_vs_eager_bit_exact_grad_parity_sfa_thalamic_cls() -> N
                     bank.active_thalamic_bus = None
                     bank.active_fired_snapshot = None
 
-            def _inner_p(h_arg: torch.Tensor) -> torch.Tensor:
-                bank.active_pass_router_adapter = cur_ad
+            def _inner_p(h_arg: torch.Tensor, _ad=cur_ad, _snap=fired_snap) -> torch.Tensor:
+                bank.active_pass_router_adapter = _ad
                 bank.active_thalamic_state = None
                 bank.active_thalamic_bus = None
-                bank.active_fired_snapshot = fired_snap
+                bank.active_fired_snapshot = _snap
                 try:
                     return layer(h_arg.reshape(-1, d)).reshape(1, seq, d)
                 finally:
