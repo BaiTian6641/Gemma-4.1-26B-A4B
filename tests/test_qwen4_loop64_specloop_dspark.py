@@ -153,3 +153,71 @@ def test_pass_router_adapter_and_dspark_drafter() -> None:
     assert surv.shape == (2,)
     b_eff = drafter.dynamic_truncate_block_len(torch.tensor([0.9, 0.8, 0.7, 0.2, 0.1]), threshold=0.45)
     assert b_eff == 3
+
+
+def test_chunked_voice_v3_loss_matches_full_vocab_exact() -> None:
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from gemma41.qwen4_engine.qwen4_voice_v3 import (
+        compute_qwen4_voice_v3_chunked_loss,
+        compute_qwen4_voice_v3_composite_loss,
+    )
+
+    torch.manual_seed(7)
+    vocab, hidden, seq_c, seq_r = 128, 32, 24, 20
+    lm_head = nn.Linear(hidden, vocab, bias=False)
+    ch_h1 = torch.randn(1, seq_c, hidden, requires_grad=True)
+    rj_h1 = torch.randn(1, seq_r, hidden, requires_grad=True)
+    ch_h2 = ch_h1.detach().clone().requires_grad_(True)
+    rj_h2 = rj_h1.detach().clone().requires_grad_(True)
+
+    # Embed a repeated 4-gram inside <think>(100).. </think>(101) to trigger SLAP too
+    ch_ids = torch.tensor([[1, 2, 3, 100, 11, 12, 13, 14, 15, 16, 17, 18, 11, 12, 13, 14, 15, 16, 17, 18, 101, 20, 21, 22]])
+    ch_lbl = ch_ids.clone()
+    ch_lbl[:, :3] = -100
+    rj_ids = torch.randint(0, vocab, (1, seq_r))
+    rj_lbl = rj_ids.clone()
+    rj_lbl[:, :3] = -100
+    slop_pos = [(0, 2, 77)]
+
+    def _chunked_ce(h: torch.Tensor, y: torch.Tensor, *, chunk_tokens: int = 8) -> torch.Tensor:
+        sh = h[:, :-1, :].reshape(-1, h.shape[-1])
+        sy = y[:, 1:].reshape(-1)
+        valid = (sy != -100).sum().clamp_min(1).float()
+        acc = h.new_zeros((), dtype=torch.float32)
+        for s in range(0, sh.shape[0], chunk_tokens):
+            yc = sy[s : s + chunk_tokens]
+            if not bool((yc != -100).any()):
+                continue
+            acc = acc + F.cross_entropy(lm_head(sh[s : s + chunk_tokens]).float(), yc, ignore_index=-100, reduction="sum")
+        return acc / valid
+
+    full_loss, m_full = compute_qwen4_voice_v3_composite_loss(
+        chosen_logits=lm_head(ch_h1),
+        chosen_ids=ch_ids,
+        chosen_labels=ch_lbl,
+        rejected_logits=lm_head(rj_h1),
+        rejected_labels=rj_lbl,
+        slop_branch_positions=slop_pos,
+        think_start_id=100,
+        think_end_id=101,
+    )
+    chunk_loss, m_chunk = compute_qwen4_voice_v3_chunked_loss(
+        lm_head=lm_head,
+        chunked_ce_fn=_chunked_ce,
+        chosen_hidden=ch_h2,
+        chosen_ids=ch_ids,
+        chosen_labels=ch_lbl,
+        rejected_hidden=rj_h2,
+        rejected_labels=rj_lbl,
+        slop_branch_positions=slop_pos,
+        think_start_id=100,
+        think_end_id=101,
+        chunk_tokens=7,
+    )
+    assert abs(float(full_loss.item()) - float(chunk_loss.item())) < 1e-5, (m_full, m_chunk)
+    assert m_full["slap_loop_hits"] == m_chunk["slap_loop_hits"] >= 1.0
+    full_loss.backward()
+    chunk_loss.backward()
+    assert torch.allclose(ch_h1.grad, ch_h2.grad, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(rj_h1.grad, rj_h2.grad, atol=1e-5, rtol=1e-4)

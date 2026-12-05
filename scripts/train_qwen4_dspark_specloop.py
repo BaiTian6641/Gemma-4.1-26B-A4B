@@ -111,7 +111,7 @@ def main() -> None:
             continue
         ids = pair[0].unsqueeze(0).to(args.target_device)
         with torch.no_grad():
-            _, tel = bundle.forward_logits(ids, use_loop64=True)
+            _, tel = bundle.forward_hidden(ids, use_loop64=True)
             taps = tel["taps"]
             # Mix 4-stream taps -> 2048-dim per tap cleanly via mean over 4 streams
             tap_list = [taps[k].float().view(1, -1, 4, 2048).mean(dim=2) for k in ("L11", "L23_p1", "L35_p1", "L35_p2_delta", "L39")]

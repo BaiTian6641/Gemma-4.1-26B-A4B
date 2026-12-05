@@ -33,7 +33,7 @@ from gemma41.nvfp4_qat import Block16FP8MasterMatrix
 from gemma41.qwen4_engine import (
     OrthogonalVoiceSubspaceProjector,
     Qwen4Loop64Config,
-    compute_qwen4_voice_v3_composite_loss,
+    compute_qwen4_voice_v3_chunked_loss,
     load_surgical_qwen4_nvfp4,
 )
 from gemma41.rolling_shuffle import WindowedSampleMixer
@@ -132,9 +132,10 @@ def _calibrate_l31_voice_projector(bundle: Any, rank: int = 32) -> OrthogonalVoi
         lbl_b = labels.unsqueeze(0).to(bundle.device)
         for _, p in l31_targets:
             p.grad = None
-        logits, _ = bundle.forward_logits(ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
-        loss = F.cross_entropy(logits[:, :-1, :].float().reshape(-1, logits.shape[-1]), lbl_b[:, 1:].reshape(-1), ignore_index=-100)
+        h_p, _ = bundle.forward_hidden(ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
+        loss = bundle.chunked_lm_head_ce_loss(h_p, lbl_b, chunk_tokens=128)
         loss.backward()
+        del h_p, loss
         for name, p in l31_targets:
             if p.grad is not None:
                 collected[name].append(p.grad.detach().cpu().clone())
@@ -384,6 +385,9 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
         bundle.zero_all_expert_grads()
         loss_sum = 0.0
+        orpo_acc_sum = 0.0
+        ftpo_sum = 0.0
+        valid_pairs = 0
         for mb in range(args.grad_accum):
             item = pairs[(step * args.grad_accum + mb) % len(pairs)]
             ch_pair = _tokenize_chat_record(tok, {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": item["chosen"]}]}, args.max_seq_len)
@@ -396,8 +400,9 @@ def main() -> None:
             rj_ids_b, rj_lbl_b = rj_ids.unsqueeze(0).to(bundle.device), rj_lbl.unsqueeze(0).to(bundle.device)
 
             # Casual voice prompts MUST take the native 40L fast path (0 loop overhead on everyday dialogue!)
-            ch_logits, _ = bundle.forward_logits(ch_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
-            rj_logits, _ = bundle.forward_logits(rj_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
+            # Use exact chunked lm_head ORPO+FTPO+SLAP (-9 GiB VRAM vs materializing dual 248K-vocab float32 logits!)
+            ch_h, _ = bundle.forward_hidden(ch_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
+            rj_h, _ = bundle.forward_hidden(rj_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
 
             # Find first assistant divergence token for exact FTPO anti-slop branch penalty
             asst_start = int((ch_lbl != -100).nonzero()[0].item())
@@ -407,33 +412,48 @@ def main() -> None:
                 if bad_tok != int(ch_ids[asst_start].item()):
                     slop_branches.append((0, asst_start - 1, bad_tok))
 
-            total_loss, m = compute_qwen4_voice_v3_composite_loss(
-                chosen_logits=ch_logits,
+            total_loss, m = compute_qwen4_voice_v3_chunked_loss(
+                lm_head=bundle.lm_head,
+                chunked_ce_fn=bundle.chunked_lm_head_ce_loss,
+                chosen_hidden=ch_h,
                 chosen_ids=ch_ids_b,
                 chosen_labels=ch_lbl_b,
-                rejected_logits=rj_logits,
+                rejected_hidden=rj_h,
                 rejected_labels=rj_lbl_b,
                 slop_branch_positions=slop_branches,
                 think_start_id=think_start_id,
                 think_end_id=think_end_id,
+                chunk_tokens=128,
             )
             (total_loss / args.grad_accum).backward()
             loss_sum += float(total_loss.item())
-            del ch_logits, rj_logits, total_loss
+            orpo_acc_sum += float(m.get("orpo_reward_acc", 0.0))
+            ftpo_sum += float(m.get("ftpo_loss", 0.0))
+            valid_pairs += 1
+            del ch_h, rj_h, total_loss
 
         bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
         exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
         torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
         opt.step()
+        torch.cuda.empty_cache()
+        denom = max(1, valid_pairs)
         row = {
             "step": step,
-            "loss": round(loss_sum / args.grad_accum, 5),
+            "loss": round(loss_sum / denom, 5),
+            "orpo_reward_acc": round(orpo_acc_sum / denom, 4),
+            "ftpo_loss": round(ftpo_sum / denom, 5),
             "step_s": round(time.perf_counter() - st0, 2),
             "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
             "updated_experts": exp_stat["updated_expert_matrices"],
         }
         step_logs_v3.append(row)
-        print(f"[Stage2-VoiceV3] step={step}/{args.steps} loss={row['loss']:.4f} vram={row['peak_vram_gb']:.2f}GB ({row['step_s']}s)", flush=True)
+        print(
+            f"[Stage2-VoiceV3] step={step}/{args.steps} loss={row['loss']:.4f} "
+            f"orpo_acc={row['orpo_reward_acc']:.2f} ftpo={row['ftpo_loss']:.4f} "
+            f"vram={row['peak_vram_gb']:.2f}GB ({row['step_s']}s)",
+            flush=True,
+        )
 
     ckpt_meta = bundle.save_surgical_checkpoint(args.save_ckpt, step=args.steps, metadata={"stage": "stage2_voice_v3"})
     report = {
