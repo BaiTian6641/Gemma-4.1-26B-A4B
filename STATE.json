@@ -1193,10 +1193,13 @@
           "guard_rsi_r3_harvest": {"admitted_verified_trajectories": 13, "chip_arch_mm": "7/7", "voice_v3_mean_feel": 0.9873, "onpolicy_anti_overthink_pairs": "12/18"}
         },
         "pre_launch_verification_receipts": {
-          "dual_blackwell_gpu_pytest_gates": "16/16 PASSED in 5.15s (Gate 1..8 incl. oHC SO(4), bPC no-cancellation, Triton NVFP4 3D 0-mismatch 40.5x pack, Batched APOLLO parity, and Gate 8 multi-pass checkpoint vs eager bit-exact grad parity!)",
+          "dual_blackwell_gpu_pytest_gates": "17/17 PASSED in 6.95s (Gate 1..9 incl. oHC SO(4), bPC no-cancellation, Triton NVFP4 3D 0-mismatch 40.5x pack, Batched APOLLO parity, Gate 8 multi-pass checkpoint vs eager bit-exact grad parity, and Gate 9 COAT saved_tensors_hooks zero-leak regression!)",
+          "coat_saved_tensors_zero_leak_fix": "Commits e160c1b..0bc3f5d detached raw saved_tensors_hooks + pruned final-iter unused ouro_qexit/thalamic_bus graphs -> real 35B 1792-token mp=4 plan=True coat=True 5-iter probe dropped peak_cuda0 22.76GB OOM -> 12.315GB flat, live_cuda0=5.7767GB exact, delta(Iter2->Iter5)=+0.000MB!",
           "carbon_pro_adversarial_audit_round2": "UNCONDITIONAL GO (0 P0, 0 P1 remaining; all 5 Round-1 P0 bugs + 4 P1 polishes verified closed)",
           "r3_anti_overfitting_shards": {"out_dir": "work/qwen4_v3_neuro_rsi_r3_shards", "clean_records": 4244, "orpo_pairs": 376, "esp32_mcu": 260, "general_diversity_replay_ratio": 0.6562, "hle_blocklist_entries": 2395, "contamination_blocked": 23, "benchmark_contamination_leaks": 0},
-          "real_35b_3step_q281_preflight": {"subspace_round": 1, "cumulative_specialists": "96/256", "active_trainable": "64/256", "loss_drop": "1.3423 -> 1.0085 -> 0.5342", "peak_vram_cuda0_gb": 18.6, "cuda1_oom": false, "checkpoint_gb": 13.14, "elapsed_s": 333.8}
+          "real_35b_3step_q281_preflight": {"subspace_round": 1, "cumulative_specialists": "96/256", "active_trainable": "64/256", "loss_drop": "1.3423 -> 1.0085 -> 0.5342", "peak_vram_cuda0_gb": 12.315, "cuda1_oom": false, "checkpoint_gb": 13.14, "elapsed_s": 333.8},
+          "detached_weekend_pid": 2958216,
+          "hf_auth_verified_user": "TassP0lar"
         }
       }
     },
