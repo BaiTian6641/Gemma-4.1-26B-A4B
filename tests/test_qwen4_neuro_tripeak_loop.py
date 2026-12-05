@@ -551,3 +551,70 @@ def test_gate7_gpu_triton_pack_nvfp4_3d_bit_exact_and_batched_apollo_parity() ->
             rel = float((wb - ws).norm().item() / (ws.norm().item() + 1e-8))
             # Block16FP8MasterMatrix uses unbiased stochastic rounding (FP8 E4M3 1-LSB ~ 0.3-0.5% RMS)
             assert rel < 1e-2, f"Batched vs scalar APOLLO mismatch: rel={rel}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for COAT zero-leak regression test")
+def test_gate9_coat_saved_tensors_zero_leak_under_unconsumed_branches() -> None:
+    """Ensure CoatQwen4Controller never forms C++<->Python ref cycles on unconsumed autograd branches."""
+    import gc
+    from gemma41.qwen4_engine.qwen4_quant import CoatQwen4Controller
+
+    dev = torch.device("cuda:0")
+    coat = CoatQwen4Controller()
+    lin = nn.Linear(512, 512, bias=False, device=dev, dtype=torch.float32)
+    ctrl = Qwen4MiddleLoop64Controller(
+        Qwen4Loop64Config(
+            hidden_size=32,
+            hc_count=4,
+            num_physical_layers=40,
+            loop_start=12,
+            loop_end=35,
+            pass2_active_layers=(12, 15, 20, 23, 27, 32, 35),
+            math_physics_subloop=(32, 35),
+            mp_formulation_subloop=(12, 15),
+            planning_subloop=(20, 27),
+            num_experts=16,
+            router_adapter_rank=8,
+            spec_rank=16,
+            bac_rank=8,
+            thalamic_dim=16,
+            vertical_num_heads=4,
+            vertical_attn_rank=8,
+        )
+    ).to(dev)
+    layers = nn.ModuleList([_TinyBlock(128).to(dev) for _ in range(40)])
+
+    def _call(li: int, lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
+        return lyr(h_in)
+
+    # Warmup 1 iteration to settle CUDA allocator caches
+    for step_i in range(5):
+        x = torch.randn(1, 64, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+        z = torch.randn(1, 64, 512, device=dev, dtype=torch.float32, requires_grad=True)
+        with coat.activation_context(enabled=True):
+            # Intentionally create an unconsumed FP32 autograd branch (previously leaked via ("raw", t) cycle!)
+            _orphan = torch.sigmoid(lin(F.silu(lin(z))))
+            h_out, tel = ctrl.forward_layers(
+                layers,
+                x,
+                _call,
+                enable_mp_subloop=True,
+                enable_mp_formulation=True,
+                enable_plan_peak=True,
+                mp_micro_iters=4,
+                force_mp_mask=torch.ones((1, 64), dtype=torch.bool, device=dev),
+                force_plan_mask=torch.ones((1, 64), dtype=torch.bool, device=dev),
+            )
+            loss = h_out.float().pow(2).mean()
+        loss.backward()
+        del x, z, _orphan, h_out, tel, loss
+        for p in list(ctrl.parameters()) + list(layers.parameters()) + list(lin.parameters()):
+            p.grad = None
+        gc.collect()
+        if step_i == 1:
+            base_alloc = torch.cuda.memory_allocated(dev)
+        elif step_i == 4:
+            final_alloc = torch.cuda.memory_allocated(dev)
+            assert final_alloc - base_alloc == 0, (
+                f"COAT leaked {(final_alloc - base_alloc) / 1e6:.3f} MB across 3 iterations!"
+            )

@@ -370,7 +370,7 @@ class CoatGemmaController:
                 or t.numel() < min_numel
                 or t.data_ptr() in protected
             ):
-                return t
+                return t.detach() if isinstance(t, torch.Tensor) else t
             q, s, shape, dtype, numel = quantize_activation_per_group_fp8(
                 t, group_size=group_size, telemetry=telemetry
             )

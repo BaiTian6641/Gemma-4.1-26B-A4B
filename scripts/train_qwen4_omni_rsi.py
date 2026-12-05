@@ -453,6 +453,10 @@ def main() -> None:
                             ouro_ce_terms.append((q_sub * ce_mat).sum(dim=-1).mean() - 0.05 * ent_sub)
                         if ouro_ce_terms:
                             aux_loss = aux_loss + 0.02 * (sum(ouro_ce_terms) / len(ouro_ce_terms))
+                            if (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
+                                aux_loss = aux_loss + 0.005 * tel["aux_losses"]["ouro_halt_loss"].to(
+                                    device=ce_loss.device, dtype=torch.float32
+                                )
                         elif (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
                             aux_loss = aux_loss + 0.02 * tel["aux_losses"]["ouro_halt_loss"].to(device=ce_loss.device, dtype=torch.float32)
                     elif (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
@@ -484,6 +488,7 @@ def main() -> None:
                 "spec_aux_loss": round(spec_aux_sum / max(1, valid_mbs), 5),
                 "step_s": round(time.perf_counter() - st0, 2),
                 "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
+                "live_vram_gb": round(torch.cuda.memory_allocated(bundle.device) / 1e9, 2),
                 "updated_experts": exp_stat["updated_expert_matrices"],
                 "voice_conflict_removed": proj_stat["mean_removed_voice_conflict_ratio"],
                 "alpha_p2_abs_mean": round(float(ctrl.bridge_pass2.alpha_gate.detach().abs().mean().item()), 6),
@@ -496,7 +501,7 @@ def main() -> None:
             if step == 1 or step % 5 == 0 or step == args.steps:
                 print(
                     f"[Stage1-Asym64] step={step}/{args.steps} loss={row['loss']:.4f} aux={row['spec_aux_loss']:.4f} "
-                    f"vram={row['peak_vram_gb']:.2f}GB exp={row['updated_experts']} "
+                    f"vram={row['peak_vram_gb']:.2f}GB live={row['live_vram_gb']:.2f}GB exp={row['updated_experts']} "
                     f"alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}) "
                     f"inh={row['asym_inhibit_beta_mean']:.3f} ({row['step_s']}s)",
                     flush=True,

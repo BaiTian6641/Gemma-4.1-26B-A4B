@@ -973,8 +973,14 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             if sub_idx is not None:
                 h_sub_snaps.append(h.index_select(1, sub_idx).detach())
 
-            # Update persistent thalamic state once per micro-iteration
-            if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+            # Update persistent thalamic state ONLY when a subsequent layer/iteration will read it
+            # (Peak-3 `pass_idx==3` final iteration feeds Coda `L36..L39` which runs with `thal_state=None`).
+            is_last = it_idx == (n_iters - 1)
+            if (
+                self.thalamic_bus is not None
+                and self.current_thalamic_state is not None
+                and not (is_last and pass_idx == 3)
+            ):
                 self.current_thalamic_state = self.thalamic_bus.update_state(h, self.current_thalamic_state)
 
             # DEQ per-token relative contraction rho_t = log(||h_t - h_{t-1}|| / ||h_{t-1}||)
@@ -985,15 +991,19 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 log_rho = torch.log(rel_t + 1e-6).unsqueeze(-1)  # [B, T, 1]
                 rel_deltas.append(float(rel_t.mean().item()))
 
-            lam_t = self.ouro_qexit.hazard(h - anchor, self.current_thalamic_state, log_rho)  # [B, T]
-            is_last = it_idx == (n_iters - 1)
-            q_t = surv if is_last else (lam_t * surv)
+            if is_last:
+                # Final micro-iteration always absorbs remaining survival probability `q_T = S_{T-1}`;
+                # skipping unused `ouro_qexit.hazard` avoids wasted compute & orphan autograd nodes!
+                q_t = surv
+            else:
+                lam_t = self.ouro_qexit.hazard(h - anchor, self.current_thalamic_state, log_rho)  # [B, T]
+                q_t = lam_t * surv
+                surv = surv * (1.0 - lam_t)
+                if not self.training:
+                    cdf_t = 1.0 - surv
+                    alive = alive & (cdf_t < q_thresh)
             q_probs.append(q_t)
             contractions.append(rel_t.detach())
-            surv = surv * (1.0 - lam_t)
-            if not self.training:
-                cdf_t = 1.0 - surv
-                alive = alive & (cdf_t < q_thresh)
 
         # Ouro auxiliary loss + subsampled per-iteration states for exact CE-guided Q-Exit in trainer!
         # Fallback loss (when CE is not attached): maximize entropy & reward exiting ONLY once delta stops shrinking

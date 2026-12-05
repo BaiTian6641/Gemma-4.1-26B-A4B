@@ -219,7 +219,9 @@ class CoatQwen4Controller:
                 or t.numel() < self.min_elems
                 or t.ndim < 2
             ):
-                return ("raw", t)
+                # CRITICAL: detach() strips grad_fn so SavedVariable -> Python tuple -> Tensor
+                # NEVER forms an uncollectable C++<->Python reference cycle on any unconsumed branch!
+                return ("raw", t.detach())
             packed = quantize_activation_per_group_fp8(t, group_size=self.group_size, telemetry=self.telemetry)
             return ("fp8", packed)
 
