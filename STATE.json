@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T22:51:00-06:00",
+  "updated_at": "2026-12-05T10:22:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -1138,19 +1138,54 @@
           "dspark_scale_alignment_fix": "Fixed post-mixer 5th tap + removed conflicting F.rms_norm(tgt_h_k) before Step 2 Scale-Up"
         }
       },
-      "step_2_full_scaleup_v2_launched": {
-        "script": "scripts/run_qwen4_step2_scaleup_v2.sh",
-        "log": "work/logs/scaleup_v2.log",
-        "recipe": "GUARD RSI Round-2 + On-Policy Anti-Overthinking Harvest -> Re-curate zero-contamination shards -> 320-step Scale-Up Stage-1 (lr=8e-6, expert_lr=5e-6, loop_lr_mult=30x, max_seq_len=1792, ~3.5-4h on 3x Triton 3.9.0 engine) -> 48-step Gentle Dual-Track Stage-2 (lr=4e-6, expert_lr=2.5e-6 + on-policy pairs, ~32m) -> 360-step Fixed DSpark FR-Spec 32K + AsymLoop-64 Eval -> Shared-w13 Zero-Drift Export -> Full Zero-Contamination scaleup_v2 Benchmarks"
+      "step_2_full_scaleup_v2_completed": {
+        "completed_at": "2026-12-05T10:12:46-06:00",
+        "script": "scripts/run_qwen4_step2_scaleup_v2.sh + work/logs/run_scaleup_v2_resume64.sh",
+        "coat_loop64_leak_fix": "Commit 19c0205 eliminated 69.22 MB/microbatch COAT saved_tensors_hooks leak from orphan speculator/mp_form_gate branches -> verified 0.00 MB leak across 4 full 1792-token steps and flat 16.59 GB / 24.47 GB peak VRAM across all 256 resumed Stage-1 steps!",
+        "training_summary": {
+          "guard_rsi_r2_verified_distill_harvested": 12,
+          "onpolicy_anti_overthink_pairs_harvested": "11/18 (0 external teacher prose)",
+          "curated_zero_contamination_records": "2932 clean records + 330 ORPO pairs (benchmark_contamination_leaks=0)",
+          "stage1_total_steps": "320 (64 + 256 resumed; loss 1.0634 -> 0.5607 -> 0.2824, min=0.0621, peak_vram=16.59GB flat, alpha=(p2:0.00421, sb8:0.00404, sb3:0.00386))",
+          "stage2_gentle_steps": "48 (lr=4e-6, expert_lr=2.5e-6, avg_step_s=44.21s, loss 2.3568 -> 1.6208, ftpo=0.1217, peak_vram=15.49GB)",
+          "shared_w13_zero_drift_export": "80.9s (16838 overridden, 107579 byte-exact frozen, 45.64 GB, work/ = 247G / 350G SSD)"
+        },
+        "benchmarks_zero_contamination_final": {
+          "asymloop64_specloop_mp_heldout_nll": {
+            "native_40l_math_phys_silicon": 2.27307,
+            "asym_loop64_59l_no_mp": 2.21468,
+            "asym_loop64_with_dual_anchor_mp": 2.18178,
+            "delta_nll_asym64_mp_vs_40l": -0.09129,
+            "sb8_auto_trigger_ratio": 1.0,
+            "mord_skip_ratio": 0.3317,
+            "asym_loop64_mord_nll": 2.2221,
+            "heldout_casual_chat_delta_nll": -0.05461
+          },
+          "feel_8axis_composite": {"base": 0.9224, "clean_v1": 0.9449, "scaleup_v2": 0.9802, "pacing": "0.614 -> 0.9005", "anti_template": "0.8032 -> 0.9441", "perfect_1_0_axes": "6/8"},
+          "long_context_115k": {"actual_tokens": 115645, "needles": "3/3", "post_115k_feel_8axis": 1.0, "all_8_axes_perfect_1_0": true},
+          "hfe_8x4_and_anti_overthink": {"passed": "28/32 (87.50%)", "family_pass4": "4/8 (causal_riddles, char_counting, clock_ratio, truth_flip)", "tier0_mean_think_chars": 53.3, "tier0_overthink_rate": 0.04, "tier0_anti_overthink_score": 0.9941, "repetition_loops": 0, "unclosed_think": 0, "human_presence": 0.9529},
+          "cross_scale_chip_pcb_and_interegr": {"passed": "5/6 (83.33%)", "anti_overthink_score": 0.8333, "human_presence": 0.92, "lcrit_return_path_improvement": "FAIL 6917ch -> PASS 483ch (presence=1.0)"},
+          "hardened_siliconbench_omni_12mcp": {"passed": "6/12 (50.0%)", "attempt_0_passed": "4/12 (33.33%)", "omni_7axis": 58.6, "total_mcp_tool_calls": 261, "notable_wins": ["L0_from_nothing_tiny_sram_cache_arch_to_rtl (A0 PASS)", "L4_epic_ff_explosion_sram_inference_debug (PPA=107.59, fmax=2143.6MHz)", "L2_bug_axi4lite_deadlock_strb (A0 PASS)", "L5_omni_multimodal_block_pnr_visual_debug_mcp (A0 PASS)", "L5_omni_colleague_pr_review_anti_red_herring (A0 PASS)"]},
+          "verilogeval_v2_n156": {"passed": "100/156 (64.10%)", "elapsed_s": 366.4, "speedup_vs_clean_v1_793s": "2.16x faster wall-clock!", "first_24": "24/24 (100%)", "first_32": "31/32 (96.88%)", "first_104": "85/104 (81.73%)"},
+          "uw_madison_esl118_interegr397": {"passed": "1/5 (0.3685)", "note": "Short executive InterEGR memo passed 1.0 on xpcb_interegr397_exec_memo; long UW rubric slightly clipped by strong conciseness"},
+          "adversarial_web_research": {"passed": "1/5 (0.5233)"},
+          "dspark_frspec32k_unseen_coverage": 0.9923
+        },
+        "live_serving": {
+          "status": "ONLINE_AND_READY",
+          "model_dir": "work/export_qwen4_omni_rsi_nvfp4",
+          "endpoint": "http://127.0.0.1:8000/v1",
+          "launch_cmd": "bash scripts/serve_qwen4_vllm_maxperf.sh work/export_qwen4_omni_rsi_nvfp4"
+        }
       }
     },
     "phases": {
       "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "completed",
-      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_triton39_3x_grouped_mm",
-      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_plus_q4b_2896_records",
+      "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_triton39_3x_grouped_mm_zero_leak",
+      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_plus_q4b_2932_records",
       "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "completed_clean_v1_verified",
-      "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "running_scaleup_v2_320_stage1_48_stage2_360_dspark",
-      "phase_q5_full_zero_contamination_audit_and_release": "queued_auto_after_scaleup_v2"
+      "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "completed_scaleup_v2_320_stage1_48_stage2_360_dspark",
+      "phase_q5_full_zero_contamination_audit_and_release": "completed_scaleup_v2_verified_and_live_on_vllm_mtp3"
     }
   }
 }
