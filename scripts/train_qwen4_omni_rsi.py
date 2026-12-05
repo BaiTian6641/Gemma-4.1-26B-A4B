@@ -317,6 +317,7 @@ def main() -> None:
             exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             opt.step()
+            torch.cuda.empty_cache()
 
             mean_loss = step_loss_sum / max(1, valid_mbs)
             inhibit_vals = [float(ad.inhibit_strength().item()) for ad in ctrl.pass2_routers.values() if hasattr(ad, "inhibit_strength")]

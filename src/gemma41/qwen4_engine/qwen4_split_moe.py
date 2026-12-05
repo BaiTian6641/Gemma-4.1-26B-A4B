@@ -185,21 +185,24 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         out = torch.zeros_like(hidden_flat)
         uniq_e = [int(e) for e in torch.unique(top_k_index).tolist() if 0 <= int(e) < bank.num_experts]
         apply_ste = bool(bank.nvfp4_ste_enabled and torch.is_grad_enabled())
-        weights_map = _batch_dequant_hit_experts(bank, uniq_e, dev, orig_dtype, apply_ste=apply_ste)
 
-        for eid_i in uniq_e:
-            mask = top_k_index == eid_i
-            tok_pos, k_pos = torch.where(mask)
-            if tok_pos.numel() == 0:
-                continue
-            gw, uw, dw = weights_map[eid_i]
-            x_e = hidden_flat[tok_pos]
-            g = F.linear(x_e, gw)
-            u = F.linear(x_e, uw)
-            act = F.silu(g) * u
-            y_raw = F.linear(act, dw)
-            w_e = top_k_weights[tok_pos, k_pos].to(orig_dtype).unsqueeze(-1)
-            out.index_add_(0, tok_pos, (y_raw * w_e).to(orig_dtype))
+        for c0 in range(0, len(uniq_e), 32):
+            chunk_e = uniq_e[c0 : c0 + 32]
+            weights_map = _batch_dequant_hit_experts(bank, chunk_e, dev, orig_dtype, apply_ste=apply_ste)
+            for eid_i in chunk_e:
+                mask = top_k_index == eid_i
+                tok_pos, k_pos = torch.where(mask)
+                if tok_pos.numel() == 0:
+                    continue
+                gw, uw, dw = weights_map[eid_i]
+                x_e = hidden_flat[tok_pos]
+                g = F.linear(x_e, gw)
+                u = F.linear(x_e, uw)
+                act = F.silu(g) * u
+                y_raw = F.linear(act, dw)
+                w_e = top_k_weights[tok_pos, k_pos].to(orig_dtype).unsqueeze(-1)
+                out.index_add_(0, tok_pos, (y_raw * w_e).to(orig_dtype))
+            del weights_map
 
         ctx.bank = bank
         ctx.apply_ste = apply_ste
@@ -217,46 +220,49 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         grad_hidden = torch.zeros_like(hidden_flat)
         grad_weights = torch.zeros_like(top_k_weights)
         uniq_e = [int(e) for e in torch.unique(top_k_index).tolist() if 0 <= int(e) < bank.num_experts]
-        weights_map = _batch_dequant_hit_experts(bank, uniq_e, dev, orig_dtype, apply_ste=apply_ste)
 
-        for eid_i in uniq_e:
-            mask = top_k_index == eid_i
-            tok_pos, k_pos = torch.where(mask)
-            if tok_pos.numel() == 0:
-                continue
-            gw, uw, dw = weights_map[eid_i]
-            x_e = hidden_flat[tok_pos]
-            w_e = top_k_weights[tok_pos, k_pos].to(orig_dtype).unsqueeze(-1)
-            dy_e = grad_output[tok_pos].to(orig_dtype)
+        for c0 in range(0, len(uniq_e), 32):
+            chunk_e = uniq_e[c0 : c0 + 32]
+            weights_map = _batch_dequant_hit_experts(bank, chunk_e, dev, orig_dtype, apply_ste=apply_ste)
+            for eid_i in chunk_e:
+                mask = top_k_index == eid_i
+                tok_pos, k_pos = torch.where(mask)
+                if tok_pos.numel() == 0:
+                    continue
+                gw, uw, dw = weights_map[eid_i]
+                x_e = hidden_flat[tok_pos]
+                w_e = top_k_weights[tok_pos, k_pos].to(orig_dtype).unsqueeze(-1)
+                dy_e = grad_output[tok_pos].to(orig_dtype)
 
-            # Recompute compact per-hit-expert activations (0 stored activation bloat!)
-            g = F.linear(x_e, gw)
-            u = F.linear(x_e, uw)
-            sig_g = torch.sigmoid(g.float())
-            silu_g = (g.float() * sig_g).to(orig_dtype)
-            act = silu_g * u
-            y_raw = F.linear(act, dw)
+                # Recompute compact per-hit-expert activations (0 stored activation bloat!)
+                g = F.linear(x_e, gw)
+                u = F.linear(x_e, uw)
+                sig_g = torch.sigmoid(g.float())
+                silu_g = (g.float() * sig_g).to(orig_dtype)
+                act = silu_g * u
+                y_raw = F.linear(act, dw)
 
-            # 1. Exact router weight gradient `dL / d(top_k_weights)`
-            dw_tok = (dy_e.float() * y_raw.float()).sum(dim=-1).to(top_k_weights.dtype)
-            grad_weights[tok_pos, k_pos] = dw_tok
+                # 1. Exact router weight gradient `dL / d(top_k_weights)`
+                dw_tok = (dy_e.float() * y_raw.float()).sum(dim=-1).to(top_k_weights.dtype)
+                grad_weights[tok_pos, k_pos] = dw_tok
 
-            # 2. Exact hidden gradient `dx_e` (flows cleanly through ALL 256 experts!)
-            dy_raw = (dy_e.float() * w_e.float()).to(orig_dtype)
-            d_act = F.linear(dy_raw, dw.t())
-            d_silu_g = d_act.float() * u.float()
-            d_u = (d_act.float() * silu_g.float()).to(orig_dtype)
-            # d/dg [g * sig(g)] = sig(g) * (1 + g * (1 - sig(g)))
-            d_g = (d_silu_g * sig_g * (1.0 + g.float() * (1.0 - sig_g))).to(orig_dtype)
-            dx_e = F.linear(d_g, gw.t()) + F.linear(d_u, uw.t())
-            grad_hidden.index_add_(0, tok_pos, dx_e.to(orig_dtype))
+                # 2. Exact hidden gradient `dx_e` (flows cleanly through ALL 256 experts!)
+                dy_raw = (dy_e.float() * w_e.float()).to(orig_dtype)
+                d_act = F.linear(dy_raw, dw.t())
+                d_silu_g = d_act.float() * u.float()
+                d_u = (d_act.float() * silu_g.float()).to(orig_dtype)
+                # d/dg [g * sig(g)] = sig(g) * (1 + g * (1 - sig(g)))
+                d_g = (d_silu_g * sig_g * (1.0 + g.float() * (1.0 - sig_g))).to(orig_dtype)
+                dx_e = F.linear(d_g, gw.t()) + F.linear(d_u, uw.t())
+                grad_hidden.index_add_(0, tok_pos, dx_e.to(orig_dtype))
 
-            # 3. Deferred parameter grads STRICTLY for trainable specialist experts (`0` drift on frozen 192!)
-            if bank.is_specialist_trainable(eid_i):
-                dw_down = dy_raw.float().t().matmul(act.float())  # [D, H]
-                dw_gate = d_g.float().t().matmul(x_e.float())     # [H, D]
-                dw_up = d_u.float().t().matmul(x_e.float())       # [H, D]
-                bank.accumulate_specialist_grad(eid_i, dw_gate, dw_up, dw_down)
+                # 3. Deferred parameter grads STRICTLY for trainable specialist experts (`0` drift on frozen 192!)
+                if bank.is_specialist_trainable(eid_i):
+                    dw_down = dy_raw.float().t().matmul(act.float())  # [D, H]
+                    dw_gate = d_g.float().t().matmul(x_e.float())     # [H, D]
+                    dw_up = d_u.float().t().matmul(x_e.float())       # [H, D]
+                    bank.accumulate_specialist_grad(eid_i, dw_gate, dw_up, dw_down)
+            del weights_map
 
         return grad_hidden, None, grad_weights, None
 
