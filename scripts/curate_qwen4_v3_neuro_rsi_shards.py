@@ -199,9 +199,9 @@ def _generate_targeted_gap_recovery_records(seed: int, round_idx: int) -> tuple[
                 "rejected": clipped_bad,
             })
 
-    # 4. First-Principles Frontier STEM (Physics / Chemistry / Applied Math — exact parametric calculations, ZERO HLE overlap!) (60 records)
-    for i in range(60):
-        kind = i % 4
+    # 4. First-Principles Frontier STEM (Physics / Chemistry / Applied Math — exact parametric calculations, ZERO HLE overlap!) (96 records)
+    for i in range(96):
+        kind = i % 6
         if kind == 0:
             # Quantum 1D harmonic oscillator / thermodynamic partition function
             hw_mev = rng.choice([15, 25, 40, 60, 80])
@@ -267,6 +267,54 @@ def _generate_targeted_gap_recovery_records(seed: int, round_idx: int) -> tuple[
                 f"- **Trace & Determinant**: $\\operatorname{{tr}}(A) = {tr}$, $\\det(A) = {det}$\n"
                 f"- **Positive definiteness**: **{'Yes (strictly SPD)' if pd else 'No (indefinite/singular)'}** since $\\lambda_{{\\min}} = {l2}$.\n"
                 f"- **Spectral condition number**: $\\kappa_2(A) = {kappa_str}$."
+            )
+        elif kind == 3:
+            # Physical Chemistry: Nernst equation & Gibbs free energy electrochemistry (0% HLE overlap, builds chem rigor!)
+            e0_v = round(rng.uniform(0.35, 1.45), 3)
+            n_e = rng.choice([1, 2, 3])
+            temp_k = rng.choice([298.15, 310.0, 325.0])
+            q_rxn = rng.choice([0.01, 0.1, 2.5, 10.0, 50.0])
+            r_gas = 8.314462618
+            faraday = 96485.33212
+            e_cell = e0_v - (r_gas * temp_k / (n_e * faraday)) * math.log(q_rxn)
+            dg_kj = -n_e * faraday * e_cell / 1000.0
+            ln_k = (n_e * faraday * e0_v) / (r_gas * temp_k)
+            prompt = (
+                f"An electrochemical cell has standard potential `E^0 = {e0_v:.3f} V` with `n = {n_e}` electrons transferred "
+                f"at `T = {temp_k:.2f} K` and reaction quotient `Q = {q_rxn}`. Using the Nernst equation (`R = 8.31446 J/(mol*K)`, "
+                f"`F = 96485.33 C/mol`), calculate: (a) cell potential `E` in V, (b) actual Gibbs free energy `Delta G` in kJ/mol, "
+                f"and (c) `ln(K_eq)` at `T`."
+            )
+            think = (
+                f"RT/(nF) = {r_gas*temp_k/(n_e*faraday):.6f} V. ln(Q) = {math.log(q_rxn):.5f}. "
+                f"E = {e0_v:.3f} - {r_gas*temp_k/(n_e*faraday)*math.log(q_rxn):.5f} = {e_cell:.4f} V. "
+                f"dG = -nFE = {dg_kj:.3f} kJ/mol. ln(K) = nFE0/(RT) = {ln_k:.3f}."
+            )
+            ans = (
+                f"- **(a) Nernst potential**: $E = E^0 - \\frac{{RT}}{{nF}}\\ln Q = **{e_cell:.4f}\\text{{ V}}**$\n"
+                f"- **(b) Gibbs free energy**: $\\Delta G = -nFE = **{dg_kj:.2f}\\text{{ kJ/mol}}**$ ({'spontaneous' if dg_kj < 0 else 'non-spontaneous'})\n"
+                f"- **(c) Equilibrium constant log**: $\\ln K_{{\\text{{eq}}}} = \\frac{{nFE^0}}{{RT}} = **{ln_k:.2f}**$"
+            )
+        elif kind == 4:
+            # Organic / Analytical Chemistry: Degree of Unsaturation (DBE / IHD) + Stoichiometric ICE Equilibrium
+            c_n = rng.choice([5, 6, 7, 8, 9, 10])
+            n_n = rng.choice([0, 1, 2])
+            x_hal = rng.choice([0, 1, 2])
+            dbe = rng.choice([1, 2, 3, 4, 5])
+            h_n = 2 * c_n + 2 + n_n - x_hal - 2 * dbe
+            o_n = rng.choice([0, 1, 2])
+            formula = f"C{c_n}H{h_n}" + (f"N{n_n}" if n_n else "") + (f"O{o_n}" if o_n else "") + (f"Cl{x_hal}" if x_hal else "")
+            prompt = (
+                f"Calculate the exact Index of Hydrogen Deficiency / Degree of Unsaturation (`DBE`) for the neutral organic "
+                f"molecule `{formula}`, verify parity via the nitrogen rule, and state what structural motifs (`pi` bonds + rings) "
+                f"match that DBE."
+            )
+            think = f"DBE = C - H/2 - X/2 + N/2 + 1 = {c_n} - {h_n}/2 - {x_hal}/2 + {n_n}/2 + 1 = {dbe}. Parity: H+X={h_n+x_hal} has same parity as N={n_n} -> valid neutral molecule."
+            ans = (
+                f"Using $\\text{{DBE}} = C - \\frac{{H + X}}{{2}} + \\frac{{N}}{{2}} + 1$ (oxygen contributes 0):\n"
+                f"- $\\text{{DBE}} = {c_n} - \\frac{{{h_n} + {x_hal}}}{{2}} + \\frac{{{n_n}}}{{2}} + 1 = **{dbe}**$\n"
+                f"- **Nitrogen-rule check**: $H + X = {h_n + x_hal}$ matches the parity of $N = {n_n}$, confirming a valid closed-shell neutral formula.\n"
+                f"- **Structural sum**: Total `(rings + pi bonds) = {dbe}` (e.g., {'an aromatic benzene ring (DBE=4) plus ' + str(dbe - 4) + ' extra ring/pi bond' if dbe >= 4 else f'{dbe} double bonds/rings'})."
             )
         else:
             # IHP SG13CMOS5L PDN Kirchhoff IR-drop + routing blockage physical PnR check

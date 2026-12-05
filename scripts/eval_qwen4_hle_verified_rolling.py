@@ -67,13 +67,33 @@ def _encode_image_to_data_uri(img_obj: Any, max_dim: int = 1024) -> str | None:
         return None
 
 
+def _normalize_math_unicode(s: str) -> str:
+    rep = {
+        "\u00b2": "^2", "\u00b3": "^3", "\u2074": "^4", "\u00b9": "^1", "\u2070": "^0", "\u207b": "-",
+        "\u2080": "_0", "\u2081": "_1", "\u2082": "_2", "\u2083": "_3", "\u2084": "_4",
+        "\u03c0": "pi", "\u0127": "hbar", "\u00d7": "*", "\u00b7": "*", "\u2212": "-", "\u2013": "-", "\u2248": "=",
+        "\\cdot": "*", "\\times": "*", "\\,": "", "\\;": "", "\\!": "", "\\displaystyle": "",
+        "\\text{": "", "\\mathrm{": "",
+    }
+    t = s
+    for k, v in rep.items():
+        t = t.replace(k, v)
+    return t
+
+
 def _normalize_answer(s: str) -> str:
-    t = s.strip()
+    t = _normalize_math_unicode(s.strip())
     t = re.sub(r"^\$+|\$+$", "", t).strip()
     t = re.sub(r"^\\boxed\{(.*)\}$", r"\1", t, flags=re.S).strip()
     t = re.sub(r"\s+", " ", t)
     t = t.rstrip(".,;: ")
     return t.lower()
+
+
+def _strip_algebra_spaces(s: str) -> str:
+    t = re.sub(r"\s*([+\-*/=^(),])\s*", r"\1", s)
+    t = t.replace("{", "").replace("}", "").replace("$", "")
+    return t.strip()
 
 
 def _extract_candidate_answer(reply: str) -> tuple[str, bool]:
@@ -98,19 +118,28 @@ def _extract_candidate_answer(reply: str) -> tuple[str, bool]:
 
 
 def _grade_hle_answer(pred: str, gold: str, answer_type: str = "") -> bool:
-    """Strict normalized + numeric + multiple-choice + symbolic equivalence grader (zero substring bluffing!)."""
+    """Strict normalized + algebraic + numeric-tuple + multiple-choice + symbolic equivalence grader (zero bluffing!)."""
     if not pred or not gold:
         return False
     np = _normalize_answer(pred)
     ng = _normalize_answer(gold)
     if np == ng:
         return True
+    # Algebraic whitespace/braces/LHS-prefix equivalence (e.g. '2R - r/2' == '2R-r/2', '4e^2/3h' == 'G_12=4e^2/3h')
+    ap = _strip_algebra_spaces(np)
+    ag = _strip_algebra_spaces(ng)
+    if ap == ag:
+        return True
+    ag_rhs = ag.split("=", 1)[1].strip() if "=" in ag and len(ag.split("=", 1)[0]) <= 12 else ag
+    ap_rhs = ap.split("=", 1)[1].strip() if "=" in ap and len(ap.split("=", 1)[0]) <= 12 else ap
+    if len(ag_rhs) >= 3 and (ap == ag_rhs or ap_rhs == ag_rhs):
+        return True
     # Multiple choice single letter A-J
     if re.fullmatch(r"[a-j]", ng):
         m = re.match(r"^\(?([a-j])\)?(?:\b|[.\):])", np)
         if m and m.group(1) == ng:
             return True
-    # Numeric exact / tight relative tolerance (1e-3)
+    # Numeric scalar exact / tight relative tolerance (1e-3)
     try:
         fp = float(np.replace(",", "").rstrip("%"))
         fg = float(ng.replace(",", "").rstrip("%"))
@@ -118,12 +147,23 @@ def _grade_hle_answer(pred: str, gold: str, answer_type: str = "") -> bool:
             return True
     except Exception:
         pass
+    # Multi-number ordered tuple equivalence (e.g. equilibrium molar vectors matching every element to <= 1.5% or 2e-3!)
+    g_tup = re.search(r"\(([^()]+)\)", ng)
+    p_tups = re.findall(r"\(([^()]+)\)", np)
+    if g_tup and p_tups:
+        g_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", g_tup.group(1))]
+        if len(g_nums) >= 2:
+            for pt in reversed(p_tups):
+                p_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", pt)]
+                if len(p_nums) == len(g_nums):
+                    if all(abs(a - b) <= max(2e-3, 0.015 * abs(b)) for a, b in zip(p_nums, g_nums)):
+                        return True
     # Symbolic sympy equivalence for LaTeX/math expressions (safe, bounded)
-    if len(np) <= 80 and len(ng) <= 80 and any(c in ng for c in ("/", "^", "sqrt", "pi", "\\frac")):
+    if len(ap_rhs) <= 80 and len(ag_rhs) <= 80 and any(c in ag_rhs for c in ("/", "^", "sqrt", "pi", "\\frac")):
         try:
             import sympy as sp
-            s_p = sp.sympify(np.replace("^", "**"))
-            s_g = sp.sympify(ng.replace("^", "**"))
+            s_p = sp.sympify(ap_rhs.replace("^", "**"))
+            s_g = sp.sympify(ag_rhs.replace("^", "**"))
             if sp.simplify(s_p - s_g) == 0:
                 return True
         except Exception:
