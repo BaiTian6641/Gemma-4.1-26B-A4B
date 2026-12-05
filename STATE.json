@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-04T17:39:00-06:00",
+  "updated_at": "2026-12-04T22:51:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -876,8 +876,19 @@
     }
   },
   "siliconbench_omni_v2": {
-    "status": "published_and_80_of_80_execution_verified",
-    "verified_at": "2026-12-04T02:57:00-06:00",
+    "status": "published_80_of_80_verified_and_v2_1_anti_cheat_8gap_hardened",
+    "verified_at": "2026-12-04T21:42:00-06:00",
+    "v2_1_integrity_hardening_commit": "c1b809b",
+    "v2_1_8gap_seals": [
+      "Immutable schematic loading from task['starter_files'] (prevents agent overwriting schematic_relpath to cheat LVS)",
+      "Real polygon bounding-box cell area envelope + OUT_OF_CELL_BOUNDARY DRC (prevents fake small cell_width/cell_height)",
+      "Required schematic external pin presence enforcement in LVS (prevents deleting pins into anonymous internal nets)",
+      "Dynamic macro-anchored 2D Kirchhoff IR/EM heatmaps in 4-panel Block-PnR PNG (moves physically with macro placements)",
+      "Mandatory ground-truth metric presence in verify_write_as_you_go_ledger + tight 0.05 small-number tolerance in verify_signoff_report_integrity",
+      "Real hard conversation history pruning inside eval_siliconbench_omni_mcp_agent.py upon context_compact_checkpoint",
+      "POSIX p.is_relative_to(self.root) sandbox check + block-PnR dispatch + dynamic die_w/die_h in omni_mcp_server.py",
+      "Yosys synthesis audit fails honestly on real RTL syntax/elaboration errors instead of waiving all non-zero exits"
+    ],
     "hf_dataset_url": "https://huggingface.co/datasets/TassP0lar/SiliconBench-EDA-v1.0",
     "canary": "SILICONBENCH-EDA-V1:CANARY:7f3b9c1a-41026",
     "total_tasks": 80,
@@ -907,8 +918,8 @@
     }
   },
   "qwen4_migration_roadmap": {
-    "status": "q27_3_asymloop64_and_q2_v2_super_corpus_36874_verified_running_autonomous_q3_q4_q5_pipeline",
-    "decision_id": "Q27.3",
+    "status": "q27_4_clean_unified_gate1_running_after_forensic_export_and_template_audit_scaleup_planned",
+    "decision_id": "Q27.4",
     "master_plan": "docs/QWEN4_MIGRATION_MASTER_PLAN.md",
     "campaign_config": "configs/campaign_qwen4_35b_a3b_nvfp4_omni_rsi.json",
     "base_model": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
@@ -1053,13 +1064,58 @@
       "unified_rsi_tracks": 9,
       "surgical_training_policy": "Freeze Engram PLE (20.52 GB) + embed_tokens + L0..L11 + 192/256 generalist experts; update only L12..L39 Top-64/256 domain-isolated specialist experts (4x16 subspaces) + routers/shared_expert/HC/QSA/Vision-Top4 (3.8-6.2 GB trainable state)"
     },
+    "phase_q4b_forensic_audit_and_scaleup_roadmap": {
+      "forensic_export_cross_check_verified": {
+        "verified_at": "2026-12-04T21:37:37-06:00",
+        "nvfp4_ours_vs_vllm_dequantize_to_dtype_max_abs_diff": 0.0,
+        "nvfp4_pack_to_vllm_dequant_max_abs_diff": 0.0,
+        "mxfp8_ours_vs_vllm_dequant_mxfp8_max_abs_diff": 0.0,
+        "mxfp8_pack_to_vllm_dequant_max_abs_diff": 0.0,
+        "weight_map_keys_exact_match": 124417,
+        "non_safetensor_files_exact_match": true,
+        "frozen_9_category_byte_drifts": 0,
+        "w13_shared_scale2_upgrade": "export_expert_nvfp4 now packs gate_proj and up_proj with shared max(gate_s2, up_s2) eliminating vLLM load-time requantize_with_max_scale noise",
+        "export_elapsed_s_45_6gb": 72.61
+      },
+      "empty_think_template_bug_postmortem_and_fix": {
+        "root_cause": "Qwen4 Jinja chat template prepends <think></think> under 'Reasoning effort is set to high.' whenever reasoning_content is not split out of content or enable_thinking=False is omitted, causing 100% of old Q3 steps to supervise token-1 </think> (empty-think lobotomy -> VerilogEval 67.3%->50.6%, SiliconBench-Omni 8/12->1/12 while 128K needles stayed 3/3 and Feel rose 0.9224->0.9351)",
+        "fix_commit": "c1b809b",
+        "verified_on_real_qwen4_tokenizer": {
+          "think_true_supervised_starts_cleanly_on_reasoning_token_1": true,
+          "think_false_isolated_under_reasoning_effort_off": true,
+          "all_22_qwen4_and_siliconbench_pytest_passed": true
+        }
+      },
+      "memory_and_engine_hardening": {
+        "stage1_32expert_chunked_nvfp4_unpack_vram_gb": "23.75 -> 18.48-20.09 (zero OOM)",
+        "stage2_exact_chunked_voice_v3_orpo_ftpo_slap_vram_gb": "~25 OOM -> 15.98 (exact gradient match atol=1e-5)",
+        "loop_lr_mult": 25.0,
+        "dspark_upgrade": "RMSNorm output alignment + dense target hidden SmoothL1 + 32K soft-KL distillation (240 steps, 98.93% unseen FR-Spec 32K coverage)"
+      },
+      "q27_4_concentrated_multidisciplinary_corpus": {
+        "out_dir": "work/qwen4_q4b_concentrated_shards",
+        "benchmark_contamination_leaks": 0,
+        "domain_counts": {
+          "math_physics_science_anchor": 900,
+          "hfe_8x4_anti_overthink_and_sirsi_audit_stop": 619,
+          "silicon_rtl_arch_and_cross_scale_chip_pcb": 556,
+          "code_swe_agentic": 350,
+          "gemini4_voice_interegr397_uw_web": 471
+        },
+        "new_eval_suite": "scripts/eval_qwen4_hfe_pcb_overthink.py (32-prompt HFE 8x4 family_pass^4 incl. strawberry/9.11/car-wash + Tier-0 overthinking budget + 6-task Cross-Scale Chip<->PCB SI/PI/Thermal/2D-Placement + InterEGR 397)"
+      },
+      "approved_two_step_scaleup_plan": {
+        "step_1_clean_gate1_in_progress": "task-8263 running scripts/run_qwen4_clean_unified_upgrade.sh from clean base Qwen4 (48-step Stage-1 at step 35/48 loss=1.1282 aux=0.0169 vram=20.09GB alpha=0.00112 -> 20-step Dual-Track Stage-2 -> 240-step DSpark -> shared-w13 export -> full zero-contamination Before-vs-After audit)",
+        "step_2_3x_speedup_and_full_scaleup_next": "After Gate-1 confirms zero regression & broad gains, land Dual-GPU 3x speedup patch (move L12..L35 MoE compute in-place onto RTX 5070 Ti 300W/896GBs cutting 40x PCIe weight traffic + torch._grouped_mm, targeting ~105s -> ~30-35s/step), then scale Stage-1 to 300-400 steps (~1,200-1,600 trajectories / ~2M tokens, opening AsymLoop-64 alpha into 0.03-0.15) + 60 steps Dual-Track Stage-2 ORPO in ~2.5-3.5h"
+      }
+    },
     "phases": {
       "phase_q0_vllm_mtp_mcp_1m_and_baseline_audit": "completed",
       "phase_q1_qwen4_split_memory_qat_engine_gate0": "completed_with_q27_3_asymloop64_and_fla_sm120",
-      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_records",
-      "phase_q3_specialist_sft_and_human_feel_v3_ftpo_orpo": "running_autonomous_pipeline",
-      "phase_q4_dual_mode_9track_guard_rsi_rounds": "running_round1_then_round2",
-      "phase_q5_full_zero_contamination_audit_and_release": "queued_in_autonomous_pipeline"
+      "phase_q2_unified_9track_and_1m_corpus_gate1": "completed_v2_super_corpus_36874_plus_q4b_2896_records",
+      "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "running_task_8263_stage1_step35_of_48",
+      "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "approved_queued_after_gate1_verification",
+      "phase_q5_full_zero_contamination_audit_and_release": "queued"
     }
   }
 }
