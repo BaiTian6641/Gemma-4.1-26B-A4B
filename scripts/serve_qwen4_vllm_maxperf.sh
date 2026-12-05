@@ -6,7 +6,7 @@ SERVED_NAME="${2:-qwen4-35b-a3b-nvfp4}"
 PORT="${3:-8000}"
 
 cd "${REPO_ROOT}"
-exec env \
+exec env -u PYTORCH_CUDA_ALLOC_CONF \
   CUDA_DEVICE_ORDER=PCI_BUS_ID \
   VLLM_USE_RUST_FRONTEND=1 \
   NCCL_P2P_DISABLE=1 \
