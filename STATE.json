@@ -1288,6 +1288,22 @@
             },
             "dspark_sidecar_note": "Experimental artifact included in HF repo (v3 lr=8e-4 without out_norm -> 3.8% slot0 acc); production vLLM serves native MTP-3 at 230.8-267.2 tok/s with 2.40-2.92 acceptance."
           }
+        },
+        "q29_mechanistic_circuit_atlas_and_directed_rsi": {
+          "status": "part1_affective_archived_part2_cognitive_expert_atlas_launching",
+          "atlas_doc": "docs/QWEN4_AFFECTIVE_AND_COGNITIVE_CIRCUIT_ATLAS.md",
+          "part1_affective_circuit_rtxpro6000": {
+            "verified_at": "2026-12-06T01:41:24-06:00",
+            "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (102.0 GB, 23.77 GB VRAM resident in 7.9s)",
+            "compute_units_used": 3.97,
+            "report_path": "work/reports/QWEN4_RTXPRO6000_AFFECTIVE_MECHINTERP.json",
+            "loocv_6way_peak": {"L24_GDN": 0.9167, "L37_GDN": 0.9167, "L27_QSA": 0.8958, "chance": 0.1667},
+            "loocv_binary_exasp_vs_empathy": 1.0,
+            "causal_switch_L26_GDN": {"specificity": 0.1402, "witty_ko": 0.1785, "empathy_ko": 0.085, "robotic_ko": -0.0095, "factual_ko": -0.0073},
+            "top_affective_moe_experts_p_cold_zero": ["L25.E212 (1465x)", "L31.E050 (1385x)", "L38.E153 (1372x)", "L27.E109 (1322x)", "L36.E120 (1309x)"],
+            "kfc_16turn_L24_exasp_spike": "T1=-0.128 -> T15=+0.048 -> T16=+0.229 (4.8x); unsteered Turn-16 reply: '豆包会说第16遍了，还是肯德基。'",
+            "mhc_4stream_disentanglement": "Basal [s0,s1] steering shifts emotional tone cleanly without panic collapse; Apical [s2,s3] triggers factual compensation while preserving 5/6 HFE logic; All-4 > alpha 4.0 collapses into RLHF abandonment-panic loop (0/6 at alpha=5.5)"
+          }
         }
       }
     },
