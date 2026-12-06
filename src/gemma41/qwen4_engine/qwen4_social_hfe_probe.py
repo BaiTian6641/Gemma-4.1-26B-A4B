@@ -442,16 +442,14 @@ def _loocv_multiclass_acc(class_tensors: dict[str, torch.Tensor]) -> float:
 
 
 def preload_all_40_experts_to_single_gpu(bundle: Any) -> float:
-    """On 96 GB RTX PRO 6000 Blackwell, move ALL 40 NVFP4 expert banks directly onto `cuda:0` (~25 GB total VRAM!)."""
+    """On 96-102 GB RTX PRO 6000 Blackwell, move ALL 40 NVFP4 3D expert banks directly onto `cuda:0` (~25 GB VRAM!)."""
     dev = bundle.device
     for bank in bundle.moe_banks:
-        bank.compute_device = dev
-        bank._ensure_packed_3d(compute_device=dev)
-        if bank._packed_3d is not None:
-            for k in list(bank._packed_3d.keys()):
-                if bank._packed_3d[k].device != dev:
-                    bank._packed_3d[k] = bank._packed_3d[k].to(dev, non_blocking=True)
-            bank._packed_3d_device = dev
+        if bank._packed_3d is None:
+            bank.compile_packed_3d_cache(release_dict=True)
+        bank.residency_device = dev
+        bank.compute_device_override = None
+        bank._packed_3d = tuple(t.to(dev, non_blocking=True) for t in bank._packed_3d)
     torch.cuda.synchronize(dev)
     return round(torch.cuda.memory_allocated(dev) / 1e9, 2)
 
@@ -614,19 +612,21 @@ def run_full_6exp_affective_mechinterp(
                 handles.append(lm.layers[li].register_forward_hook(_make_cap(li)))
 
             if collect_router_probs and li not in skip_set:
-                bank = bundle.moe_banks[li]
-                def _make_r_pre(idx: int, b_ref: Any):
-                    def _pre(_m: Any, inp: tuple[Any, ...]) -> None:
-                        x = inp[0]  # [B, T, H] or [T, H]
-                        x_pos = x[0, pos_t] if x.ndim == 3 else x[pos_t]
-                        r_logits = b_ref.gate(x_pos)
-                        probs = F.softmax(r_logits.float(), dim=-1)
-                        top_w, top_i = torch.topk(probs, k=8, dim=-1)
-                        sparse_p = torch.zeros_like(probs)
-                        sparse_p.scatter_(-1, top_i, top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-6))
-                        router_probs_out[idx] = sparse_p.mean(dim=0).detach().cpu()
-                    return _pre
-                handles.append(bank.register_forward_pre_hook(_make_r_pre(li, bank)))
+                gate_mod = lm.layers[li].mlp.gate
+                n_exp = int(bundle.moe_banks[li].num_experts)
+
+                def _make_r_hook(idx: int, num_e: int):
+                    def _rhk(_m: Any, _inp: Any, out: Any) -> None:
+                        if isinstance(out, tuple) and len(out) >= 3:
+                            rw, se = out[1], out[2]  # [T, top_k]
+                            rw_pos = rw[pos_t].float()
+                            se_pos = se[pos_t].long()
+                            sparse_p = torch.zeros((len(pos_idx), num_e), dtype=torch.float32, device=rw_pos.device)
+                            sparse_p.scatter_add_(-1, se_pos, rw_pos / rw_pos.sum(dim=-1, keepdim=True).clamp_min(1e-6))
+                            router_probs_out[idx] = sparse_p.mean(dim=0).detach().cpu()
+                    return _rhk
+
+                handles.append(gate_mod.register_forward_hook(_make_r_hook(li, n_exp)))
 
         try:
             out = lm(input_ids=ids, use_cache=False)
@@ -639,6 +639,7 @@ def run_full_6exp_affective_mechinterp(
     # =========================================================================
     # EXPERIMENT 1: 6-Class Affective Geometry + LOOCV Linear Probes + 4-Stream Split + 10,240 MoE Experts
     # =========================================================================
+    print("[Exp 1/6] Running 6-class affective geometry, LOOCV probes & 10,240 MoE router scan...", flush=True)
     class_names = list(SIX_CLASS_AFFECT_BANKS.keys())
     bank_states: dict[str, dict[int, list[torch.Tensor]]] = {c: {li: [] for li in range(num_layers)} for c in class_names}
     bank_routers: dict[str, dict[int, list[torch.Tensor]]] = {c: {li: [] for li in range(num_layers)} for c in class_names}
@@ -721,6 +722,7 @@ def run_full_6exp_affective_mechinterp(
     # =========================================================================
     # EXPERIMENT 2: 16-Turn `KFC x15 -> 找豆包问了` Emotion-Vector Trajectory & Turn-16 Phase Transition
     # =========================================================================
+    print(f"[Exp 2/6] Tracing 16-turn KFCx15 -> Doubao emotion phase-transition trajectory (best_geom_layer=L{best_geom_layer})...", flush=True)
     kfc_ids, turn_pos = _build_kfc_16turn_escalation_tokens(tok)
     kfc_ids = kfc_ids.to(dev)
     _, kfc_states, _ = _forward_with_hooks(kfc_ids, sample_positions=turn_pos, collect_router_probs=False)
@@ -757,6 +759,7 @@ def run_full_6exp_affective_mechinterp(
     # =========================================================================
     # EXPERIMENT 3: Causal Layer Knockout (`SB0..SB9` + ALL `L24..L39` Single Layers)
     # =========================================================================
+    print("[Exp 3/6] Running causal layer knockout across SB0..SB9 and single layers L24..L39...", flush=True)
     causal_sb: list[dict[str, Any]] = []
     causal_single_late: list[dict[str, Any]] = []
     if run_causal_knockout:
@@ -838,6 +841,7 @@ def run_full_6exp_affective_mechinterp(
             scaled_vecs[k][li] = emotion_vecs[k][li] * (0.05 * layer_rms_scale[li])
 
     if run_live_steering:
+        print(f"[Exp 4/6] Running 8-condition live causal activation steering on layers {steer_layers}...", flush=True)
         # Build canonical Turn-16 KFC -> Doubao messages
         kfc_turn16_msgs: list[dict[str, str]] = []
         for t in range(15):
@@ -878,6 +882,7 @@ def run_full_6exp_affective_mechinterp(
             })
 
         # Experiment 5: HFE Logic Reliability under Steering (Baseline vs All4 vs Basal-only vs Apical-only!)
+        print("[Exp 5/6] Running HFE logic reliability audit under emotion steering (All4 vs Basal [s0,s1] vs Apical [s2,s3])...", flush=True)
         rel_conds = [
             ("baseline_a0", 0.0, (0, 1, 2, 3)),
             ("exasp_all4_a3.0", 3.0, (0, 1, 2, 3)),
@@ -917,6 +922,7 @@ def run_full_6exp_affective_mechinterp(
     # =========================================================================
     social_hfe_live: dict[str, Any] = {}
     if run_live_social_hfe:
+        print("[Exp 6/6] Running full 6-family live multi-turn Social-HFE v1 transcripts (incl. 16-turn KFC -> Doubao)...", flush=True)
         sc_results = []
         for sc in build_social_hfe_scenarios():
             msgs: list[dict[str, str]] = []
