@@ -23,7 +23,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from gemma41.common import atomic_write_json
 from gemma41.qwen4_engine.qwen4_social_hfe_probe import (
     build_social_hfe_scenarios,
-    run_40layer_affective_social_probe,
+    run_full_6exp_affective_mechinterp,
     score_social_hfe_transcript,
 )
 
@@ -141,7 +141,7 @@ def main() -> None:
                 b.sync_active_masters_to_packed_3d(compute_device=sync_dev)
 
     t0 = time.perf_counter()
-    res = run_40layer_affective_social_probe(bundle, run_causal_knockout=True, probe_experts=True)
+    res = run_full_6exp_affective_mechinterp(bundle, run_live_steering=True, run_live_social_hfe=False, run_causal_knockout=True)
     res["elapsed_s"] = round(time.perf_counter() - t0, 1)
     res["surgical_ckpt"] = str(args.surgical_ckpt) if args.surgical_ckpt else "base_40l"
     atomic_write_json(args.out_json, res)
