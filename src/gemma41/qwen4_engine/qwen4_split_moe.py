@@ -356,12 +356,18 @@ def _can_use_grouped_mm_fast_path(
     if bank.active_masters and not (bank._packed_3d_specialists_synced and (apply_ste or bank.nvfp4_ste_enabled)):
         return None
     if bank.residency_device.type == "cuda":
-        return bank.residency_device
-    if bank.compute_device_override is not None and bank.compute_device_override.type == "cuda":
-        return bank.compute_device_override
-    if hidden_flat.device.type == "cuda":
-        return hidden_flat.device
-    return None
+        exec_dev = bank.residency_device
+    elif bank.compute_device_override is not None and bank.compute_device_override.type == "cuda":
+        exec_dev = bank.compute_device_override
+    elif hidden_flat.device.type == "cuda":
+        exec_dev = hidden_flat.device
+    else:
+        return None
+    # PyTorch `F.grouped_mm` requires SM90+ (Hopper/Blackwell); cleanly fall back on Ampere A100 / Ada SM8x!
+    major, _ = torch.cuda.get_device_capability(exec_dev)
+    if major < 9:
+        return None
+    return exec_dev
 
 
 def _unpack_chunk_3d(

@@ -13,7 +13,7 @@ COLAB_BIN="${COLAB_BIN:-/Users/tianrui6641/.local/bin/colab}"
 SESSION_NAME="${COLAB_SESSION_NAME:-q33-blackbox-dissect}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-120}"
-GPU_CANDIDATES="${GPU_CANDIDATES:-G4 A100 H100}"
+GPU_CANDIDATES="${GPU_CANDIDATES:-G4 H100 A100}"
 HF_RICH_PROBES="${HF_RICH_PROBES:-35}"
 OUT_LOCAL="${REPO_ROOT}/work/reports/qwen4_blackbox_v3"
 PHASE3_LOCAL="${REPO_ROOT}/work/reports/QWEN4_PHASE3_STATIC_WEIGHT_GEOMETRY_10240.json"
@@ -67,12 +67,18 @@ if [[ -f "${PHASE3_LOCAL}" ]]; then
 fi
 
 run_colab exec -s "${SESSION_NAME}" --timeout 0 <<PYEOF
-import os, subprocess
+import os, subprocess, sys
 def sh(cmd):
-    print(f"+ {cmd}", flush=True)
-    subprocess.run(cmd, shell=True, check=True)
+    print(f"+ {cmd.strip()}", flush=True)
+    proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Command failed (rc={rc}): {cmd.strip()[:160]}")
 
-sh("nvidia-smi --query-gpu=name,memory.total,power.limit --format=csv,noheader")
+sh("nvidia-smi --query-gpu=name,memory.total,power.limit,compute_cap --format=csv,noheader")
 sh("rm -rf /content/repo && git clone --depth 1 https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git /content/repo")
 sh("pip -q install -U 'transformers>=5.25.1' accelerate datasets safetensors huggingface_hub tiktoken")
 sh("""
