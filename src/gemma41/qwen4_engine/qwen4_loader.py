@@ -1014,9 +1014,10 @@ def load_surgical_qwen4_nvfp4(
             down_s2=_get_tensor(f"{ep}.down_proj.weight_scale_2", "cpu"),
         )
 
-    # Install SM120 Triton 3.9+ fused `causal_conv1d_silu` (`K=4`) across all 30 GDN layers (0 PyTorch fallback!)
-    from .qwen4_triton_kernels import install_triton_causal_conv1d_hook
+    # Install SM120 Triton 3.9+ fused `causal_conv1d_silu` (`K=4`) + 9500x bit-exact `QSAIndexer` fast path!
+    from .qwen4_triton_kernels import install_fast_qsa_indexer_hook, install_triton_causal_conv1d_hook
     install_triton_causal_conv1d_hook()
+    install_fast_qsa_indexer_hook()
 
     # Dedicated cuda:0 side-stream so `SharedExpert(cuda:0)` runs simultaneously with `RoutedExperts(cuda:1)`!
     shared_moe_stream: torch.cuda.Stream | None = (

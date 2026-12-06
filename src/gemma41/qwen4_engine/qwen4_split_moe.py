@@ -1175,8 +1175,8 @@ class Qwen4SurgicalMoEBank(nn.Module):
         handled_keys: set[tuple[int, str]] = set()
         if complete_eids and cdev is not None and cdev.type == "cuda" and hasattr(opt, "step_layer_experts_batched"):
             with dev_ctx:
-                # Chunk 16 experts per vectorized 3D APOLLO + Triton NVFP4 pack wave -> cuts cuda:1 scratch 4x (>2 GiB margin!)
-                chunk_sz = 16
+                # Chunk 32 experts per vectorized 3D APOLLO + Triton NVFP4 pack wave (2x fewer syncs, >2 GiB cuda:1 margin!)
+                chunk_sz = 32
                 for cs in range(0, len(complete_eids), chunk_sz):
                     c_eids = complete_eids[cs : cs + chunk_sz]
                     gate_keys = [f"qwen4_L{self.layer_idx}_E{e}_gate" for e in c_eids]

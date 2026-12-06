@@ -698,3 +698,30 @@ def test_gate10_systems_acceleration_bit_exact_parity() -> None:
     bank._accumulate_cpu_batch_into_prealloc([1, 3, 5, 7], g2, u2, d2)
     ref_sq3 = sum(float(v.float().pow(2).sum().item()) for v in bank._pending_grads.values())
     assert abs(bank.pending_grad_sq_norm() - ref_sq3) / (ref_sq3 + 1e-6) < 1e-5
+
+    # 5. Fast QSAIndexer bit-exact parity (`kv_length <= token_budget + compress_ratio - 1`) vs upstream loop
+    from gemma41.qwen4_engine.qwen4_triton_kernels import install_fast_qsa_indexer_hook
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp import modeling_qwen4_exp as mq
+
+    qcfg = Qwen4ExpTextConfig(
+        hidden_size=64,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+    )
+    idx_mod = mq.Qwen4ExpTextQSAIndexer(qcfg, layer_idx=3).to(dev, dtype=torch.bfloat16)
+    hx = torch.randn(1, 50, 64, device=dev, dtype=torch.bfloat16)
+    cos = torch.ones(1, 50, 16, device=dev, dtype=torch.bfloat16)
+    sin = torch.zeros(1, 50, 16, device=dev, dtype=torch.bfloat16)
+    # Packed 2-segment causal mask (doc1=[0..24], doc2=[25..49])
+    tril = torch.tril(torch.ones(50, 50, dtype=torch.bool, device=dev))
+    doc = torch.cat([torch.zeros(25, dtype=torch.long, device=dev), torch.ones(25, dtype=torch.long, device=dev)])
+    cmask_bool = (tril & (doc[:, None] == doc[None, :])).view(1, 1, 50, 50)
+    orig_fn = getattr(mq.Qwen4ExpTextQSAIndexer, "_orig_qsa_forward", mq.Qwen4ExpTextQSAIndexer.forward)
+    ref_mask = orig_fn(idx_mod, hx, (cos, sin), cmask_bool, None)
+    assert install_fast_qsa_indexer_hook() is True
+    fast_mask = idx_mod(hx, (cos, sin), cmask_bool, None)
+    assert torch.equal(fast_mask, ref_mask), "Fast QSAIndexer must be 100% bit-exact with upstream on packed causal masks!"

@@ -163,7 +163,14 @@ class MmapShardedFP8NGramEmbedding(nn.Module):
         self.shard_size = int(shard_size)
         self.embed_dim = int(embed_dim)
         self._slice_cache: dict[int, Any] = {}
+        self._io_pool: Any | None = None
         self.register_buffer("weight", torch.zeros(1, dtype=torch.bfloat16), persistent=False)
+
+    def _get_io_pool(self) -> Any:
+        if self._io_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._io_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="engram_mmap")
+        return self._io_pool
 
     def _get_slice(self, shard_idx: int) -> Any:
         cached = self._slice_cache.get(shard_idx)
@@ -181,19 +188,37 @@ class MmapShardedFP8NGramEmbedding(nn.Module):
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         orig_shape = indices.shape
         flat_ids = indices.reshape(-1).to("cpu", dtype=torch.long)
-        out = torch.empty((flat_ids.numel(), self.embed_dim), dtype=torch.bfloat16)
+        n_tot = flat_ids.numel()
+        out = torch.empty((n_tot, self.embed_dim), dtype=torch.bfloat16)
+        if n_tot == 0:
+            return out.reshape(*orig_shape, self.embed_dim)
         shard_ids = flat_ids // self.shard_size
         local_ids = flat_ids % self.shard_size
-        for sid in torch.unique(shard_ids).tolist():
-            mask = shard_ids == sid
-            pos = torch.where(mask)[0]
-            sl = self._get_slice(int(sid))
-            rows = local_ids[pos].tolist()
+        order = torch.argsort(shard_ids)
+        sorted_sids = shard_ids.index_select(0, order)
+        sorted_rows = local_ids.index_select(0, order)
+        uniq_s, cnts = torch.unique_consecutive(sorted_sids, return_counts=True)
+        ends = cnts.cumsum(0).tolist()
+        starts = [0] + ends[:-1]
+        tasks = [(int(sid), starts[i], ends[i]) for i, sid in enumerate(uniq_s.tolist())]
+        # Ensure slices are opened cleanly on main thread before parallel NVMe mmap reads
+        task_slices = [(self._get_slice(sid), a, b) for (sid, a, b) in tasks]
+        ws = self.weight_scale
+
+        def _fetch(item: tuple[Any, int, int]) -> None:
+            sl, a, b = item
+            rows = sorted_rows[a:b].tolist()
             try:
                 fetched = sl[rows]
             except Exception:
                 fetched = torch.stack([sl[int(r)] for r in rows], dim=0)
-            out[pos] = fetched.to(torch.bfloat16) * self.weight_scale
+            out.index_copy_(0, order[a:b], fetched.to(torch.bfloat16).mul_(ws))
+
+        if len(task_slices) >= 8:
+            list(self._get_io_pool().map(_fetch, task_slices))
+        else:
+            for item in task_slices:
+                _fetch(item)
         return out.reshape(*orig_shape, self.embed_dim)
 
 

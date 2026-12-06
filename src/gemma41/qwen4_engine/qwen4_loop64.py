@@ -455,18 +455,19 @@ class BiCorticalVerticalMHC(nn.Module):
         for lm in landmarks:
             t_v = _dequantize_landmark_fp8(lm, out_dtype=work_dt) if isinstance(lm, tuple) else lm.to(work_dt)
             bank_list.append(t_v.view(bsz, seq, self.hc_count, self.num_heads, self.head_dim))
-        bank = torch.stack(bank_list, dim=2)  # [B, T, K, S, H, dh] in BF16 (2x smaller than FP32!)
+        # Stack directly on `dim=4` (`[B, T, S, H, K, dh]`) so ALL attention scores & readout hit SM120 `matmul` with 0 6D einsum copies!
+        bank = torch.stack(bank_list, dim=4)  # [B, T, S, H, K, dh]
 
         h_rms = F.rms_norm(h_mh, (self.head_dim,))
         b_rms = F.rms_norm(bank, (self.head_dim,))
-        pq = self.hub_pseudo_q[hi].to(work_dt)
-        static_scores = torch.einsum("shd,btkshd->btshk", pq, b_rms).float() * (self.head_dim ** -0.5)
+        pq = self.hub_pseudo_q[hi].to(work_dt)  # [S, H, dh]
+        static_scores = torch.matmul(b_rms, pq.unsqueeze(-1)).squeeze(-1).float() * (self.head_dim ** -0.5)
         w_dt = self.q_proj.weight.dtype
-        dq = self.q_proj(h_rms.to(w_dt)).float()
-        dk = self.k_proj(b_rms.to(w_dt)).float()
-        dyn_scores = torch.einsum("btshr,btkshr->btshk", dq, dk) * (self.head_rank ** -0.5)
-        attn = F.softmax(static_scores + dyn_scores, dim=-1).to(work_dt)
-        c_vert = torch.einsum("btshk,btkshd->btshd", attn, bank).float().reshape(bsz, seq, self.hc_count, self.hidden_size)
+        dq = self.q_proj(h_rms.to(w_dt)).to(work_dt)  # [B, T, S, H, r]
+        dk = self.k_proj(b_rms.to(w_dt)).to(work_dt)  # [B, T, S, H, K, r]
+        dyn_scores = torch.matmul(dk, dq.unsqueeze(-1)).squeeze(-1).float() * (self.head_rank ** -0.5)
+        attn = F.softmax(static_scores + dyn_scores, dim=-1).to(work_dt)  # [B, T, S, H, K]
+        c_vert = torch.matmul(attn.unsqueeze(-2), bank).squeeze(-2).float().reshape(bsz, seq, self.hc_count, self.hidden_size)
         return self._apply_bpc_update(h_cur, c_vert, hub_idx=hi)
 
     def forward_bottom_up(
