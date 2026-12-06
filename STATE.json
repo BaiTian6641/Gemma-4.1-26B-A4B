@@ -1405,8 +1405,51 @@
               "BUG3_TOOL_CALL_STARVATION: Only 5/36,874 (0.013%) corpus records had native <tool_call> schema and _tokenize_chat_record never passed tools= to apply_chat_template.",
               "BUG4_TEMPLATE_CLONING_AND_HIDDEN_DUPS: qwen4_q2_v2_super_shards contained 4,397 (11.9%) dup user prompts (UW 62%, Voice 82%, Silicon 38%), and v4/v5 cloned ~6 hand-written templates x4/x5 while ignoring 3,140 real iverilog -g2012 compiling HDL circuits (92% pass rate!).",
               "BUG5_UNPACKED_MICROBATCHES: train_qwen4_omni_rsi.py sent 1 unpacked sample/microbatch instead of doc_ids block-diagonal packing (wasting 4x-6x real data exposure per step!).",
-              "BUG6_5GEN_CHAIN_DRIFT: Chaining Base->v1->v2->v3->v4->v5 accumulated ~900 shared-backbone steps on small synthetic mixes -> v6 restarts cleanly from pristine Base NVFP4 with 55K+ unique generalist-balanced zero-dup corpus!"
+              "BUG6_5GEN_CHAIN_DRIFT: Chaining Base->v1->v2->v3->v4->v5 accumulated ~900 shared-backbone steps on small synthetic mixes -> v6 restarts cleanly from pristine Base NVFP4 with 52K+ unique generalist-balanced zero-dup corpus!"
             ]
+          },
+          "v6_omni_clean_base_restart": {
+            "status": "running_stage1a_on_workstation",
+            "launched_at": "2026-12-06T14:08:16-06:00",
+            "workstation_pid": 3126085,
+            "log_path": "work/logs/v6_omni_clean.log",
+            "warmstart_from": "work/models/Qwen4-35B-A3B-NVFP4 (100% pristine Base NVFP4)",
+            "dual_blackwell_gpu_pytest": "15/15 PASSED in 8.94s (Gates 1..14 incl. post-</think> FTPO, doc_ids packing, frozen-backbone MoE grad anchor & ckpt backbone preservation)",
+            "corpus_manifest": {
+              "report_path": "work/reports/QWEN4_V6_OMNI_CORPUS_MANIFEST.json",
+              "total_unique_records_across_pools": 52244,
+              "dedup_dropped": {"exact": 40233, "near_minhash": 15394},
+              "poison_dropped": 16,
+              "contamination_dropped": 769,
+              "benchmark_contamination_leaks": 0,
+              "pool_sizes": {
+                "general_prose": 20206,
+                "stem": 15313,
+                "coding_terminal": 8734,
+                "hdl_verified_iverilog_g2012": 4139,
+                "long_context": 1424,
+                "native_tools": 1187,
+                "silicon_eda": 839,
+                "planning_comm": 402
+              },
+              "stage_bundles": {
+                "s1a_omni_foundation": {"records": 44991, "shards": 16, "max_drift_pct": 0.0415, "generalist_prose_pct": 36.7},
+                "s1b_coding_rtl_cartridge": {"records": 8978, "shards": 8, "lr_backbone": 0.0},
+                "s1c_planning_tool_cartridge": {"records": 4889, "shards": 6, "lr_backbone": 0.0},
+                "s2b_escape_rlhf_voice_orpo": {"pairs": 736, "all_enable_thinking_false": true}
+              }
+            },
+            "verified_step1_telemetry": {
+              "loss": 0.9987,
+              "aux_loss": 0.0835,
+              "packed_docs_per_step": 12,
+              "updated_expert_matrices": 5247,
+              "peak_vram_cuda0_gb": 15.36,
+              "live_vram_cuda0_gb": 13.09,
+              "cuda1_used_gb": 14.79,
+              "work_disk_gb": 269
+            },
+            "hf_release_gate": "strict_manual_review_after_all_10_benchmarks"
           }
         }
       }
