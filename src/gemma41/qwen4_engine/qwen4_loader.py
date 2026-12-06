@@ -547,12 +547,34 @@ class LoadedQwen4SurgicalBundle:
         weight_decay: float = 0.01,
         apollo_rank: int = 64,
         loop_lr_mult: float = 1.0,
+        loop_gate_lr_boost: float = 8.0,
+        loop_proj_lr_boost: float = 2.0,
     ) -> ApolloMergedOptimizer:
-        """Build `ApolloMergedOptimizer` enforcing exact AdamW on routers/HC/GDN-state/loop64 and APOLLO on large 2D matrices."""
+        """Build `ApolloMergedOptimizer` enforcing exact AdamW on routers/HC/GDN-state/loop64 and APOLLO on large 2D matrices.
+
+        Zero-initialized Q28.1 loop gates (`alpha_gate`, `hub_alpha_gates`, `gamma_bac`, `alpha_dyn`, `precision_logits`,
+        `act_logits`, `mp_iter_phase_emb`, `inhibit_raw`, `beta_inject`, `stream_gain`, `mix_logits`) receive a dedicated
+        zero-decay high-LR group (`loop_lr * loop_gate_lr_boost` when `loop_lr_mult > 1.0`) so bounded `tanh` gates can
+        open cleanly to `0.04-0.12` within 200-step RSI rounds instead of stalling at `0.002-0.005`.
+        """
         adamw_std: list[nn.Parameter] = []
         adamw_hc: list[nn.Parameter] = []
+        adamw_loop_gates: list[nn.Parameter] = []
         adamw_loop64: list[nn.Parameter] = []
         apollo_2d: list[nn.Parameter] = []
+        loop_gate_tokens = (
+            "alpha_gate",
+            "hub_alpha_gates",
+            "gamma_bac",
+            "alpha_dyn",
+            "precision_logits",
+            "act_logits",
+            "mp_iter_phase_emb",
+            "inhibit_raw",
+            "beta_inject",
+            "stream_gain",
+            "mix_logits",
+        )
 
         modules_to_scan: list[tuple[str, nn.Module]] = [("lm", self.lm), ("lm_head", self.lm_head)]
         if self.loop_controller is not None:
@@ -571,7 +593,10 @@ class LoadedQwen4SurgicalBundle:
                     pat in full_name for pat in PROTECT_EXACT_ADAMW_PATTERNS
                 )
                 if is_loop:
-                    adamw_loop64.append(p)
+                    if any(tok in full_name for tok in loop_gate_tokens):
+                        adamw_loop_gates.append(p)
+                    else:
+                        adamw_loop64.append(p)
                 elif is_hc:
                     adamw_hc.append(p)
                 elif is_protected:
@@ -589,11 +614,20 @@ class LoadedQwen4SurgicalBundle:
                 "lr": lr * self.freeze_cfg.hyper_connection_lr_mult,
                 "weight_decay": weight_decay,
             })
+        eff_gate_boost = float(loop_gate_lr_boost) if float(loop_lr_mult) > 1.0 else 1.0
+        eff_proj_boost = float(loop_proj_lr_boost) if float(loop_lr_mult) > 1.0 else 1.0
+        if adamw_loop_gates:
+            groups.append({
+                "params": adamw_loop_gates,
+                "kind": "adamw",
+                "lr": lr * float(loop_lr_mult) * eff_gate_boost,
+                "weight_decay": 0.0,
+            })
         if adamw_loop64:
             groups.append({
                 "params": adamw_loop64,
                 "kind": "adamw",
-                "lr": lr * float(loop_lr_mult),
+                "lr": lr * float(loop_lr_mult) * eff_proj_boost,
                 "weight_decay": weight_decay,
             })
         if apollo_2d:

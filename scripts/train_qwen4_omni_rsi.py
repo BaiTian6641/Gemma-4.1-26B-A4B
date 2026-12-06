@@ -494,6 +494,8 @@ def main() -> None:
                 "alpha_p2_abs_mean": round(float(ctrl.bridge_pass2.alpha_gate.detach().abs().mean().item()), 6),
                 "alpha_mp_sb8_abs_mean": round(float(ctrl.bridge_mp.alpha_gate.detach().abs().mean().item()), 6),
                 "alpha_mp_sb3_abs_mean": round(float(ctrl.bridge_mp_form.alpha_gate.detach().abs().mean().item()), 6),
+                "alpha_plan_abs_mean": round(float(ctrl.bridge_plan.alpha_gate.detach().abs().mean().item()), 6) if ctrl.bridge_plan is not None else 0.0,
+                "alpha_vert_abs_mean": round(float(ctrl.cortical_vertical_mhc.hub_alpha_gates.detach().abs().mean().item()), 6) if ctrl.cortical_vertical_mhc is not None else 0.0,
                 "asym_inhibit_beta_mean": round(sum(inhibit_vals) / max(1, len(inhibit_vals)), 4),
                 "asym_stream_beta": [round(float(x), 3) for x in ctrl.bridge_pass2.beta_inject.detach().tolist()],
             }
@@ -502,7 +504,8 @@ def main() -> None:
                 print(
                     f"[Stage1-Asym64] step={step}/{args.steps} loss={row['loss']:.4f} aux={row['spec_aux_loss']:.4f} "
                     f"vram={row['peak_vram_gb']:.2f}GB live={row['live_vram_gb']:.2f}GB exp={row['updated_experts']} "
-                    f"alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}) "
+                    f"alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}, "
+                    f"plan:{row['alpha_plan_abs_mean']:.5f}, vert:{row['alpha_vert_abs_mean']:.5f}) "
                     f"inh={row['asym_inhibit_beta_mean']:.3f} ({row['step_s']}s)",
                     flush=True,
                 )
