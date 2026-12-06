@@ -476,8 +476,8 @@ def generate_with_optional_steering(
     lm = bundle.lm
     lm_head = bundle.lm_head
     dev = bundle.device
-    hc_count = int(bundle.hc_count)
-    hidden_size = int(bundle.hidden_size)
+    hc_count = int(getattr(lm.config, "hc_count", 4))
+    hidden_size = int(getattr(lm.config, "hidden_size", 2048))
 
     prompt_str = tok.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True, enable_thinking=enable_thinking
@@ -562,8 +562,8 @@ def run_full_6exp_affective_mechinterp(
     lm = bundle.lm
     dev = bundle.device
     num_layers = len(lm.layers)
-    hc_count = int(bundle.hc_count)
-    hidden_size = int(bundle.hidden_size)
+    hc_count = int(getattr(lm.config, "hc_count", 4))
+    hidden_size = int(getattr(lm.config, "hidden_size", 2048))
 
     lm.eval()
     for b in bundle.moe_banks:
