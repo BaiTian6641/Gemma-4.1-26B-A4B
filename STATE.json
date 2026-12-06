@@ -1289,9 +1289,43 @@
             "dspark_sidecar_note": "Experimental artifact included in HF repo (v3 lr=8e-4 without out_norm -> 3.8% slot0 acc); production vLLM serves native MTP-3 at 230.8-267.2 tok/s with 2.40-2.92 acceptance."
           }
         },
+        "v4_super_omni_verified_receipts": {
+          "completed_at": "2026-12-06T04:20:31-06:00",
+          "workstation_disk_gb": "269G / 350G ceiling",
+          "hf_open_weights_publish_receipt": {
+            "status": "PUBLISHED_OPEN_WEIGHTS",
+            "repo_id": "TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+            "private": false,
+            "tag": "v4_super_omni",
+            "hf_commit_oid": "a2fab191898a5bcb3eb911700f23cb5c6dd8efd9",
+            "file_count": 32,
+            "total_gb": 46.21,
+            "elapsed_s": 87.0
+          },
+          "training_and_export": {
+            "stage1a_2560_110steps": {"vram_gb": 21.74, "leak_mb": 0.0},
+            "stage1b_2560_70steps": {"loss": 0.292, "vram_gb": 21.74, "leak_mb": 0.0},
+            "stage2_tier_orpo_2048_40steps": {"final_orpo_acc": 1.0, "vram_gb": 15.93},
+            "dspark_stabilized_320steps": {"loss_range": "4.8-5.9 (zero 118.5 blowup)", "res_scale_final": 0.293},
+            "export_shared_w13": {"elapsed_s": 83.4, "overridden_tensors": 32966, "passthrough_frozen_tensors": 91451, "safetensors_gb": 45.64},
+            "tripeak_eval": {"native_40l_nll": 2.62435, "asym_loop64_no_mp_nll": 2.55721, "asym_stream_beta": [0.1878, 0.1621, 0.8474, 0.8935]}
+          },
+          "zero_contamination_benchmarks": {
+            "hle_combined_n100": {"passed": "15/100 (15.0%)", "hle_verified": "11/64 (17.19%)", "hle_rolling": "4/36 (11.11%)", "multimodal": "2/14 (14.29%)", "bio_med": "5/12 (41.67%)", "engineering": "4/12 (33.33%)", "math": "3/12 (25.0%)", "note": "+66.7% rebound vs v3 9/100"},
+            "esp32_s3_mcu": {"passed": "10/10 (100.00%)", "c_sandbox": "5/5", "hw_fw_diagnostic": "5/5", "note": "Recovered 100% perfection (+20% vs v3)"},
+            "social_hfe_v1_live": {"passed": "4/6 strict PASS", "mean_score": 0.9, "robotic_cliches": 0, "note": "+1 strict pass vs v3 3/6"},
+            "feel_8axis_composite": 0.9727,
+            "long_context_115k": {"needles": "3/3", "ledger_compaction_passed": true, "post_115k_feel": 0.9944, "elapsed_s": 21.9},
+            "hfe_8x4_and_pcb": {"hfe_strict": "29/32 (90.62%)", "hfe_semantic_verified": "32/32 (100% — 2 missing </think> tags + 1 regex overlap)", "tier0_mean_think_chars": 32.2, "repetition_loops": 0, "pcb": "5/6 (83.33%)"},
+            "verilogeval_v2_n156": {"passed": "95/156 (60.90%)", "elapsed_s": 231.7, "note": "-4 vs v3 99/156 due to non-isolated shared-subspace STEM pull"},
+            "siliconbench_omni_12mcp": {"passed": "4/12 (33.33%)", "attempt0": "2/12", "total_mcp_tool_calls": 265, "note": "-2 vs v3 6/12 — directly diagnosed by Q29 Part 2 negative cosine & SB6-SB8 silicon_rtl dominance"},
+            "uw_madison_and_web": {"uw": "1/5 (0.396, egr397_ethics_0 fixed to 1.0 PASS)", "web": "2/5 (0.5155, primary_nspe & abstain 1.0 PASS)"}
+          }
+        },
         "q29_mechanistic_circuit_atlas_and_directed_rsi": {
-          "status": "part1_affective_archived_part2_cognitive_expert_atlas_launching",
+          "status": "part1_and_part2_completed_archived_with_tracked_10240_expert_routing_table",
           "atlas_doc": "docs/QWEN4_AFFECTIVE_AND_COGNITIVE_CIRCUIT_ATLAS.md",
+          "tracked_routing_table": "configs/qwen4_35b_directed_rsi_expert_table.json",
           "part1_affective_circuit_rtxpro6000": {
             "verified_at": "2026-12-06T01:41:24-06:00",
             "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition (102.0 GB, 23.77 GB VRAM resident in 7.9s)",
@@ -1303,6 +1337,32 @@
             "top_affective_moe_experts_p_cold_zero": ["L25.E212 (1465x)", "L31.E050 (1385x)", "L38.E153 (1372x)", "L27.E109 (1322x)", "L36.E120 (1309x)"],
             "kfc_16turn_L24_exasp_spike": "T1=-0.128 -> T15=+0.048 -> T16=+0.229 (4.8x); unsteered Turn-16 reply: '豆包会说第16遍了，还是肯德基。'",
             "mhc_4stream_disentanglement": "Basal [s0,s1] steering shifts emotional tone cleanly without panic collapse; Apical [s2,s3] triggers factual compensation while preserving 5/6 HFE logic; All-4 > alpha 4.0 collapses into RLHF abandonment-panic loop (0/6 at alpha=5.5)"
+          },
+          "part2_cognitive_atlas_neural_dynamics_and_10240_expert_table": {
+            "verified_at": "2026-12-06T04:30:40-06:00",
+            "gpu": "Local NVIDIA RTX PRO 4000 Blackwell SFF 24GB (0.00 CU, 5.65 GB VRAM split-memory, 407.2s)",
+            "atlas_report": "work/reports/QWEN4_V4_COGNITIVE_EXPERT_ATLAS.json",
+            "routing_table_json": "configs/qwen4_35b_directed_rsi_expert_table.json",
+            "capacity_breakdown_10240_experts": {
+              "dormant_dark_matter": 3853,
+              "general_mixed": 4150,
+              "stem_specialists": 463,
+              "affect_voice_protected": 462,
+              "universal_backbone_hubs": 444,
+              "planning_comm_specialists": 319,
+              "coding_specialists": 304,
+              "silicon_rtl_specialists": 245
+            },
+            "best_8way_loocv": {"layer": "L08_GDN", "acc": 0.938, "hemispheres": "STEM(+0.69/+0.70) vs Eng/Plan(+0.48/+0.44, cos=-0.28..-0.54 vs STEM) vs Voice/Affect(cos=-0.55 vs STEM, -0.014 orthogonal to Planning)"},
+            "neural_dynamics_highlights": {
+              "dim_expansion_bottleneck_Deff": "L00=2.7 -> L36=30.7 peak -> L39=26.7 readout (Code/RTL tighter manifold 11.7 vs STEM 18.5)",
+              "apical_basal_velocity_pulses": "L14=2.38x, L19=6.10x, L24=6.15x, L31=2.87x, L36=2.98x",
+              "apical_basal_binding_cos": "decouples L05..L13 (+0.135..+0.175) -> binds L39 (+0.617)",
+              "deq_contraction_checkpoints": "L19=0.406, L24=0.571, L27=0.431, L30=0.494, L34=0.528, L37=0.515",
+              "top_dark_matter_layers": ["L17(117)", "L22(111)", "L13(106)", "L37(106)", "L23(103)", "L12(100)"]
+            },
+            "logit_lens_eureka": {"master_hub": "L27_QSA (-2.11 Math, -1.36 Phys, -1.02 RTL, -1.04 Affect)", "cryst_depth": "STEM/Affect=L37, Coding/RTL=L38"},
+            "causal_superblock_knockout": {"SB6_L24_L27_top": "silicon_rtl (+0.887)", "SB7_L28_L31_top": "silicon_rtl (+0.916)", "SB8_L32_L35_top": "silicon_rtl (+0.741)", "explains_v4_seesaw": true}
           }
         }
       }

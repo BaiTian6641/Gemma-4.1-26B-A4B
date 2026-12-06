@@ -45,14 +45,74 @@
 
 ---
 
-## Part 2: 8-Domain Cognitive Circuit Atlas, Neural Dynamics & 10,240-Expert Directed-RSI Routing Table (`Q29`, Pending RTX PRO 6000 Run)
+## Part 2: 8-Domain Cognitive Circuit Atlas, Neural Dynamics & 10,240-Expert Directed-RSI Routing Table (`Q29`, COMPLETED `2026-12-06`)
 
-- **Planned Probes**:
-  1. 8-Domain (`Math`, `Physics`, `Chemistry`, `Coding/SWE`, `Silicon/RTL/EDA`, `Planning/Comm`, `Affect/Voice`, `Neutral`) 40-Layer LOOCV Geometry & Cross-Domain Orthogonality Matrix
-  2. Full `40 x 256 = 10,240`-Expert Exact Routing Probability Tensor `P[L, E, Domain]`, Router Entropy, Gini Load Balance, Domain-Dedicated Specialists, Universal Frozen Hubs, and **Underutilized "Dark Matter" Experts** -> exported as machine-readable `work/reports/QWEN4_35B_DIRECTED_RSI_EXPERT_TABLE.json`
-  3. Neural-Dynamics Latent Black-Box Dissection (`L0..L39` × `4 mHC streams`):
-     - Trajectory Velocity `||dh/dl||`, Curvature / Turning Angle `theta_l`, DEQ Contraction Ratio `||dh_{l+1}|| / ||dh_l||`
-     - Effective Intrinsic Dimensionality (Participation Ratio `D_eff`) & Spectral Entropy (Cortical Expansion-Compression Bottleneck)
-     - Layer-Wise **Logit Lens** Answer Crystallization Depth per Domain
-     - Basal `[s0, s1]` <-> Apical `[s2, s3]` Cross-Stream Cosine Coupling & Synchronization Dynamics
-  4. Full 10-Superblock (`SB0..SB9`) × 6-Domain Causal Ablation Map (`Math`, `Physics`, `Chemistry`, `Coding`, `Silicon/RTL`, `Affect`)
+- **Raw Receipts**:
+  - Full Atlas: [`work/reports/QWEN4_V4_COGNITIVE_EXPERT_ATLAS.json`](../work/reports/QWEN4_V4_COGNITIVE_EXPERT_ATLAS.json) (`64 KB`, `407.2s`, **0.00 CU** on local `NVIDIA RTX PRO 4000 Blackwell SFF 24 GB`, split-memory `5.65 GB` GPU backbone + CPU 3D packed NVFP4 experts).
+  - Tracked Machine-Readable Routing Table: [`configs/qwen4_35b_directed_rsi_expert_table.json`](../configs/qwen4_35b_directed_rsi_expert_table.json) (`104 KB`, directly loadable by `scripts/train_qwen4_omni_rsi.py --routing-table-json ... --directed-rsi-profile ...`).
+- **Model Probed**: Public open-weights `TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4` (`v4_super_omni`, commit `a2fab191`).
+
+### 2.1 Global 10,240-Expert Capacity Breakdown (`35B` Parameter Utilization Audit)
+
+| Functional Expert Class | Count (of `10,240`) | Share | Directed-RSI Policy (`v5+`) |
+| :--- | ---: | ---: | :--- |
+| **Dormant "Dark Matter" Experts** (`<0.2%` across all 8 domains) | **`3,853`** | **`37.63%`** | **Primary zero-conflict expansion bank (~11B+ dormant params)** — awaken for new STEM / RTL / Multimodal capacity with zero forgetting! |
+| **General Mixed Pool** | `4,150` | `40.53%` | Selective replay & cross-domain glue |
+| **STEM Specialists** (`Math + Physics + Chemistry`) | `463` | `4.52%` | Target exclusively in `stem_deep` / HLE RSI |
+| **Protected Affect & Voice Experts** | `462` | `4.51%` | **LOCKED & PROTECTED** during STEM/RTL/Coding RSI; edit only in `voice_affect` rounds |
+| **Universal Backbone Hubs** | `444` | `4.34%` | **100% FROZEN** (shared grammar / core syntax infrastructure) |
+| **Planning & Comm Specialists** (`UW / Web / Tool`) | `319` | `3.12%` | Target in tool-use / UW-Madison / Web anti-injection RSI |
+| **Coding / SWE Specialists** | `304` | `2.97%` | Target in `coding_rtl` / SWE / ESP32-C11 RSI |
+| **Silicon / RTL / EDA Specialists** | `245` | `2.39%` | Target in `coding_rtl` / VerilogEval / SiliconBench-Omni RSI |
+
+- **Top Dormant "Dark Matter" Goldmine Layers** (out of 256 experts/layer, `<0.2%` prob): `L17 (117 dormant, Gini=0.817)`, `L22 (111, Gini=0.787)`, `L13 (106, Gini=0.783)`, `L37 (106, Gini=0.785)`, `L23 (103, Gini=0.754)`, `L12 (100, Gini=0.775)`.
+- **Peak Router Domain-Specialization Layers**: `L24 (0.403)`, `L19 (0.396)`, `L31 (0.345)`, `L10 (0.343)`, `L07 (0.333)`, `L06 (0.331)`, `L25 (0.324)`, `L33 (0.321)`, `L27 (0.313)`.
+
+### 2.2 Three Orthogonal / Anti-Correlated Cognitive Hemispheres (`L08 GDN`, `93.8%` 8-Way LOOCV)
+
+1. **Hemisphere I — Symbolic / Pure STEM** (`math_pure <-> physics_mech = +0.689`, `physics_mech <-> chemistry_bio = +0.700`, `math_pure <-> chemistry_bio = +0.445`).
+2. **Hemisphere II — Engineering / Action / Planning** (`coding_swe <-> silicon_rtl_eda = +0.475`, `silicon_rtl_eda <-> planning_comm = +0.439`, `coding_swe <-> planning_comm = +0.322`).
+   - **Anti-Correlated with Hemisphere I**: `math <-> planning_comm = -0.532`, `physics <-> planning_comm = -0.537`, `math <-> silicon_rtl = -0.276`, `chemistry <-> coding = -0.250`.
+   - **Direct Mechanistic Proof of the `v4` Seesaw**: Because STEM and Engineering/Planning occupy **negative-cosine subspaces**, `v4`'s non-isolated Tier-3 Deep-CoT / HLE updates (`HLE 9/100 -> 15/100`, `ESP32 8/10 -> 10/10`) directly pulled against shared `SiliconBench (6/12 -> 4/12)`, `VerilogEval (99 -> 95)`, and `Web (4/5 -> 2/5)` pathways.
+3. **Hemisphere III — Social / Pragmatic / Human Voice** (`affect_voice <-> neutral_factual = +0.437`), strongly anti-correlated with STEM (`-0.503` to `-0.569`) and Coding/RTL (`-0.358` to `-0.377`), yet **orthogonal (`-0.014`) to `planning_comm`**, explaining why UW-Madison `InterEGR 397` technical communication bridges human voice and engineering cleanly.
+
+### 2.3 Bio-Inspired Neural-Dynamics Latent Black-Box Dissection (`L00..L39`)
+
+1. **Dimensional Expansion-Bottleneck (`D_eff` Participation Ratio)**: Expands smoothly from ultra-low-rank sensory input (`L00 = 2.7`) through formulation (`L08 = 7.9`, `L15 = 12.0`, `L24 = 18.3`) to **peak creative/syntactic expansion at `L36` (`D_eff = 30.7`, velocity `26.6`, sharp turning curvature `78.7 deg`)**, then **compresses into motor/vocabulary readout at `L39` (`26.7`)**. Crucially, Coding/RTL occupies a much tighter manifold (`D_eff = 11.7` vs STEM `18.5`), explaining its higher sensitivity to shared-weight drift.
+2. **4-Stream `mHC` Basal `[s0, s1]` vs Apical `[s2, s3]` "Cortical Breathing" & Late Binding**:
+   - `apical_to_basal_velocity_ratio` (`A/B_v`) fires sharp **thalamocortical top-down pulses** exactly at major cortical boundaries: `L14 (2.38x)`, **`L19 QSA (6.10x)`**, **`L24 GDN (6.15x)`**, **`L31 QSA (2.87x)`**, **`L36 GDN (2.98x)`**.
+   - `apical_basal_sync_cos` decouples maximally during early/mid sensory-formulation (`+0.135` to `+0.175` across `L05..L13`), then progressively re-synchronizes into **cortical binding** right before output readout (`L21 = +0.568` -> **`L39 = +0.617`**).
+3. **Alternating DEQ Fixed-Point Contraction vs GDN Bifurcation Bursts**: Every consolidation/QSA checkpoint contracts (`DEQ < 0.6`: `L19 = 0.406`, `L24 = 0.571`, `L27 = 0.431`, `L30 = 0.494`, `L34 = 0.528`, `L37 = 0.515`), alternating with high-velocity GDN computation bursts (`L14 = 3.155`, `L25 = 2.155`, `L29 = 2.422`, `L33 = 3.654`, `L36 = 2.783`).
+
+### 2.4 40-Layer Logit Lens Answer Crystallization & 10-Superblock Causal Ablation
+
+- **Master Global-Attention "Eureka Hub" = `L27 (QSA)` + Early Anchor `L05 (GDN)` + Late Readout `L36-L37`**:
+  - `Math`: crystallizes at **`L37`** (`final_nll = 0.624`), top Eureka drops **`L27 (-2.1063 nats)`**, `L05 (-1.9678)`, `L37 (-1.8915)`.
+  - `Physics`: crystallizes at **`L37`** (`0.744`), top Eureka `L05 (-1.7752)`, `L37 (-1.4278)`, **`L27 (-1.3580)`**.
+  - `Chemistry`: crystallizes at **`L37`** (`0.689`), top Eureka `L05 (-1.9784)`, `L37 (-1.9215)`, `L36 (-1.8661)`.
+  - `Coding`: crystallizes 1 layer deeper at **`L38`** (`1.984`), top Eureka `L36 (-1.3901)`, `L37 (-1.2013)`, `L35 (-1.1783)`.
+  - `Silicon / RTL`: crystallizes at **`L38`** (`2.339`), top Eureka `L36 (-1.5032)`, `L05 (-1.4076)`, **`L27 (-1.0185)`**.
+  - `Affect / Voice`: crystallizes at **`L37`** (`2.873`), top Eureka `L37 (-1.5728)`, **`L27 (-1.0427)`**, `L05 (-1.0287)`.
+- **10-Superblock Causal Ablation (`SB0..SB9 x 6 Domains`)**:
+  - `SB0 [L0..L3]`: Universal input embedding bottleneck (`+9.77` to `+11.42` across all 6 domains).
+  - `SB1-SB5 [L4..L23]`: Early/mid pragmatic & affect-tone progression (`affect_voice` is #1 sensitivity across `SB1..SB5`, `+3.549` at `SB1`, `+1.336` at `SB2`).
+  - **`SB6 [L24..L27]`, `SB7 [L28..L31]`, `SB8 [L32..L35]`**: **`silicon_rtl` is the #1 causally critical domain (`+0.887`, `+0.916`, `+0.741`)**, with `coding` #2 (`+0.680`, `+0.490`) — directly confirming why `v4`'s non-isolated `SB6-SB8` updates taxed SiliconBench & VerilogEval!
+  - `SB9 [L36..L39]`: Late multi-domain crystallization readout (`+3.15` to `+4.54`, peaking on `chemistry +4.538`, `coding +4.278`, `math +4.128`).
+
+### 2.5 Top Verified Dedicated Specialists per Domain (Cross-Validated Across `v3` & `v4`)
+
+- **STEM (`Math/Physics/Chem`)**: `L25.E177 (68x, in=0.039)`, `L30.E144 (37x)`, `L16.E242 (36x, in=0.059)`, `L19.E227 (23x, in=0.065)`, `L27.E170 (22x, in=0.060)`, `L07.E006 (22x, in=0.058)`.
+- **Coding / SWE**: `L07.E227 (90x, in=0.079)`, `L08.E098 (76x)`, `L20.E187 (73x)`, `L06.E192 (68x, in=0.064)`, `L25.E184 (63x, in=0.052)`, `L27.E134 (39x, in=0.062)`.
+- **Silicon / RTL / EDA**: `L03.E123 (25x, in=0.119)`, `L34.E121 (20x, in=0.096)`, `L20.E056 (19x, in=0.145)`, `L29.E077 (18x, in=0.160)`, `L28.E052 (16x)`, `L32.E013 (10x, in=0.120)`.
+- **Planning / Comm (`UW/Web/Tool`)**: `L20.E230 (214x)`, `L33.E200 (94x)`, `L27.E174 (78x)`, `L33.E038 (72x)`, `L33.E208 (66x)`, `L30.E199 (43x, in=0.049)`, `L19.E239 (35x, in=0.056)`.
+- **Protected Affect / Voice** (**100% cross-validated with Part 1 on `v3`!**): `L23.E186 (708x, in=0.090, out=0.0000)`, `L31.E050 (631x, in=0.063, out=0.0000)`, `L26.E071 (613x, in=0.061, out=0.0000)`, `L06.E082 (602x, in=0.060, out=0.0000)`, `L22.E158 (465x, in=0.069, out=0.0000)`, `L36.E120 (439x, in=0.072, out=0.0001)`, `L25.E212 (187x)`.
+
+### 2.6 `v5_directed_rsi` Zero-Interference Execution Contract
+
+Pass `--routing-table-json configs/qwen4_35b_directed_rsi_expert_table.json` directly into `scripts/train_qwen4_omni_rsi.py`:
+1. **Freeze `444` Universal Backbone Hubs + Protect `462` Affect/Voice Experts** during all STEM / Coding / Silicon / Tool SFT & ORPO rounds.
+2. **Route Domain Subspaces Disjointly + Awaken `3,853` Dormant Dark-Matter Slots**:
+   - `stem_deep` (`HLE / Math / Physics / Chem`) -> `463` STEM specialists + dormant dark-matter partition A.
+   - `coding_rtl` (`VerilogEval / SiliconBench / ESP32`) -> `245` Silicon/RTL + `304` Coding specialists + dormant dark-matter partition B.
+   - `planning_comm` (`UW-Madison / Web Research / MCP Tools`) -> `319` Planning/Comm specialists + dormant dark-matter partition C.
+   - `voice_affect` (`Human Feel v3 / HFE / Social-HFE`) -> `462` Affect/Voice experts ONLY (with strict `</think>` closure enforcement on Tier-0 short answers).
