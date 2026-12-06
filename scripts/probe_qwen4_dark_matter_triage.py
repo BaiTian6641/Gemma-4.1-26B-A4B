@@ -31,6 +31,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from gemma41.common import atomic_write_json
 from gemma41.qwen4_engine import load_surgical_qwen4_nvfp4
+from gemma41.qwen4_engine.qwen4_social_hfe_probe import preload_all_40_experts_to_single_gpu
 
 
 LONG_TAIL_PROBES: dict[str, list[str]] = {
@@ -81,6 +82,9 @@ def main() -> None:
         preload_core_experts_to_secondary=False,
         compile_cpu_packed_3d=True,
     )
+    if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / 1e9) >= 38.0:
+        vram_res = preload_all_40_experts_to_single_gpu(bundle)
+        print(f"[DarkMatterTriage] Single-GPU Full-Resident Mode: ALL 40 layers on cuda:0 ({vram_res:.2f} GB)!", flush=True)
     lm = bundle.lm
     tok = bundle.tokenizer
     lm.eval()

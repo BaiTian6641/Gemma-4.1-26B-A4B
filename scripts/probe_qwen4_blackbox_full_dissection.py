@@ -48,6 +48,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from gemma41.common import atomic_write_json
 from gemma41.qwen4_engine import load_surgical_qwen4_nvfp4
+from gemma41.qwen4_engine.qwen4_social_hfe_probe import preload_all_40_experts_to_single_gpu
 
 
 # Built-in 6-Dimension Stratified Seed Probe Matrix (strictly read-only; extensible via `--probe-jsonl` up to 50M tokens!)
@@ -118,10 +119,65 @@ def _js_divergence(p: torch.Tensor, q: torch.Tensor, eps: float = 1e-10) -> floa
     return float((0.5 * (kl_pm + kl_qm)).clamp_min(0.0).item())
 
 
+def _stream_rich_six_dim_hf_probes(per_source: int = 40) -> list[dict[str, Any]]:
+    """Stream diverse read-only multi-domain probe texts across all 6 dimensions (~200K-500K tokens on Colab)."""
+    try:
+        from datasets import load_dataset
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    # Strictly read-only public datasets spanning Multilingual, Science/Math, Code/HDL, General Prose, Agentic CLI
+    specs = [
+        ("HuggingFaceH4/ultrachat_200k", None, "train_sft", "E_reasoning_style", "prose:en_ultrachat"),
+        ("allenai/tulu-3-sft-mixture", None, "train", "E_reasoning_style", "prose:analytical_tulu3"),
+        ("nvidia/Nemotron-SFT-Science-v2", "rqa", "train", "D_code_rtl_math", "stem:science_rqa"),
+        ("nvidia/Nemotron-SFT-Science-v2", "syn_mcq", "train", "D_code_rtl_math", "stem:science_mcq"),
+        ("zhuyaoyu/CodeV-R1-dataset", "sft", "train", "D_code_rtl_math", "code:verilog_rtl"),
+        ("NousResearch/hermes-function-calling-v1", "func_calling", "train", "D_code_rtl_math", "format:json_tool_ops"),
+        ("nvidia/Nemotron-Terminal-Corpus", "skill_based_mixed", "train", "D_code_rtl_math", "code:linux_terminal_cli"),
+        ("openlanguagedata/flores_plus", "cmn_Hans", "dev", "A_multilingual", "lang:zh_parallel"),
+        ("openlanguagedata/flores_plus", "eng_Latn", "dev", "A_multilingual", "lang:en_parallel"),
+        ("openlanguagedata/flores_plus", "jpn_Jpan", "dev", "A_multilingual", "lang:ja_parallel"),
+        ("openlanguagedata/flores_plus", "kor_Hang", "dev", "A_multilingual", "lang:ko_parallel"),
+        ("openlanguagedata/flores_plus", "fra_Latn", "dev", "A_multilingual", "lang:fr_de_ru"),
+        ("openlanguagedata/flores_plus", "deu_Latn", "dev", "A_multilingual", "lang:fr_de_ru"),
+        ("openlanguagedata/flores_plus", "rus_Cyrl", "dev", "A_multilingual", "lang:fr_de_ru"),
+        ("openlanguagedata/flores_plus", "arb_Arab", "dev", "A_multilingual", "lang:ar_lowres"),
+    ]
+    for repo, cfg, sp, dim, tag in specs:
+        got = 0
+        try:
+            ds = load_dataset(repo, cfg, split=sp, streaming=True) if cfg else load_dataset(repo, split=sp, streaming=True)
+            for idx_r, row in enumerate(ds):
+                if got >= per_source or idx_r > per_source * 5:
+                    break
+                txt = ""
+                if isinstance(row.get("text"), str) and len(row["text"]) > 40:
+                    txt = row["text"]
+                elif isinstance(row.get("messages"), list):
+                    txt = "\n".join(str(m.get("content", "")) for m in row["messages"][:4] if isinstance(m, dict))
+                elif isinstance(row.get("conversations"), list):
+                    txt = "\n".join(str(m.get("content") or m.get("value") or "") for m in row["conversations"][:4] if isinstance(m, dict))
+                elif row.get("prompt") and row.get("response"):
+                    txt = f"{row['prompt']}\n{row['response']}"
+                txt = txt.strip()[:3200]
+                if len(txt) >= 60:
+                    out.append({"dim": dim, "tag": tag, "text": txt})
+                    got += 1
+        except Exception as e:
+            print(f"  [Q33-HFProbe] skip {repo} ({cfg}): {str(e)[:90]}", flush=True)
+            continue
+        if got:
+            print(f"  [Q33-HFProbe] {repo:40s} ({str(cfg or 'default'):14s}) -> {got:3d} docs ({tag})", flush=True)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Q33 Unified Phase 1+2+5 White-Box Blackbox Dissection for Qwen4-35B-A3B")
+    ap.add_argument("--hf-repo", type=str, default="local-inference-lab/Qwen4-35B-A3B-NVFP4", help="Optional HF repo auto-download if --model-dir missing")
     ap.add_argument("--model-dir", type=Path, default=REPO_ROOT / "work" / "models" / "Qwen4-35B-A3B-NVFP4")
     ap.add_argument("--probe-jsonl", type=Path, default=None, help="Optional external read-only JSONL probe corpus ({dim, tag, text})")
+    ap.add_argument("--hf-rich-probes", type=int, default=0, help="If >0, stream N docs/source across public HF 6-dim probes (~30-80 for 200K-500K tokens on Colab!)")
     ap.add_argument("--phase3-json", type=Path, default=REPO_ROOT / "work" / "reports" / "QWEN4_PHASE3_STATIC_WEIGHT_GEOMETRY_10240.json")
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "work" / "reports" / "qwen4_blackbox_v3")
     ap.add_argument("--device", type=str, default="cuda:0")
@@ -134,7 +190,14 @@ def main() -> None:
 
     t0 = time.perf_counter()
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if not (args.model_dir / "config.json").exists() and args.hf_repo:
+        from huggingface_hub import snapshot_download
+        print(f"[Q33-Dissect] Downloading `{args.hf_repo}` -> {args.model_dir}...", flush=True)
+        snapshot_download(repo_id=args.hf_repo, local_dir=str(args.model_dir), ignore_patterns=["*.pt"])
+
     probes = list(BUILTIN_SIX_DIM_PROBES)
+    if args.hf_rich_probes > 0:
+        probes.extend(_stream_rich_six_dim_hf_probes(per_source=int(args.hf_rich_probes)))
     if args.probe_jsonl is not None and args.probe_jsonl.exists():
         with args.probe_jsonl.open("r", encoding="utf-8") as f:
             for ln in f:
@@ -161,6 +224,9 @@ def main() -> None:
         preload_core_experts_to_secondary=False,
         compile_cpu_packed_3d=True,
     )
+    if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / 1e9) >= 38.0:
+        vram_res = preload_all_40_experts_to_single_gpu(bundle)
+        print(f"[Q33-Dissect] Single-GPU Full-Resident Mode: ALL 40 layers (10,240 NVFP4 experts) on cuda:0 ({vram_res:.2f} GB)!", flush=True)
     lm = bundle.lm
     lm_head = bundle.lm_head
     tok = bundle.tokenizer
@@ -527,14 +593,60 @@ def main() -> None:
         "schema": "qwen4_blackbox_dissection_summary_v3",
         "elapsed_s": round(time.perf_counter() - t0, 1),
         "total_tokens_probed": total_tokens,
+        "total_samples_probed": len(phase1_samples),
         "archetype_counts_10240": dict(archetype_counts),
-        "phase1_min_k_pp_samples": phase1_samples,
+        "phase1_by_tag_summary": {
+            tg: {
+                "n": sum(1 for x in phase1_samples if x["tag"] == tg),
+                "mean_min_k_pp": round(sum(x["min_k_pp"] for x in phase1_samples if x["tag"] == tg) / max(1, sum(1 for x in phase1_samples if x["tag"] == tg)), 4),
+                "mean_ppl": round(sum(x["ppl"] for x in phase1_samples if x["tag"] == tg) / max(1, sum(1 for x in phase1_samples if x["tag"] == tg)), 2),
+                "mean_routing_entropy": round(sum(x["mid_late_routing_entropy"] for x in phase1_samples if x["tag"] == tg) / max(1, sum(1 for x in phase1_samples if x["tag"] == tg)), 4),
+            }
+            for tg in tags
+        },
         "engram_l01_residual_share_by_tag": {k: round(sum(v) / len(v), 4) for k, v in sorted(engram_stats_by_tag.items()) if v},
         "phase5_engram_ablation": engram_ablation_report,
         "phase5_causal_csi": csi_report,
         "community_atlas_jsonl": str(jsonl_path),
     }
     atomic_write_json(args.out_dir / "QWEN4_BLACKBOX_DISSECTION_SUMMARY_V3.json", summary)
+
+    # Also write concise Human-Readable Community Handbook (Forward Layer View + Reverse Concept Lookup)
+    md = [
+        "# Qwen4-35B-A3B 社区黑盒拆解手册 (`Schema v3` — Phase 1+2+3+5 实测)",
+        "",
+        f"- **探针规模**：`{len(phase1_samples)}` 条样本 / **`{total_tokens:,}`** tokens（耗时 `{summary['elapsed_s']}s`）",
+        f"- **10,240 专家双维原型分布**：`{json.dumps(dict(archetype_counts), ensure_ascii=False)}`",
+        "",
+        "## 1. Phase 1 训练语料画像（Min-K%++ / PPL / 中高层路由熵 / `L01` Engram 占比）",
+        "",
+        "| 探针标签 | 样本数 | `Min-K%++` | 均值 PPL | 中高层路由熵 | `L01` Engram 残差占比 |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for tg, st in summary["phase1_by_tag_summary"].items():
+        eg = summary["engram_l01_residual_share_by_tag"].get(tg, 0.0)
+        md.append(f"| `{tg}` | {st['n']} | {st['mean_min_k_pp']:.4f} | {st['mean_ppl']:.2f} | {st['mean_routing_entropy']:.4f} | {eg:.4f} |")
+    if engram_ablation_report.get("cases"):
+        md.extend([
+            "",
+            "## 2. Phase 5A: `L01`（第 2 层）20.5B Engram 置零消融对照（Tier 1-4 角落知识）",
+            "",
+            "| 角落知识层级 | Engram ON PPL | Engram OFF PPL | `ΔPPL (%)` | 归属判定 |",
+            "| :--- | ---: | ---: | ---: | :--- |",
+        ])
+        for c in engram_ablation_report["cases"]:
+            md.append(f"| `{c['tag']}` | {c['ppl_engram_on']:.2f} | {c['ppl_engram_off']:.2f} | {c['delta_ppl_pct']:+.2f}% | `{c['classification']}` |")
+    if csi_report:
+        md.extend([
+            "",
+            "## 3. Phase 5B: 定向屏蔽因果特异度验证（`CSI = ΔPPL_target / ΔPPL_general`）",
+            "",
+            "| 概念簇 | 屏蔽专家 | 目标 `ΔPPL (%)` | 通用对照 `ΔPPL (%)` | `CSI` | 验证状态 |",
+            "| :--- | :--- | ---: | ---: | ---: | :--- |",
+        ])
+        for tn, ci in csi_report.items():
+            md.append(f"| `{tn}` | `{', '.join(ci['masked_experts'])}` | {ci['target_ppl_delta_pct']:+.2f}% | {ci['general_ppl_delta_pct']:+.2f}% | **{ci['causal_selectivity_index']:.2f}** | `{'VERIFIED' if ci['verified'] else 'WEAK'}` |")
+    (args.out_dir / "QWEN4_35B_COMMUNITY_EXPERT_MANUAL_V3.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     print(f"[Q33-Dissect] COMPLETE in {summary['elapsed_s']}s | archetypes={dict(archetype_counts)} | out={args.out_dir}", flush=True)
 
 
