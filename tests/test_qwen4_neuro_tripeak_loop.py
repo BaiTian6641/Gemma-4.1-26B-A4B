@@ -700,17 +700,18 @@ def test_gate10_systems_acceleration_bit_exact_parity() -> None:
     assert abs(bank.pending_grad_sq_norm() - ref_sq3) / (ref_sq3 + 1e-6) < 1e-5
 
     # 5. Fast QSAIndexer bit-exact parity (`kv_length <= token_budget + compress_ratio - 1`) vs upstream loop
+    from types import SimpleNamespace
     from gemma41.qwen4_engine.qwen4_triton_kernels import install_fast_qsa_indexer_hook
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
     from transformers.models.qwen4_exp import modeling_qwen4_exp as mq
 
-    qcfg = Qwen4ExpTextConfig(
+    qcfg = SimpleNamespace(
         hidden_size=64,
         indexer_n_heads=2,
         indexer_kv_heads=1,
         indexer_head_dim=16,
         indexer_budget=64,
         indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
     )
     idx_mod = mq.Qwen4ExpTextQSAIndexer(qcfg, layer_idx=3).to(dev, dtype=torch.bfloat16)
     hx = torch.randn(1, 50, 64, device=dev, dtype=torch.bfloat16)
