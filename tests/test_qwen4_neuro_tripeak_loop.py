@@ -859,7 +859,16 @@ def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
                 active_specialists_override=k_cap,
             )
             for li in range(12):
-                assert selected[li] == [], f"L{li} should stay frozen below L12"
+                row = per_layer[f"L{li}"]
+                if profile == "anti_sycophancy" and li >= 5:
+                    # Early L05..L11 surgical servility unlock: ONLY pure_servility_retrain allowed, 0 leaks!
+                    sel_e = set(selected[li])
+                    allowed_e = set(row.get("pure_servility_retrain", [])) - set(row["universal_backbone_hubs_freeze"]) - set(row.get("confident_empathy_wit_protected", []))
+                    assert sel_e == allowed_e, f"L{li} anti_sycophancy early unlock mismatch: {sel_e} vs {allowed_e}"
+                    assert not (sel_e & set(row["universal_backbone_hubs_freeze"]))
+                    assert not (sel_e & set(row.get("confident_empathy_wit_protected", [])))
+                else:
+                    assert selected[li] == [], f"L{li} should stay frozen below L12"
             for li in range(12, 40):
                 row = per_layer[f"L{li}"]
                 sel = set(selected[li])

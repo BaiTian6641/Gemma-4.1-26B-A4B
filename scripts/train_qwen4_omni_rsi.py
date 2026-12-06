@@ -593,15 +593,20 @@ def main() -> None:
             ch_txt = str(item["chosen"])
             rj_txt = str(item["rejected"])
             pair_has_think = ("<think>" in ch_txt and "</think>" in ch_txt) and ("<think>" in rj_txt and "</think>" in rj_txt)
+            base_msgs = (
+                list(item["history"])
+                if isinstance(item.get("history"), list) and item["history"]
+                else [{"role": "user", "content": item["prompt"]}]
+            )
             ch_pair = _tokenize_chat_record(
                 tok,
-                {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": ch_txt}]},
+                {"messages": base_msgs + [{"role": "assistant", "content": ch_txt}]},
                 args.max_seq_len,
                 force_enable_thinking=pair_has_think,
             )
             rj_pair = _tokenize_chat_record(
                 tok,
-                {"messages": [{"role": "user", "content": item["prompt"]}, {"role": "assistant", "content": rj_txt}]},
+                {"messages": base_msgs + [{"role": "assistant", "content": rj_txt}]},
                 args.max_seq_len,
                 force_enable_thinking=pair_has_think,
             )

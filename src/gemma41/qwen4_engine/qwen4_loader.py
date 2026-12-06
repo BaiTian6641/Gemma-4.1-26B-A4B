@@ -310,6 +310,24 @@ class LoadedQwen4SurgicalBundle:
         r_idx = max(0, int(subspace_round))
         for li, bank in enumerate(self.moe_banks):
             if li < self.freeze_cfg.freeze_layers_below:
+                # Special Phase-B "Escape Native RLHF" surgical unlock:
+                # Under `anti_sycophancy`, ONLY unfreeze the 4-8 `pure_servility_retrain` switches in L05..L11
+                # (e.g. L06.E212 15.2x knee-jerk apology trigger) while keeping 97% of L05..L11
+                # (all universal hubs, confident twin L06.E018, STEM/Coding/RTL experts) 100% bit-exact frozen!
+                if directed_rsi_profile == "anti_sycophancy" and li >= 5 and f"L{li}" in routing_per_layer:
+                    rl_early = routing_per_layer[f"L{li}"]
+                    u_early = set(int(e) for e in rl_early.get("universal_backbone_hubs_freeze", []))
+                    c_early = set(int(e) for e in rl_early.get("confident_empathy_wit_protected", []))
+                    s_early = [
+                        int(e) % bank.num_experts
+                        for e in rl_early.get("pure_servility_retrain", [])
+                        if int(e) not in u_early and int(e) not in c_early
+                    ]
+                    if s_early:
+                        eids_early = sorted(set(s_early))
+                        bank.configure_trainable_specialists(eids_early, optimizer=self.expert_optimizer)
+                        selected[li] = eids_early
+                        continue
                 bank.freeze_all_experts()
                 selected[li] = []
                 continue
