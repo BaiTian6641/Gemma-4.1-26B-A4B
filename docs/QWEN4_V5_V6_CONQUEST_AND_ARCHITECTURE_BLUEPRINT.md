@@ -74,3 +74,32 @@ Our `Q29 Part 2` Neural-Dynamics black-box dissection gave us the FIRST direct e
 1. **ACTIVE NOW (`v5_directed_rsi`, `PID 3068773`)**: 3-round physically isolated training (`coding_rtl 48/256` -> `planning_comm 48/256` -> `anti_sycophancy 32/256 + L05..L11 pure_servility ONLY`) -> Export -> ALL 10 Zero-Contamination Benchmarks (incl. fixed HLE grader + `24K` bonus check + `Social-HFE v1` + `AntiSyc-12 v1`).
 2. **NEXT (`v5.1` Release Gate)**: Compare `v5` across ALL 10 benchmarks vs `v3` & `v4`; publish to `TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4` ONLY upon confirmed net dominance across STEM, Silicon/RTL, Web/UW, and Anti-Sycophancy!
 3. **FOLLOW-ON (`v6_pulse_omni` — `Q30`)**: Implement HBM-resident `k=32` trainable expert cache (`2.5x-4x` faster single-GPU QAT), annealed Dark-Matter router awakening, Pulse-Aligned `BiCorticalVerticalMHC` landmarks `[5, 14, 19, 24, 27, 31, 34, 36]`, and live vLLM `TriPeak + OuroHazardQExit` inference plugin!
+
+---
+
+## 6. `Q32` Architecture & Dataset Deep Audit: Live vLLM Bio-Cortical Plugin, `BiCorticalVerticalMHC v2`, Shadow-Twin Triage & Small-Model Defect Matrix (`v6.1 / v7`)
+
+### 6.1 Empirical Audit of the `~11B` Dark-Matter Experts (`3,853 / 10,240`) & GDN-2 Verdict
+- **Weight-Spectrum Proof (`Base NVFP4`, 10-layer CPU read-only scan)**:
+  - `dormant_dark_matter_pool` (`n=320` sampled): `down_s2_med = 1.188e-04` (identical to active `affect_voice_protected`), `near_zero(<25% med) = 0/320`, `router_norm = 0.978` (sharper than active `0.890`), max router cosine to active experts = `mean 0.758 / med 0.776 / max 0.962`.
+  - **Action (`v6.1`)**: Run a 2-min multilingual + rare-token + domain-centroid probe to split dormant experts into **Protected Long-Tail Engrams (`cos < 0.55`)** vs **Recruitable Shadow Twins (`cos 0.78..0.96`)**, recruiting ONLY Shadow Twins with orthogonal gradient growth so newly awakened capacity diverges constructively from sibling active experts.
+- **GDN-2 Verdict**: `Qwen4 L00..L39` uses coupled scalar `GDN-1` (`A_log (32,)`, `in_proj_a/b (32, 2048)`). **Do NOT hot-swap to NeurIPS 2026 `GDN-2` / `Stable GDN-2`** on pretrained post-training (native `10x QSA` already covers `115.6K` retrieval at `3/3`, whereas GDN-2 requires `5B-20B+` continual pretraining tokens and custom kernels). Reserve `Stable GDN-2` / `DeltaProduct` for from-scratch pretraining only.
+
+### 6.2 `BiCorticalVerticalMHC v2` + Live vLLM PP=2 (`24 + 16`) Inference Plugin Design
+Current `BiCorticalVerticalMHC` (`src/gemma41/qwen4_engine/qwen4_loop64.py`) has 4 structural bottlenecks that `v6.1` + a dedicated **vLLM Custom Qwen4 Plugin** directly eliminate:
+1. **Inference Activation (Zero-PCIe RTX 5070 Ti Co-Design)**: Today `qwen4_loop64_controller.pt` is exported as a sidecar ignored by vanilla vLLM. Under our asymmetric PP=2 split (`L0..L23` on RTX PRO 4000 24GB, `L24..L39` on **RTX 5070 Ti 16GB 350W / 896 GB/s**):
+   - Stage 0 sends only a `~24 KB/tok` FP8 landmark packet `[L05, L14, L19]` + `z_thal [64]` across PCIe.
+   - Stage 1 runs `[L24, L27, L31, L34, L36]` Bottom-Up `Block-MHAR` (`<0.2 ms/tok` on 100% of tokens!), `ACC Apical-vs-Basal Conflict Monitor`, `Cerebellar Free-Energy Verifier`, Top-Down `bPC`, and `1..3` extra `SB8 [L32..L35]` SFA anti-redundancy loops **100% resident on RTX 5070 Ti with ZERO PCIe round-trips**!
+2. **Compartment-Split Bottleneck Widening (`64 -> 192`, `~10 MB`)**: Replace single `8192 -> 64` (128:1) Top-Down and dendritic projections with compartment-aware Basal `[s0,s1]` + Apical `[s2,s3]` projectors (`rank=192`), and replace vertical Sinkhorn `B_4` with closed-form `oHC` `SO(4)` unit-quaternion rotations.
+3. **Always-On Bottom-Up Vertical Recall + Explicit `bPC` Self-Supervised Loss**: Run Bottom-Up vertical recall on 100% of forward passes (even fast 40L dialogue), and add local `0.02 * MSE(RMSNorm(h_hat_td), RMSNorm(h_cur.detach()))` during training so `||err_norm||` becomes a calibrated free prediction-error detector at inference!
+4. **Embedded Math/Logic Latent Verification (`L27` + `SB8 [L32..L35]`)**: Combine (a) DEQ contraction residual `||h^(r) - h^(r-1)|| / ||h^(r-1)||`, (b) Logit-Lens Tsallis entropy, (c) `bPC` prediction error + `V_err` counterfactual head, and (d) zero-param **ACC Conflict `KL(p_Apical || p_Basal)`** to dynamically trigger `SB8` SFA re-verification only on hard/conflicting tokens while keeping casual chat at 40L native speed!
+
+### 6.3 Small-Model (3B-Active) Core Defect Matrix & Inference-Plugin + Data Countermeasures
+| Small-Model Structural Defect | Inference-Engine Plugin Countermeasure | `v6.1` Dataset Patch Countermeasure |
+| :--- | :--- | :--- |
+| **1. Multi-Constraint Working-Memory Drop** (`>=4` simultaneous rules, e.g. UW/PCB) | Persistent cross-token `128-dim` **Thalamic Working-Memory Latch** refreshed at `L27 (QSA)` | `+1,500` multi-constraint & **negative-constraint** adversarial drills (`zero <li>`, strict JSON, exact sentence budgets, inverse pairs) |
+| **2. Confident Hallucination & Low Calibration** | `L27 vs L39` Logit-Lens divergence + `ACC` conflict triggers `SB8` re-check or `<tool_call>` abstention | `+1,000` bilingual **ambiguous-prompt clarification & honest abstention** ("ask 1-2 sharp questions / admit unknown cleanly") |
+| **3. `<think>` Degeneration Loops & Premature Stopping** (31% trunc + 13% early-stop on HLE) | Live `L27` hidden cosine stagnation monitor (`>0.94` -> SFA pivot) + energy-gated `</think>` guard | `+2,000-3,000` **sandbox-verified counterfactual self-correction & mid-thought backtracking** traces (`SymPy` / `iverilog` / Linux) |
+| **4. Exact Multi-Digit Arithmetic / Bitwise / Matrix Fragility** | Sub-10ms persistent inline **Python/SymPy Micro-Sandbox TIR** hook inside plugin | Teach exact arithmetic humility (`>3-digit` / matrix / unit-chain -> verify via Python or substitution) |
+| **5. Multi-Turn Induction-Head Self-Imitation** (`KFC x15` verbatim loop) | Cross-turn n-gram overlap monitor -> mild `L24..L31` Basal freshness jitter / dampening | Multi-turn messy realistic bilingual conversations with topic pivots |
+| **6. Bilingual Depth Asymmetry & Frozen VLM Reasoning** | Keep native Qwen4 vision + `TriPeak` routing on image tokens | `+4,000-6,000` **native non-translationese Chinese prose/humanities/logic/writing** + `+1,500-2,500` zero-contamination VLM chart/circuit/UI reasoning (`visual top-4`) |
