@@ -48,8 +48,13 @@ def main() -> None:
         preload_core_experts_to_secondary=False,
         compile_cpu_packed_3d=True,
     )
-    vram_gb = preload_all_40_experts_to_single_gpu(bundle)
-    print(f"[Q29-Atlas] All 40 layers (10,240 NVFP4 experts) resident on cuda:0: {vram_gb:.2f} GB in {time.perf_counter() - ld0:.1f}s!", flush=True)
+    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+    if total_vram_gb >= 38.0:
+        vram_gb = preload_all_40_experts_to_single_gpu(bundle)
+        print(f"[Q29-Atlas] All 40 layers (10,240 NVFP4 experts) resident on cuda:0: {vram_gb:.2f} GB in {time.perf_counter() - ld0:.1f}s!", flush=True)
+    else:
+        vram_gb = round(torch.cuda.memory_allocated(0) / 1e9, 2)
+        print(f"[Q29-Atlas] Split-memory mode ({total_vram_gb:.1f} GB GPU): backbone {vram_gb:.2f} GB VRAM + CPU 3D packed NVFP4 experts in {time.perf_counter() - ld0:.1f}s!", flush=True)
 
     atlas, table = run_full_cognitive_atlas_and_expert_routing(bundle)
     atlas["gpu_name"] = torch.cuda.get_device_name(0)

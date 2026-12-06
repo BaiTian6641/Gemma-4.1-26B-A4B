@@ -280,21 +280,29 @@ class LoadedQwen4SurgicalBundle:
         per_layer_specialists: dict[int, list[int]] | None = None,
         *,
         probe_report_path: Path | None = None,
+        routing_table_path: Path | None = None,
+        directed_rsi_profile: str = "omni_balanced",
         subspace_round: int = 0,
     ) -> dict[int, list[int]]:
         """Promote `Top-64/256` specialist experts in `L12..L39`; freeze `L0..L11` & untouched generalists.
 
-        Supports `Q28` Orthogonal Specialist Subspace Rotation (`subspace_round >= 1`):
-          - `round=0`: Base 64 experts (`all_order[0:64]`, bit-exact match to `scaleup_v2`)
-          - `round=1`: 32 core anchors (`all_order[0:32]`) + 32 fresh orthogonal specialists (`all_order[64:96]`) -> `96/256` cumulative!
-          - `round=2`: 32 core anchors (`all_order[0:32]`) + 32 fresh orthogonal specialists (`all_order[96:128]`) -> `128/256` (50%!) cumulative!
-        Zero extra GPU VRAM or CPU grad-slab RAM per round because only 64 experts are actively trainable per round!
+        Supports BOTH:
+          1. `Q29` Directed-RSI Expert Routing Table (`routing_table_path` -> `QWEN4_35B_DIRECTED_RSI_EXPERT_TABLE.json`):
+             Hard-protects `universal_backbone_hubs_freeze` and (for STEM/Code/RTL profiles) `affect_voice_protected`,
+             while surgically selecting exact domain specialists + dormant "Dark Matter" spare experts!
+          2. `Q28` Orthogonal Specialist Subspace Rotation (`subspace_round >= 1` when `routing_table_path is None`):
+             `round=0` -> 64/256, `round=1` -> 96/256, `round=2` -> 128/256 (50% cap) with 0 extra GPU VRAM!
         """
         selected: dict[int, list[int]] = {}
         probe_mp: dict[str, list[int]] = {}
         if probe_report_path is not None and probe_report_path.exists():
             rep = json.loads(probe_report_path.read_text(encoding="utf-8"))
             probe_mp = rep.get("top16_math_physics_specialist_experts_L12_L39", {})
+
+        routing_per_layer: dict[str, Any] = {}
+        if routing_table_path is not None and routing_table_path.exists():
+            rt_obj = json.loads(routing_table_path.read_text(encoding="utf-8"))
+            routing_per_layer = rt_obj.get("per_layer", {})
 
         k_active = int(self.freeze_cfg.active_specialists_per_layer)
         r_idx = max(0, int(subspace_round))
@@ -305,6 +313,58 @@ class LoadedQwen4SurgicalBundle:
                 continue
             if per_layer_specialists is not None and li in per_layer_specialists:
                 eids = sorted({int(e) for e in per_layer_specialists[li]})[:k_active]
+            elif f"L{li}" in routing_per_layer:
+                # Q29 Directed-RSI Routing Table mode: protect universal hubs & affective experts, recruit domain + dark-matter!
+                rl = routing_per_layer[f"L{li}"]
+                univ_freeze = set(int(e) for e in rl.get("universal_backbone_hubs_freeze", [])[:12])
+                aff_prot = set(int(e) for e in rl.get("affect_voice_protected", [])[:8])
+                stem_p = [int(e) for e in rl.get("stem_math_phys_chem_top16", [])]
+                code_p = [int(e) for e in rl.get("coding_swe_top16", [])]
+                rtl_p = [int(e) for e in rl.get("silicon_rtl_eda_top16", [])]
+                plan_p = [int(e) for e in rl.get("planning_comm_top16", [])]
+                aff_p = [int(e) for e in rl.get("affect_voice_protected", [])]
+                dark_p = [int(e) for e in rl.get("dormant_dark_matter_pool", [])]
+
+                if directed_rsi_profile == "voice_affect":
+                    protect = univ_freeze
+                    pools = [(aff_p, 12), (plan_p, 12), (dark_p, 40)]
+                elif directed_rsi_profile == "stem_deep":
+                    protect = univ_freeze | aff_prot
+                    pools = [(stem_p, 24), (dark_p, 32), (plan_p, 8)]
+                elif directed_rsi_profile == "coding_rtl":
+                    protect = univ_freeze | aff_prot
+                    pools = [(code_p, 18), (rtl_p, 18), (dark_p, 28)]
+                elif directed_rsi_profile == "dark_matter_only":
+                    protect = univ_freeze | aff_prot
+                    pools = [(dark_p, k_active)]
+                else:
+                    # Default `omni_balanced`: exact Q29 table recommendation rotated cleanly by `r_idx`
+                    protect = univ_freeze | aff_prot
+                    dark_rot = dark_p[r_idx * 8 :] + dark_p[: r_idx * 8] if dark_p else []
+                    pools = [(stem_p, 18), (code_p, 12), (rtl_p, 12), (plan_p, 8), (dark_rot, 16)]
+
+                picked_d: list[int] = []
+                seen_d: set[int] = set()
+                for pool, quota in pools:
+                    added = 0
+                    for e in pool:
+                        ei = e % bank.num_experts
+                        if ei not in seen_d and ei not in protect:
+                            picked_d.append(ei)
+                            seen_d.add(ei)
+                            added += 1
+                            if added >= quota or len(picked_d) >= k_active:
+                                break
+                    if len(picked_d) >= k_active:
+                        break
+                # Deterministic fallback fill if pools had fewer than k_active non-protected experts
+                cand = (li * 37 + r_idx * 31) % bank.num_experts
+                while len(picked_d) < k_active:
+                    if cand not in seen_d and cand not in protect:
+                        picked_d.append(cand)
+                        seen_d.add(cand)
+                    cand = (cand + 7) % bank.num_experts
+                eids = sorted(picked_d[:k_active])
             else:
                 # Full deterministic 256-expert ordering seeded by empirical Math/Physics probe + coprime stride 7!
                 all_order: list[int] = []
