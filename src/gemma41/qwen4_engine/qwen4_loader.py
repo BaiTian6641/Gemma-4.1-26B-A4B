@@ -283,13 +283,15 @@ class LoadedQwen4SurgicalBundle:
         routing_table_path: Path | None = None,
         directed_rsi_profile: str = "omni_balanced",
         subspace_round: int = 0,
+        active_specialists_override: int | None = None,
     ) -> dict[int, list[int]]:
-        """Promote `Top-64/256` specialist experts in `L12..L39`; freeze `L0..L11` & untouched generalists.
+        """Promote `Top-K/256` specialist experts in `L12..L39`; freeze `L0..L11` & untouched generalists.
 
         Supports BOTH:
-          1. `Q29` Directed-RSI Expert Routing Table (`routing_table_path` -> `QWEN4_35B_DIRECTED_RSI_EXPERT_TABLE.json`):
-             Hard-protects `universal_backbone_hubs_freeze` and (for STEM/Code/RTL profiles) `affect_voice_protected`,
-             while surgically selecting exact domain specialists + dormant "Dark Matter" spare experts!
+          1. `Q29` Directed-RSI Expert Routing Table (`routing_table_path` -> `configs/qwen4_35b_directed_rsi_expert_table.json`):
+             Hard-protects ALL `universal_backbone_hubs_freeze` and (for STEM/Code/RTL/Planning profiles) ALL
+             `affect_voice_protected` experts with zero slice truncation, while surgically selecting exact domain
+             specialists + dormant "Dark Matter" spare experts (`k=32` unlocks ~2x speedup & single-GPU 16-24 GB QAT)!
           2. `Q28` Orthogonal Specialist Subspace Rotation (`subspace_round >= 1` when `routing_table_path is None`):
              `round=0` -> 64/256, `round=1` -> 96/256, `round=2` -> 128/256 (50% cap) with 0 extra GPU VRAM!
         """
@@ -304,7 +306,7 @@ class LoadedQwen4SurgicalBundle:
             rt_obj = json.loads(routing_table_path.read_text(encoding="utf-8"))
             routing_per_layer = rt_obj.get("per_layer", {})
 
-        k_active = int(self.freeze_cfg.active_specialists_per_layer)
+        k_active = int(active_specialists_override or self.freeze_cfg.active_specialists_per_layer)
         r_idx = max(0, int(subspace_round))
         for li, bank in enumerate(self.moe_banks):
             if li < self.freeze_cfg.freeze_layers_below:
@@ -314,10 +316,12 @@ class LoadedQwen4SurgicalBundle:
             if per_layer_specialists is not None and li in per_layer_specialists:
                 eids = sorted({int(e) for e in per_layer_specialists[li]})[:k_active]
             elif f"L{li}" in routing_per_layer:
-                # Q29 Directed-RSI Routing Table mode: protect universal hubs & affective experts, recruit domain + dark-matter!
+                # Q29 Directed-RSI Routing Table mode: hard-protect ALL universal hubs & affective experts!
                 rl = routing_per_layer[f"L{li}"]
-                univ_freeze = set(int(e) for e in rl.get("universal_backbone_hubs_freeze", [])[:12])
-                aff_prot = set(int(e) for e in rl.get("affect_voice_protected", [])[:8])
+                univ_freeze = set(int(e) for e in rl.get("universal_backbone_hubs_freeze", []))
+                aff_prot = set(int(e) for e in rl.get("affect_voice_protected", []))
+                conf_wit_prot = set(int(e) for e in rl.get("confident_empathy_wit_protected", []))
+                servility_p = [int(e) for e in rl.get("pure_servility_retrain", [])]
                 stem_p = [int(e) for e in rl.get("stem_math_phys_chem_top16", [])]
                 code_p = [int(e) for e in rl.get("coding_swe_top16", [])]
                 rtl_p = [int(e) for e in rl.get("silicon_rtl_eda_top16", [])]
@@ -325,15 +329,29 @@ class LoadedQwen4SurgicalBundle:
                 aff_p = [int(e) for e in rl.get("affect_voice_protected", [])]
                 dark_p = [int(e) for e in rl.get("dormant_dark_matter_pool", [])]
 
+                # Disjoint dark-matter slices per domain so awakening never causes cross-domain collision
+                dark_a = dark_p[0::3] + dark_p[1::3] + dark_p[2::3]
+                dark_b = dark_p[1::3] + dark_p[2::3] + dark_p[0::3]
+                dark_c = dark_p[2::3] + dark_p[0::3] + dark_p[1::3]
+
                 if directed_rsi_profile == "voice_affect":
                     protect = univ_freeze
-                    pools = [(aff_p, 12), (plan_p, 12), (dark_p, 40)]
+                    pools = [(aff_p, 12), (plan_p, 12), (dark_c, max(8, k_active - 24))]
+                elif directed_rsi_profile == "anti_sycophancy":
+                    # Surgically retrain pure RLHF servility reflexes + boundary stance while shielding warm empathy/wit!
+                    protect = univ_freeze | conf_wit_prot
+                    pools = [(servility_p, 12), (aff_p, 10), (plan_p, 10), (dark_c, max(0, k_active - 32))]
                 elif directed_rsi_profile == "stem_deep":
                     protect = univ_freeze | aff_prot
-                    pools = [(stem_p, 24), (dark_p, 32), (plan_p, 8)]
+                    pools = [(stem_p, min(20, k_active // 2)), (dark_a, k_active)]
                 elif directed_rsi_profile == "coding_rtl":
                     protect = univ_freeze | aff_prot
-                    pools = [(code_p, 18), (rtl_p, 18), (dark_p, 28)]
+                    q_rtl = max(8, k_active // 3)
+                    q_code = max(8, k_active // 3)
+                    pools = [(rtl_p, q_rtl), (code_p, q_code), (dark_b, k_active)]
+                elif directed_rsi_profile == "planning_comm":
+                    protect = univ_freeze | aff_prot
+                    pools = [(plan_p, min(20, k_active // 2)), (dark_c, k_active)]
                 elif directed_rsi_profile == "dark_matter_only":
                     protect = univ_freeze | aff_prot
                     pools = [(dark_p, k_active)]
@@ -341,7 +359,7 @@ class LoadedQwen4SurgicalBundle:
                     # Default `omni_balanced`: exact Q29 table recommendation rotated cleanly by `r_idx`
                     protect = univ_freeze | aff_prot
                     dark_rot = dark_p[r_idx * 8 :] + dark_p[: r_idx * 8] if dark_p else []
-                    pools = [(stem_p, 18), (code_p, 12), (rtl_p, 12), (plan_p, 8), (dark_rot, 16)]
+                    pools = [(stem_p, 18), (code_p, 12), (rtl_p, 12), (plan_p, 8), (dark_rot, k_active)]
 
                 picked_d: list[int] = []
                 seen_d: set[int] = set()

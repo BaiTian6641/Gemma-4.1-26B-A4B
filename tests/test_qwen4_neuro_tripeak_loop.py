@@ -795,3 +795,81 @@ def test_gate11_qsa_over_budget_vectorized_and_dspark_stability() -> None:
     loss.backward()
     assert drafter.res_scale.grad is not None and torch.isfinite(drafter.res_scale.grad).all()
     assert drafter.markov_up.weight.grad is not None and torch.isfinite(drafter.markov_up.weight.grad).all()
+
+
+def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
+    """Gate 12: Verify tracked 10,240-expert routing table has 0..255 integrity and 0 protection leaks across all 7 profiles."""
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from gemma41.qwen4_engine.qwen4_loader import Qwen4FreezeConfig, Qwen4SurgicalBundle
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tbl_path = repo_root / "configs" / "qwen4_35b_directed_rsi_expert_table.json"
+    assert tbl_path.exists(), f"Missing tracked routing table: {tbl_path}"
+    tbl = json.loads(tbl_path.read_text(encoding="utf-8"))
+    per_layer = tbl["per_layer"]
+    assert len(per_layer) == 40
+
+    # 1. Verify strict 0..255 indexing, zero duplicate entries, and ZERO protection leaks in `recommended_directed_rsi_64`
+    for li in range(40):
+        row = per_layer[f"L{li}"]
+        univ = set(row["universal_backbone_hubs_freeze"])
+        aff = set(row["affect_voice_protected"])
+        rec = row["recommended_directed_rsi_64"]
+        assert len(rec) == len(set(rec)) == 64
+        assert not (univ & set(rec)), f"L{li} universal hub leak into recommended_directed_rsi_64: {univ & set(rec)}"
+        assert not (aff & set(rec)), f"L{li} affect protected leak into recommended_directed_rsi_64: {aff & set(rec)}"
+        for field in (
+            "universal_backbone_hubs_freeze",
+            "affect_voice_protected",
+            "stem_math_phys_chem_top16",
+            "coding_swe_top16",
+            "silicon_rtl_eda_top16",
+            "planning_comm_top16",
+            "dormant_dark_matter_pool",
+            "recommended_directed_rsi_64",
+        ):
+            vals = row[field]
+            assert len(vals) == len(set(vals)), f"L{li}.{field} has duplicate IDs"
+            assert all(isinstance(e, int) and 0 <= e < 256 for e in vals), f"L{li}.{field} out-of-range ID"
+
+    # 2. Verify `Qwen4SurgicalBundle.configure_domain_specialists` enforces 0 leaks across ALL 7 profiles and k=32/64!
+    class _StubBank:
+        def __init__(self) -> None:
+            self.num_experts = 256
+            self.last_eids: list[int] = []
+
+        def freeze_all_experts(self) -> None:
+            self.last_eids = []
+
+        def configure_trainable_specialists(self, eids: list[int], optimizer: object = None) -> None:
+            self.last_eids = list(eids)
+
+    stub_bundle = object.__new__(Qwen4SurgicalBundle)
+    stub_bundle.freeze_cfg = Qwen4FreezeConfig()
+    stub_bundle.expert_optimizer = None
+    stub_bundle.moe_banks = [_StubBank() for _ in range(40)]
+
+    for profile in ("omni_balanced", "stem_deep", "coding_rtl", "planning_comm", "voice_affect", "anti_sycophancy", "dark_matter_only"):
+        for k_cap in (32, 64):
+            selected = stub_bundle.configure_domain_specialists(
+                routing_table_path=tbl_path,
+                directed_rsi_profile=profile,
+                active_specialists_override=k_cap,
+            )
+            for li in range(12):
+                assert selected[li] == [], f"L{li} should stay frozen below L12"
+            for li in range(12, 40):
+                row = per_layer[f"L{li}"]
+                sel = set(selected[li])
+                assert len(sel) == k_cap, f"L{li} {profile} expected {k_cap}, got {len(sel)}"
+                univ = set(row["universal_backbone_hubs_freeze"])
+                aff = set(row["affect_voice_protected"])
+                conf_wit = set(row.get("confident_empathy_wit_protected", []))
+                assert not (sel & univ), f"L{li} {profile} leaked universal hubs: {sel & univ}"
+                if profile not in ("voice_affect", "anti_sycophancy"):
+                    assert not (sel & aff), f"L{li} {profile} leaked affect_voice_protected: {sel & aff}"
+                if profile == "anti_sycophancy" and conf_wit:
+                    assert not (sel & conf_wit), f"L{li} anti_sycophancy leaked confident_empathy_wit_protected"
+

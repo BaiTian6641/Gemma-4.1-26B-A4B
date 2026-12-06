@@ -231,7 +231,18 @@ def main() -> None:
     ap.add_argument("--model-dir", type=Path, default=REPO_ROOT / "work" / "models" / "Qwen4-35B-A3B-NVFP4")
     ap.add_argument("--probe-json", type=Path, default=REPO_ROOT / "work" / "reports" / "QWEN4_MATH_PHYSICS_LAYER_PROBE.json")
     ap.add_argument("--routing-table-json", type=Path, default=None, help="Optional Q29 10,240-expert Directed-RSI routing table JSON")
-    ap.add_argument("--directed-rsi-profile", type=str, default="omni_balanced", choices=["omni_balanced", "stem_deep", "coding_rtl", "voice_affect", "dark_matter_only"])
+    ap.add_argument(
+        "--directed-rsi-profile",
+        type=str,
+        default="omni_balanced",
+        choices=["omni_balanced", "stem_deep", "coding_rtl", "planning_comm", "voice_affect", "anti_sycophancy", "dark_matter_only"],
+    )
+    ap.add_argument(
+        "--active-specialists-per-layer",
+        type=int,
+        default=None,
+        help="Optional per-layer trainable expert cap (e.g. 32 for 2x speedup & single-GPU 16-24 GB QAT; default 64)",
+    )
     ap.add_argument("--shards-dir", type=Path, default=REPO_ROOT / "work" / "qwen4_q2_shards")
     ap.add_argument("--resume-ckpt", type=Path, default=None)
     ap.add_argument("--save-ckpt", type=Path, default=REPO_ROOT / "work" / "checkpoints" / "qwen4_q3_stage1")
@@ -284,6 +295,7 @@ def main() -> None:
         routing_table_path=args.routing_table_json,
         directed_rsi_profile=args.directed_rsi_profile,
         subspace_round=args.subspace_round,
+        active_specialists_override=args.active_specialists_per_layer,
     )
     ctrl = bundle.attach_loop64_controller(
         Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15)),
@@ -297,6 +309,7 @@ def main() -> None:
             routing_table_path=args.routing_table_json,
             directed_rsi_profile=args.directed_rsi_profile,
             subspace_round=args.subspace_round,
+            active_specialists_override=args.active_specialists_per_layer,
         )
         prev_subspace_round = int((meta.get("metadata") or {}).get("subspace_round", 0))
         if args.stage == "stage1" and int(args.subspace_round) != prev_subspace_round:

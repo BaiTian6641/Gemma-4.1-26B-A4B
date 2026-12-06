@@ -578,9 +578,9 @@ def run_full_cognitive_atlas_and_expert_routing(bundle: Any) -> tuple[dict[str, 
                     global_tier_counts["general_mixed"] += 1
 
         # Build ready-to-use Directed-RSI 64-expert recruitment plan for L12..L39:
-        #   - Exclude `universal_backbone_hubs` (top 12) and `affect_voice_protected` (top 8) from STEM/Code mutation!
-        #   - Pick Top-16 STEM + Top-12 Coding + Top-12 Silicon/RTL + Top-8 Planning + Top-16 Dark-Matter Recruits = 64!
-        protect_set = set(universal_hubs[:12]) | set(layer_dom_top["affect_voice_protected"][:8])
+        #   - Strictly exclude ALL exported `universal_backbone_hubs_freeze` (top 16) and `affect_voice_protected` (top 12)!
+        #   - Pick Top-18 STEM + Top-12 Coding + Top-12 Silicon/RTL + Top-8 Planning + Top-14 Dark-Matter Recruits = 64!
+        protect_set = set(universal_hubs[:16]) | set(layer_dom_top["affect_voice_protected"][:12])
         directed_64: list[int] = []
         seen_d: set[int] = set()
         for pool, quota in (
