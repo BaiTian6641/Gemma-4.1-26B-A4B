@@ -67,14 +67,17 @@ def _build_model_card(repo_id: str, reports_dir: Path, tag: str) -> str:
     ve_passed = ve.get("passed", "N/A")
     ve_total = ve.get("evaluated") or ve.get("total") or 156
 
-    lp_mp = loop_ev.get("heldout_math_phys_silicon") or {}
+    lp_mp = loop_ev.get("heldout_math_physics_silicon") or loop_ev.get("heldout_math_phys_silicon") or {}
     lp_chat = loop_ev.get("heldout_casual_gemini4_chat") or {}
     lp_tp = lp_mp.get("tripeak_4iter_with_cortical_vertical") or {}
     lp_delta_mp = lp_mp.get("delta_nll_asym64_mp_vs_40l") or loop_ev.get("delta_nll_vs_40l")
     lp_delta_tp = lp_mp.get("delta_nll_tripeak_4iter_vs_40l")
-    lp_chat_40 = (lp_chat.get("native_40l") or {}).get("mean_nll")
-    lp_chat_64 = (lp_chat.get("asym_loop64_mord_spec") or {}).get("mean_nll")
-    lp_delta_chat = (lp_chat_64 - lp_chat_40) if (isinstance(lp_chat_40, (int, float)) and isinstance(lp_chat_64, (int, float))) else None
+    lp_delta_chat = lp_chat.get("delta_nll_chat_vs_40l")
+    if lp_delta_chat is None:
+        lp_chat_40 = (lp_chat.get("native_40l") or {}).get("mean_nll")
+        lp_chat_64 = (lp_chat.get("asym_loop64_mord_spec") or {}).get("mean_nll")
+        if isinstance(lp_chat_40, (int, float)) and isinstance(lp_chat_64, (int, float)):
+            lp_delta_chat = lp_chat_64 - lp_chat_40
 
     def _fmt(v: Any, suffix: str = "") -> str:
         if v is None:
