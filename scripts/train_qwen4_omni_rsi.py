@@ -751,8 +751,12 @@ def main() -> None:
             rj_h, _ = bundle.forward_hidden(rj_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
 
             # Q31 FIX: Target FTPO strictly at the FIRST visible response token AFTER `</think>` (NEVER inside `<think>`!)
-            vis_ch = find_post_think_first_visible_pos(ch_ids.tolist(), ch_lbl.tolist(), think_end_id=think_end_id)
-            vis_rj = find_post_think_first_visible_pos(rj_ids.tolist(), rj_lbl.tolist(), think_end_id=think_end_id)
+            vis_ch = find_post_think_first_visible_pos(
+                ch_ids.tolist(), ch_lbl.tolist(), think_start_id=think_start_id, think_end_id=think_end_id
+            )
+            vis_rj = find_post_think_first_visible_pos(
+                rj_ids.tolist(), rj_lbl.tolist(), think_start_id=think_start_id, think_end_id=think_end_id
+            )
             slop_branches: list[tuple[int, int, int]] = []
             if vis_ch is not None and vis_rj is not None and vis_ch > 0 and vis_rj < len(rj_ids):
                 bad_tok = int(rj_ids[vis_rj].item())

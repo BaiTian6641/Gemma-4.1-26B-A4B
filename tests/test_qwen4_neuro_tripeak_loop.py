@@ -885,28 +885,43 @@ def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
 
 def test_gate13_v6_ftpo_post_think_closure_and_segment_packing() -> None:
     """Gate 13: Verify Q31 fixes — FTPO strictly AFTER `</think>`, `</think>` CE boost, and `doc_ids` segment isolation."""
+    import torch.nn.functional as F
+
     from gemma41.qwen4_engine.qwen4_loader import compute_packed_segment_spans
     from gemma41.qwen4_engine.qwen4_voice_v3 import (
         compute_qwen4_voice_v3_chunked_loss,
         find_post_think_first_visible_pos,
     )
 
+    think_start_id = 998
     think_end_id = 999
-    # Prefix=[10, 11], inside <think>=[20, 21], </think>=999, visible response=[30, 31]
-    ids_with_think = [10, 11, 20, 21, think_end_id, 30, 31]
+    # Prefix=[10, 998], inside <think>=[20, 21], </think>=999, visible response=[30, 31]
+    ids_with_think = [10, think_start_id, 20, 21, think_end_id, 30, 31]
     lbl_with_think = [-100, -100, 20, 21, think_end_id, 30, 31]
-    pos = find_post_think_first_visible_pos(ids_with_think, lbl_with_think, think_end_id=think_end_id)
+    pos = find_post_think_first_visible_pos(
+        ids_with_think, lbl_with_think, think_start_id=think_start_id, think_end_id=think_end_id
+    )
     assert pos == 5, f"FTPO MUST target post-</think> visible token idx=5, got {pos}!"
 
-    # Without <think>, returns first assistant token idx=2
-    ids_no_think = [10, 11, 30, 31]
+    # Without <think> (or with closed empty prefix `<think></think>`), returns first assistant token idx=2
+    ids_no_think = [think_start_id, think_end_id, 30, 31]
     lbl_no_think = [-100, -100, 30, 31]
-    assert find_post_think_first_visible_pos(ids_no_think, lbl_no_think, think_end_id=think_end_id) == 2
+    assert (
+        find_post_think_first_visible_pos(
+            ids_no_think, lbl_no_think, think_start_id=think_start_id, think_end_id=think_end_id
+        )
+        == 2
+    )
 
-    # Unclosed <think> returns None so FTPO does NOT corrupt internal reasoning
-    ids_unclosed = [10, 11, 20, 21, 22]
+    # Unclosed `<think>` returns None so FTPO NEVER corrupts internal reasoning!
+    ids_unclosed = [10, think_start_id, 20, 21, 22]
     lbl_unclosed = [-100, -100, 20, 21, 22]
-    assert find_post_think_first_visible_pos(ids_unclosed, lbl_unclosed, think_end_id=think_end_id) == 2  # no </think> in span
+    assert (
+        find_post_think_first_visible_pos(
+            ids_unclosed, lbl_unclosed, think_start_id=think_start_id, think_end_id=think_end_id
+        )
+        is None
+    )
 
     # Verify think_close_boost produces exact finite extra CE on </think>
     torch.manual_seed(13026)

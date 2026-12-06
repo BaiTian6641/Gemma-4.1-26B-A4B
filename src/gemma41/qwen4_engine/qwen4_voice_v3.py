@@ -278,13 +278,14 @@ def find_post_think_first_visible_pos(
     chosen_ids_1d: Sequence[int],
     chosen_labels_1d: Sequence[int],
     *,
+    think_start_id: int | None = None,
     think_end_id: int | None = None,
 ) -> int | None:
     """Locate the FIRST visible assistant token AFTER `</think>` so FTPO NEVER penalizes `<think>` openers (`Let`/`Step`)!
 
-    When `enable_thinking=False` (no `</think>` inside the assistant span), returns the first non-ignored assistant token.
-    When `enable_thinking=True`, strictly advances past `think_end_id` (and skips optional leading whitespace/newline token
-    if desired by caller) — returning `None` if `</think>` is missing so FTPO never corrupts internal reasoning!
+    When `enable_thinking=False` (no unclosed `<think>`), returns the first non-ignored assistant token.
+    When `enable_thinking=True`, strictly advances past `think_end_id` — returning `None` if `<think>` was opened
+    without a closing `</think>` so FTPO never corrupts internal reasoning!
     """
     asst_positions = [i for i, lbl in enumerate(chosen_labels_1d) if int(lbl) != -100]
     if not asst_positions:
@@ -296,6 +297,18 @@ def find_post_think_first_visible_pos(
             if int(chosen_ids_1d[pos]) == int(think_end_id):
                 nxt = pos + 1
                 return nxt if nxt < len(chosen_ids_1d) and int(chosen_labels_1d[nxt]) != -100 else None
+        # If `<think>` was opened (without a later `</think>` before assistant text) and never closed, skip FTPO!
+        if think_start_id is not None:
+            last_open = -1
+            last_close = -1
+            for i in range(asst_positions[-1] + 1):
+                tid = int(chosen_ids_1d[i])
+                if tid == int(think_start_id):
+                    last_open = i
+                elif tid == int(think_end_id):
+                    last_close = i
+            if last_open > last_close:
+                return None
     return first_asst
 
 
