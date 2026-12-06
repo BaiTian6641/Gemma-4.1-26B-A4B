@@ -63,7 +63,7 @@ fi
 
 echo "[$(date)] === ALLOCATED COLAB ${ALLOCATED_GPU}! Uploading Phase 3 geometry & executing Q33 Blackbox Dissection + Dark-Matter Triage ==="
 if [[ -f "${PHASE3_LOCAL}" ]]; then
-  run_colab cp -s "${SESSION_NAME}" "${PHASE3_LOCAL}" remote:/content/QWEN4_PHASE3_STATIC_WEIGHT_GEOMETRY_10240.json || true
+  run_colab upload -s "${SESSION_NAME}" "${PHASE3_LOCAL}" /content/QWEN4_PHASE3_STATIC_WEIGHT_GEOMETRY_10240.json || true
 fi
 
 run_colab exec -s "${SESSION_NAME}" --timeout 0 <<PYEOF
@@ -97,7 +97,7 @@ sh("ls -lh /content/q33_out && tar czf /content/q33_blackbox_artifacts.tar.gz -C
 PYEOF
 
 echo "[$(date)] === Downloading Q33 Blackbox Dissection + Dark-Matter Triage artifacts from Colab ==="
-run_colab cp -s "${SESSION_NAME}" remote:/content/q33_blackbox_artifacts.tar.gz "${OUT_LOCAL}/q33_blackbox_artifacts.tar.gz"
+run_colab download -s "${SESSION_NAME}" /content/q33_blackbox_artifacts.tar.gz "${OUT_LOCAL}/q33_blackbox_artifacts.tar.gz"
 tar xzf "${OUT_LOCAL}/q33_blackbox_artifacts.tar.gz" -C "${OUT_LOCAL}"
 rm -f "${OUT_LOCAL}/q33_blackbox_artifacts.tar.gz"
 ls -lh "${OUT_LOCAL}"
