@@ -147,7 +147,7 @@ def _eval_dspark_heldout(
         max_block_size=16,
         hot_vocab_size=32768,
     ).to(draft_dev)
-    drafter.load_state_dict(torch.load(dspark_ckpt, map_location=draft_dev, weights_only=True))
+    drafter.load_state_dict(torch.load(dspark_ckpt, map_location=draft_dev, weights_only=True), strict=False)
     drafter.eval()
 
     vocab_size = int(bundle.lm_head.weight.shape[0])

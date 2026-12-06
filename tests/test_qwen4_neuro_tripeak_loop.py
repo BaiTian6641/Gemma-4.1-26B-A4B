@@ -726,3 +726,72 @@ def test_gate10_systems_acceleration_bit_exact_parity() -> None:
     assert install_fast_qsa_indexer_hook() is True
     fast_mask = idx_mod(hx, (cos, sin), cmask_bool, None)
     assert torch.equal(fast_mask, ref_mask), "Fast QSAIndexer must be 100% bit-exact with upstream on packed causal masks!"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gate 11 over-budget QSA & DSpark stability")
+def test_gate11_qsa_over_budget_vectorized_and_dspark_stability() -> None:
+    """Gate 11: Verify vectorized >2051 QSAIndexer bit-exact parity + stabilized DSpark residual rollout."""
+    from types import SimpleNamespace
+    from gemma41.qwen4_engine.qwen4_loop64 import Qwen4DSparkDrafter
+    from gemma41.qwen4_engine.qwen4_triton_kernels import install_fast_qsa_indexer_hook
+    from transformers.models.qwen4_exp import modeling_qwen4_exp as mq
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(11026)
+
+    # 1. Over-budget QSAIndexer (`seq_len = 131 > token_budget + compress_ratio - 1 = 67`) with real RoPE angles
+    qcfg = SimpleNamespace(
+        hidden_size=64,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+    )
+    idx_mod = mq.Qwen4ExpTextQSAIndexer(qcfg, layer_idx=7).to(dev, dtype=torch.bfloat16)
+    seq_len = 131
+    hx = torch.randn(2, seq_len, 64, device=dev, dtype=torch.bfloat16)
+    pos = torch.arange(seq_len, device=dev, dtype=torch.float32).unsqueeze(-1)
+    freq = 1.0 / (10000.0 ** (torch.arange(0, 16, 2, device=dev, dtype=torch.float32) / 16.0))
+    ang = torch.cat([pos * freq, pos * freq], dim=-1).unsqueeze(0).expand(2, -1, -1)
+    cos = torch.cos(ang).to(torch.bfloat16)
+    sin = torch.sin(ang).to(torch.bfloat16)
+    cmask_bool = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool, device=dev)).view(1, 1, seq_len, seq_len).expand(2, 1, -1, -1)
+
+    orig_fn = getattr(mq.Qwen4ExpTextQSAIndexer, "_orig_qsa_forward", mq.Qwen4ExpTextQSAIndexer.forward)
+    ref_mask = orig_fn(idx_mod, hx, (cos, sin), cmask_bool, None)
+    assert install_fast_qsa_indexer_hook() is True
+    fast_mask = idx_mod(hx, (cos, sin), cmask_bool, None)
+    assert torch.equal(fast_mask, ref_mask), (
+        f"Over-budget vectorized QSAIndexer mismatch: {(fast_mask != ref_mask).sum().item()} / {ref_mask.numel()}"
+    )
+
+    # 2. Stabilized DSpark residual rollout across 7 autoregressive steps (zero norm blowup, finite grads)
+    drafter = Qwen4DSparkDrafter(
+        target_hidden=128,
+        num_taps=5,
+        d_draft=96,
+        n_layers=2,
+        n_heads=4,
+        markov_rank=32,
+        max_block_size=8,
+        hot_vocab_size=256,
+    ).to(dev)
+    fused_taps = torch.randn(6, 5 * 128, device=dev)
+    emb_anc = torch.randn(6, 128, device=dev)
+    hot_lm_w = torch.randn(256, 128, device=dev) * 0.05
+    u_slots = drafter.draft_parallel_features(fused_taps, emb_anc, block_size=8)
+    prev_h = torch.randn(6, 128, device=dev)
+    prev_h = prev_h / prev_h.norm(dim=-1, keepdim=True) * 11.3  # Realistic RMSNorm hidden scale
+    loss = torch.zeros((), device=dev)
+    for k in range(7):
+        logits, surv, h_pred = drafter.dspark_markov_step(
+            u_slots[:, k, :], emb_anc, hot_lm_w, prev_hidden=prev_h, return_hidden=True
+        )
+        assert torch.isfinite(h_pred).all() and float(h_pred.norm(dim=-1).max().item()) < 40.0
+        loss = loss + logits.pow(2).mean() * 0.01 + surv.mean() * 0.1
+        prev_h = h_pred
+    loss.backward()
+    assert drafter.res_scale.grad is not None and torch.isfinite(drafter.res_scale.grad).all()
+    assert drafter.markov_up.weight.grad is not None and torch.isfinite(drafter.markov_up.weight.grad).all()

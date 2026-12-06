@@ -1344,7 +1344,9 @@ class Qwen4DSparkDrafter(nn.Module):
         self.markov_u = nn.Linear(d_draft, markov_rank, bias=False)
         self.markov_prev = nn.Linear(target_hidden, markov_rank, bias=False)
         self.markov_up = nn.Linear(d_draft + markov_rank, target_hidden, bias=False)
+        nn.init.normal_(self.markov_up.weight, std=0.02)
         self.out_norm = nn.RMSNorm(target_hidden)
+        self.res_scale = nn.Parameter(torch.tensor(0.25))
         self.survival_head = nn.Sequential(nn.Linear(d_draft + markov_rank, 64), nn.SiLU(), nn.Linear(64, 1))
         self.register_buffer("hot_vocab_ids", torch.arange(hot_vocab_size, dtype=torch.long), persistent=True)
 
@@ -1374,7 +1376,7 @@ class Qwen4DSparkDrafter(nn.Module):
         z_k = F.silu(self.markov_u(u_k) + self.markov_prev(prev_embed))
         cat = torch.cat([u_k, z_k], dim=-1)
         delta_h = self.markov_up(cat)
-        h_k = (prev_hidden + delta_h) if prev_hidden is not None else self.out_norm(delta_h)
+        h_k = (prev_hidden + self.res_scale * self.out_norm(delta_h)) if prev_hidden is not None else self.out_norm(delta_h)
         logits_32k = F.linear(h_k, hot_lm_weight)
         surv_prob = torch.sigmoid(self.survival_head(cat).float()).squeeze(-1)
         if return_hidden:

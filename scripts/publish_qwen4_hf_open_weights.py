@@ -79,6 +79,22 @@ def _build_model_card(repo_id: str, reports_dir: Path, tag: str) -> str:
         if isinstance(lp_chat_40, (int, float)) and isinstance(lp_chat_64, (int, float)):
             lp_delta_chat = lp_chat_64 - lp_chat_40
 
+    ds_ev = loop_ev.get("dspark_frspec32k_heldout") or {}
+    ds_slots = ds_ev.get("per_slot_top1_acc_on_hot_vocab") or []
+    ds_s0 = ds_slots[0] if ds_slots else None
+    ds_cov = ds_ev.get("fr_spec_32k_vocab_coverage")
+    ds_exp = ds_ev.get("expected_tokens_per_verify_step")
+    if isinstance(ds_s0, (int, float)) and ds_s0 >= 0.30:
+        dspark_blurb = (
+            f"Stabilized Token-Axis `dspark_drafter_frspec32k.pt` achieves **`{ds_s0*100:.1f}%` held-out slot-0 Top-1 acc** "
+            f"(`{ds_cov*100:.2f}%` unseen 32K vocab coverage, `{ds_exp:.2f}` expected tokens/verify step), orthogonal to native `MTP-3`."
+        )
+    else:
+        dspark_blurb = (
+            "An experimental `dspark_drafter_frspec32k.pt` research artifact is included for reference "
+            "(use native `MTP-3` in vLLM for production serving)."
+        )
+
     def _fmt(v: Any, suffix: str = "") -> str:
         if v is None:
             return "N/A"
@@ -133,7 +149,7 @@ Open-weights release of **Qwen4-35B-A3B-Omni-RSI-NVFP4**, trained entirely on a 
    - Shared-`w13` `max(gate_s2, up_s2)` NVFP4 packing eliminates vLLM load-time `requantize_with_max_scale` noise (`0.0` max abs diff against vLLM's exact ModelOpt dequantizer).
 3. **Production Serving (`vLLM` Native `Qwen4ExpMTP-3`) & Experimental `DSpark` Sidecar**:
    - Native `Qwen4ExpMTP-3` on Dual-Blackwell achieves **`176.7-183.3 tok/s` (BS=1)** and **`230.8-267.2 tok/s` (4-way concurrent)** with **`2.40-2.92` mean acceptance length** (`80-90%` prefix cache hit rate).
-   - An experimental `dspark_drafter_frspec32k.pt` research artifact is included for reference (note: v3 DSpark requires lower LR + `out_norm` stabilization; use native `MTP-3` in vLLM for production serving).
+   - {dspark_blurb}
 
 ## Zero-Contamination Evaluation Summary (`{tag}`)
 

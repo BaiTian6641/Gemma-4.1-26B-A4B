@@ -248,6 +248,7 @@ def main() -> None:
     ap.add_argument("--extra-distill-jsonl", type=Path, default=None, help="Optional Phase Q4 GUARD RSI verified distill trajectories")
     ap.add_argument("--extra-distill-ratio", type=float, default=0.60, help="Fraction of microbatches from GUARD RSI distill vs replay")
     ap.add_argument("--orpo-extra-jsonl", type=Path, default=None, help="Optional on-policy harvested Voice v3 ORPO pairs JSONL")
+    ap.add_argument("--orpo-extra-mult", type=int, default=1, help="Repeat factor for --orpo-extra-jsonl (default 1 to prevent length-bias drift)")
     ap.add_argument("--loop64-prob", type=float, default=0.60, help="Matryoshka dual-path co-training prob (60% AsymLoop-64 + 40% native 40L)")
     ap.add_argument("--loop-lr-mult", type=float, default=20.0, help="Dedicated LR multiplier for zero-init AsymLoop-64 bridges & SpecLoop-MP gates")
     ap.add_argument("--subspace-round", type=int, default=0, help="Q28 Orthogonal Specialist Subspace Rotation (0=base 64, 1=96/256, 2=128/256!)")
@@ -543,9 +544,9 @@ def main() -> None:
     pairs = [json.loads(ln) for ln in orpo_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if args.orpo_extra_jsonl is not None and args.orpo_extra_jsonl.exists():
         extra_pairs = [json.loads(ln) for ln in args.orpo_extra_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        # Up-weight 100% on-policy harvested Qwen4 self-contrastive pairs 3x for crisp style calibration
-        pairs.extend(extra_pairs * 3)
-        print(f"[Stage2-VoiceV3] Merged {len(extra_pairs)} on-policy Qwen4 self-contrastive pairs (total pool={len(pairs)})", flush=True)
+        mult = max(1, int(args.orpo_extra_mult))
+        pairs.extend(extra_pairs * mult)
+        print(f"[Stage2-VoiceV3] Merged {len(extra_pairs)} x{mult} on-policy pairs (total pool={len(pairs)})", flush=True)
     assert pairs, f"No ORPO pairs in {orpo_file}"
     rng = random.Random(args.seed + 7)
     rng.shuffle(pairs)
