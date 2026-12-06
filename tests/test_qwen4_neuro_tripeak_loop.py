@@ -802,7 +802,7 @@ def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
     import json
     from pathlib import Path
     from types import SimpleNamespace
-    from gemma41.qwen4_engine.qwen4_loader import Qwen4FreezeConfig, Qwen4SurgicalBundle
+    from gemma41.qwen4_engine.qwen4_loader import Qwen4SurgicalBundle
 
     repo_root = Path(__file__).resolve().parents[1]
     tbl_path = repo_root / "configs" / "qwen4_35b_directed_rsi_expert_table.json"
@@ -847,7 +847,7 @@ def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
             self.last_eids = list(eids)
 
     stub_bundle = object.__new__(Qwen4SurgicalBundle)
-    stub_bundle.freeze_cfg = Qwen4FreezeConfig()
+    stub_bundle.freeze_cfg = SimpleNamespace(active_specialists_per_layer=64, freeze_layers_below=12)
     stub_bundle.expert_optimizer = None
     stub_bundle.moe_banks = [_StubBank() for _ in range(40)]
 
