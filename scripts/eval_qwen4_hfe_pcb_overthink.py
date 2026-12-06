@@ -90,6 +90,8 @@ def main() -> None:
         raw, meta = _query_vllm(endpoint, args.model, it["question"], max_tokens=1536, enable_thinking=True, temperature=0.2)
         res = verify_hfe_eval_answer(it, raw)
         res.update(meta)
+        res["question"] = it["question"]
+        res["raw_reply"] = raw[:4000]
         return res
 
     with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
@@ -110,6 +112,8 @@ def main() -> None:
         raw, meta = _query_vllm(endpoint, args.model, task["prompt"], max_tokens=2048, enable_thinking=True, temperature=0.3)
         res = verify_cross_scale_pcb_chip_task(task, raw)
         res.update(meta)
+        res["prompt"] = task["prompt"][:1000]
+        res["raw_reply"] = raw[:6000]
         return res
 
     with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as ex:
