@@ -36,6 +36,7 @@ from gemma41.qwen4_engine import (
     compute_qwen4_voice_v3_chunked_loss,
     load_surgical_qwen4_nvfp4,
 )
+from gemma41.qwen4_engine.qwen4_voice_v3 import find_post_think_first_visible_pos
 from gemma41.rolling_shuffle import WindowedSampleMixer
 
 
@@ -74,7 +75,8 @@ def _tokenize_chat_record(
     *,
     force_enable_thinking: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Encode a Qwen4 chat record with exact native `reasoning_content` + `enable_thinking` & assistant-only masking."""
+    """Encode a Qwen4 chat record with exact native `reasoning_content`, `tools=`, `enable_thinking`,
+    and strict multi-turn assistant-only loss masking (user/system/tool responses ALWAYS masked to -100!)."""
     msgs = rec.get("messages")
     if not isinstance(msgs, list) or len(msgs) < 2:
         prompt = rec.get("prompt") or rec.get("instruction") or ""
@@ -93,55 +95,66 @@ def _tokenize_chat_record(
 
     norm_msgs: list[dict[str, Any]] = []
     last_has_think = False
+    asst_indices: list[int] = []
     for idx, m in enumerate(msgs[: last_asst + 1]):
         nm, has_t = _split_think_into_reasoning_content(m)
         norm_msgs.append(nm)
-        if idx == last_asst:
-            last_has_think = has_t
+        if nm.get("role") == "assistant":
+            asst_indices.append(idx)
+            if idx == last_asst:
+                last_has_think = has_t
 
     use_thinking = last_has_think if force_enable_thinking is None else bool(force_enable_thinking)
-    prefix_msgs = norm_msgs[:last_asst]
-    full_msgs = norm_msgs[: last_asst + 1]
+    tools_spec = rec.get("tools") if isinstance(rec.get("tools"), list) and rec.get("tools") else None
+
+    def _render(msg_slice: list[dict[str, Any]], *, add_gen: bool) -> str:
+        kw: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_gen, "enable_thinking": use_thinking}
+        if tools_spec is not None:
+            kw["tools"] = tools_spec
+        return tok.apply_chat_template(msg_slice, **kw)
+
     try:
-        prefix_text = tok.apply_chat_template(
-            prefix_msgs,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=use_thinking,
-        )
-        full_text = tok.apply_chat_template(
-            full_msgs,
-            tokenize=False,
-            add_generation_prompt=False,
-            enable_thinking=use_thinking,
-        )
+        full_text = _render(norm_msgs, add_gen=False)
         if use_thinking and "<think></think><think>" in full_text:
             raise ValueError("Malformed double <think> detected in Qwen4 chat template rendering!")
-    except TypeError:
-        # Fallback for non-Qwen4 tokenizers without `enable_thinking` kwarg
-        try:
-            prefix_text = tok.apply_chat_template(prefix_msgs, tokenize=False, add_generation_prompt=True)
-            full_text = tok.apply_chat_template(full_msgs, tokenize=False, add_generation_prompt=False)
-        except Exception:
-            prefix_text = "\n".join(f"{m['role']}: {m['content']}" for m in prefix_msgs) + "\nassistant: "
-            full_text = prefix_text + str(full_msgs[last_asst].get("content", ""))
+        full_ids = tok(full_text, add_special_tokens=False).input_ids
+        if len(full_ids) > max_seq_len:
+            full_ids = full_ids[:max_seq_len]
+        ids = torch.tensor(full_ids, dtype=torch.long)
+        labels = torch.full_like(ids, -100)
+        if len(asst_indices) == 1:
+            pref_text = _render(norm_msgs[:last_asst], add_gen=True)
+            pref_len = len(tok(pref_text, add_special_tokens=False).input_ids)
+            if len(full_ids) <= pref_len + 2:
+                return None
+            labels[pref_len:] = ids[pref_len:]
+        else:
+            unmasked = 0
+            for a_idx in asst_indices:
+                if a_idx <= 0:
+                    continue
+                p_len = len(tok(_render(norm_msgs[:a_idx], add_gen=True), add_special_tokens=False).input_ids)
+                e_len = len(tok(_render(norm_msgs[: a_idx + 1], add_gen=False), add_special_tokens=False).input_ids)
+                p_c = min(p_len, len(full_ids))
+                e_c = min(e_len, len(full_ids))
+                if e_c > p_c + 1:
+                    labels[p_c:e_c] = ids[p_c:e_c]
+                    unmasked += e_c - p_c
+            if unmasked < 3:
+                return None
+        return ids, labels
     except Exception:
-        prefix_text = "\n".join(f"{m['role']}: {m['content']}" for m in prefix_msgs) + "\nassistant: "
-        full_text = prefix_text + str(full_msgs[last_asst].get("content", ""))
-
-    pref_ids = tok(prefix_text, add_special_tokens=False).input_ids
-    full_ids = tok(full_text, add_special_tokens=False).input_ids
-    if len(full_ids) <= len(pref_ids) + 4:
-        return None
-    if len(full_ids) > max_seq_len:
-        full_ids = full_ids[:max_seq_len]
-    if len(full_ids) <= len(pref_ids) + 2:
-        return None
-
-    ids = torch.tensor(full_ids, dtype=torch.long)
-    labels = ids.clone()
-    labels[: len(pref_ids)] = -100
-    return ids, labels
+        prefix_msgs = norm_msgs[:last_asst]
+        prefix_text = "\n".join(f"{m['role']}: {m.get('content', '')}" for m in prefix_msgs) + "\nassistant: "
+        full_text = prefix_text + str(norm_msgs[last_asst].get("content", ""))
+        pref_ids = tok(prefix_text, add_special_tokens=False).input_ids
+        full_ids = tok(full_text, add_special_tokens=False).input_ids[:max_seq_len]
+        if len(full_ids) <= len(pref_ids) + 2:
+            return None
+        ids = torch.tensor(full_ids, dtype=torch.long)
+        labels = ids.clone()
+        labels[: len(pref_ids)] = -100
+        return ids, labels
 
 
 def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, Any]:
@@ -267,6 +280,11 @@ def main() -> None:
     ap.add_argument("--subspace-round", type=int, default=0, help="Q28 Orthogonal Specialist Subspace Rotation (0=base 64, 1=96/256, 2=128/256!)")
     ap.add_argument("--mp-micro-iters", type=int, default=1, help="Q28 Math/Physics micro-loop passes per peak (1 or 2 for hard STEM/HLE)")
     ap.add_argument("--enable-plan-peak", action="store_true", help="Enable Q28 Peak-2 SB5-6 [20..27] Language/Planning/Architecture peak")
+    ap.add_argument("--pack-sequences", action="store_true", help="Q31: Enable block-diagonal `doc_ids` sequence packing in Stage-1 (4x-6x data throughput!)")
+    ap.add_argument("--freeze-backbone-experts-only", action="store_true", help="Q31: Freeze 100% of shared lm backbone (0.00% drift across isolated expert cartridges!)")
+    ap.add_argument("--unfreeze-basal-layers", type=str, default="", help="Q31: Comma-separated layers (e.g. 24,25,26,27,28,29,30,31) whose o_proj/shared_expert remain trainable when backbone frozen")
+    ap.add_argument("--anneal-dark-matter-bias", type=float, default=0.0, help="Q31: Initial cosine-annealed logit boost (e.g. 0.5) on dormant dark-matter experts during first 40% of Stage-1")
+    ap.add_argument("--think-close-boost", type=float, default=2.0, help="Q31: Extra CE weight on `</think>` closure token during Stage-2 (prevents unclosed <think>!)")
     ap.add_argument("--seed", type=int, default=41026)
     args = ap.parse_args()
 
@@ -336,17 +354,47 @@ def main() -> None:
     for b in bundle.moe_banks:
         b.train()
 
+    if args.freeze_backbone_experts_only:
+        unfreeze_set = {int(x.strip()) for x in str(args.unfreeze_basal_layers or "").split(",") if x.strip().isdigit()}
+        kept_bb = 0
+        frozen_bb = 0
+        for name, p in bundle.lm.named_parameters():
+            keep = False
+            if unfreeze_set:
+                for li in unfreeze_set:
+                    if f"layers.{li}." in name and any(k in name for k in ("o_proj", "shared_expert.down_proj", "hyper_connection")):
+                        keep = True
+                        break
+            if keep:
+                p.requires_grad_(True)
+                kept_bb += 1
+            else:
+                p.requires_grad_(False)
+                frozen_bb += 1
+        print(f"[Train-Q31] Backbone-Frozen Cartridge Mode: frozen={frozen_bb}, selective_unfrozen={kept_bb} (layers={sorted(unfreeze_set)})", flush=True)
+
     opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64, loop_lr_mult=args.loop_lr_mult)
     base_group_lrs = [float(pg["lr"]) for pg in opt.param_groups]
     trainable_params = [p for p in list(bundle.lm.parameters()) + list(ctrl.parameters()) if p.requires_grad]
 
+    dark_ids_by_layer: dict[int, list[int]] = {}
+    if args.anneal_dark_matter_bias > 0.0 and args.routing_table_json is not None and args.routing_table_json.exists():
+        rt_pl = json.loads(args.routing_table_json.read_text(encoding="utf-8")).get("per_layer", {})
+        for li in range(12, len(bundle.moe_banks)):
+            rl = rt_pl.get(f"L{li}", {})
+            tr_set = bundle.moe_banks[li].trainable_specialist_ids
+            d_ids = [int(e) for e in rl.get("dormant_dark_matter_pool", []) if int(e) in tr_set]
+            if d_ids:
+                dark_ids_by_layer[li] = d_ids
+        print(f"[Train-Q31] Armed annealed dark-matter awakening (+{args.anneal_dark_matter_bias:.2f} -> 0.0 over 40% steps) across {len(dark_ids_by_layer)} layers", flush=True)
+
     if args.stage == "stage1":
-        # Calibrate L31(QSA) Orthogonal Voice-Subspace Protector BEFORE Stage-1 updates!
-        voice_proj = _calibrate_l31_voice_projector(bundle, rank=16)
+        # Calibrate L31(QSA) Orthogonal Voice-Subspace Protector BEFORE Stage-1 updates (skip if L31 is frozen)!
         l31_named = [
             ("layers.31.self_attn.o_proj.weight", bundle.lm.layers[31].self_attn.o_proj.weight),
             ("layers.31.self_attn.v_proj.weight", bundle.lm.layers[31].self_attn.v_proj.weight),
         ]
+        voice_proj = _calibrate_l31_voice_projector(bundle, rank=16) if any(p.requires_grad for _, p in l31_named) else None
         shard_files = sorted(args.shards_dir.glob("shard_*.jsonl"))
         assert shard_files, f"No shards found in {args.shards_dir}"
         records_pool: list[dict[str, Any]] = []
@@ -381,33 +429,110 @@ def main() -> None:
             step_loss_sum = 0.0
             spec_aux_sum = 0.0
             valid_mbs = 0
-            while valid_mbs < args.grad_accum:
-                use_extra = bool(extra_pool) and (rng.random() < args.extra_distill_ratio)
-                if use_extra:
-                    rec = extra_pool[extra_cursor % len(extra_pool)]
+            step_packed_docs = 0
+
+            # Q31 Annealed Dark-Matter Router Awakening Bias during first 40% of Stage-1 steps!
+            if dark_ids_by_layer and ctrl is not None:
+                anneal_end = max(1, int(0.40 * args.steps))
+                dm_b = args.anneal_dark_matter_bias * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (step - 1) / anneal_end))) if step <= anneal_end else 0.0
+                for li_dm, d_ids in dark_ids_by_layer.items():
+                    for rmap in (ctrl.pass2_routers, ctrl.mp_routers, ctrl.mp_form_routers, ctrl.plan_routers):
+                        ad = rmap.get(str(li_dm))
+                        if ad is not None and hasattr(ad, "cls_expert_bias"):
+                            idx_t = torch.tensor(d_ids, dtype=torch.long, device=ad.cls_expert_bias.device)
+                            ad.cls_expert_bias.index_fill_(0, idx_t, float(dm_b))
+
+            def _next_rec() -> dict[str, Any]:
+                nonlocal cursor, extra_cursor
+                if bool(extra_pool) and (rng.random() < args.extra_distill_ratio):
+                    r = extra_pool[extra_cursor % len(extra_pool)]
                     extra_cursor += 1
+                    return r
+                r = records_pool[cursor % len(records_pool)]
+                cursor += 1
+                return r
+
+            while valid_mbs < args.grad_accum:
+                if args.pack_sequences:
+                    p_ids: list[torch.Tensor] = []
+                    p_lbls: list[torch.Tensor] = []
+                    p_docs: list[torch.Tensor] = []
+                    p_mp: list[torch.Tensor] = []
+                    p_pl: list[torch.Tensor] = []
+                    cur_len = 0
+                    doc_idx = 0
+                    any_loop_eligible = False
+                    any_hard_stem = False
+                    tries = 0
+                    while cur_len < args.max_seq_len - 96 and tries < 24 and doc_idx < 8:
+                        tries += 1
+                        rec = _next_rec()
+                        pair = _tokenize_chat_record(tok, rec, args.max_seq_len)
+                        if pair is None:
+                            continue
+                        s_ids, s_lbl = pair
+                        s_len = int(s_ids.numel())
+                        if cur_len > 0 and cur_len + s_len > args.max_seq_len:
+                            if cur_len >= int(args.max_seq_len * 0.72):
+                                break
+                            rem = args.max_seq_len - cur_len
+                            if rem < 192:
+                                break
+                            s_ids, s_lbl = s_ids[:rem], s_lbl[:rem]
+                            if int((s_lbl != -100).sum().item()) < 8:
+                                continue
+                            s_len = rem
+                        dom = str(rec.get("domain", "")).lower()
+                        rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
+                        is_mp_d = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science", "esp32", "mcu", "embedded", "chem"))
+                        is_pl_d = any(k in dom for k in ("interegr", "uw_esl", "planning", "agentic", "swe", "web_research", "silicon_arch", "esp32", "mcu", "long_context", "tool"))
+                        is_fp_d = ("voice" in dom) or ("feel" in dom) or ("everyday" in dom) or ("hfe_anti_overthink" in dom and rec_tier == 0)
+                        if not is_fp_d:
+                            any_loop_eligible = True
+                        if any(k in dom for k in ("math", "physics", "chem", "stem", "sirsi", "chip_pcb", "esp32", "mcu")):
+                            any_hard_stem = True
+                        p_ids.append(s_ids)
+                        p_lbls.append(s_lbl)
+                        p_docs.append(torch.full((s_len,), doc_idx, dtype=torch.long))
+                        p_mp.append(torch.full((s_len,), bool(is_mp_d and not is_fp_d), dtype=torch.bool))
+                        p_pl.append(torch.full((s_len,), bool(is_pl_d and not is_fp_d), dtype=torch.bool))
+                        cur_len += s_len
+                        doc_idx += 1
+                    if not p_ids:
+                        continue
+                    ids = torch.cat(p_ids, dim=0)
+                    labels = torch.cat(p_lbls, dim=0)
+                    ids_b = ids.unsqueeze(0).to(bundle.device)
+                    lbl_b = labels.unsqueeze(0).to(bundle.device)
+                    doc_ids_b = torch.cat(p_docs, dim=0).unsqueeze(0).to(bundle.device)
+                    mp_mask = torch.cat(p_mp, dim=0).unsqueeze(0).to(bundle.device)
+                    plan_mask = torch.cat(p_pl, dim=0).unsqueeze(0).to(bundle.device)
+                    is_mp = bool(mp_mask.any().item())
+                    is_plan = bool(plan_mask.any().item())
+                    is_fast_path = not any_loop_eligible
+                    is_hard_stem = any_hard_stem
+                    run_asym_loop = any_loop_eligible and (rng.random() < args.loop64_prob)
+                    step_packed_docs += doc_idx
                 else:
-                    rec = records_pool[cursor % len(records_pool)]
-                    cursor += 1
-                pair = _tokenize_chat_record(tok, rec, args.max_seq_len)
-                if pair is None:
-                    continue
-                ids, labels = pair
-                ids_b = ids.unsqueeze(0).to(bundle.device)
-                lbl_b = labels.unsqueeze(0).to(bundle.device)
-                # Activate SpecLoop-MP strictly on silicon/pcb/math/physics/stem/code/hdl/mlir/longctx/sirsi;
-                # Tier-0 HFE brain-teasers & casual voice stay strictly on native 40L fast path (anti-overthinking!).
-                dom = str(rec.get("domain", "")).lower()
-                rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
-                is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science", "esp32", "mcu", "embedded", "chem"))
-                is_plan = any(k in dom for k in ("interegr", "uw_esl", "planning", "agentic", "swe", "web_research", "silicon_arch", "esp32", "mcu", "long_context"))
-                is_fast_path = ("voice" in dom) or ("feel" in dom) or ("hfe_anti_overthink" in dom and rec_tier == 0)
-                run_asym_loop = (not is_fast_path) and (rng.random() < args.loop64_prob)
-                mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_fast_path), dtype=torch.bool)
-                plan_mask = torch.full_like(ids_b, fill_value=(is_plan and not is_fast_path), dtype=torch.bool)
-                # Adaptive 2..mp_micro_iters (up to 3-4 rounds!) on hard STEM/Math/Physics/Chem/Chip-PCB/ESP32 derivations
-                # Plus 20% 2-iter sampling on medium `is_mp` prompts so `ouro_qexit` learns clean early-exit positives!
-                is_hard_stem = any(k in dom for k in ("math", "physics", "chem", "stem", "sirsi", "chip_pcb", "esp32", "mcu"))
+                    rec = _next_rec()
+                    pair = _tokenize_chat_record(tok, rec, args.max_seq_len)
+                    if pair is None:
+                        continue
+                    ids, labels = pair
+                    ids_b = ids.unsqueeze(0).to(bundle.device)
+                    lbl_b = labels.unsqueeze(0).to(bundle.device)
+                    doc_ids_b = None
+                    dom = str(rec.get("domain", "")).lower()
+                    rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
+                    is_mp = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science", "esp32", "mcu", "embedded", "chem"))
+                    is_plan = any(k in dom for k in ("interegr", "uw_esl", "planning", "agentic", "swe", "web_research", "silicon_arch", "esp32", "mcu", "long_context", "tool"))
+                    is_fast_path = ("voice" in dom) or ("feel" in dom) or ("everyday" in dom) or ("hfe_anti_overthink" in dom and rec_tier == 0)
+                    run_asym_loop = (not is_fast_path) and (rng.random() < args.loop64_prob)
+                    mp_mask = torch.full_like(ids_b, fill_value=(is_mp and not is_fast_path), dtype=torch.bool)
+                    plan_mask = torch.full_like(ids_b, fill_value=(is_plan and not is_fast_path), dtype=torch.bool)
+                    is_hard_stem = any(k in dom for k in ("math", "physics", "chem", "stem", "sirsi", "chip_pcb", "esp32", "mcu"))
+                    step_packed_docs += 1
+
                 if is_hard_stem and not is_fast_path and args.mp_micro_iters > 1:
                     step_mp_iters = rng.randint(2, min(4, int(args.mp_micro_iters)))
                 elif is_mp and not is_fast_path and args.mp_micro_iters > 1 and rng.random() < 0.20:
@@ -416,6 +541,7 @@ def main() -> None:
                     step_mp_iters = 1
                 h_mixed, tel = bundle.forward_hidden(
                     ids_b,
+                    doc_ids=doc_ids_b,
                     use_loop64=run_asym_loop,
                     use_checkpoint=True,
                     use_coat=True,
@@ -496,11 +622,12 @@ def main() -> None:
                 del h_mixed, tel, ce_loss, aux_loss
 
             # Project L31(QSA) voice-hub gradients orthogonally away from Gemini-4 conversational subspace!
-            proj_stat = voice_proj.project_domain_gradients_(l31_named)
+            proj_stat = voice_proj.project_domain_gradients_(l31_named) if voice_proj is not None else {"mean_removed_voice_conflict_ratio": 0.0}
             bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
             exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
-            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-            opt.step()
+            if trainable_params:
+                torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+                opt.step()
             bundle.update_cls_router_biases(eta=0.002, max_abs=1.5)
             if step % 32 == 0:
                 torch.cuda.empty_cache()
@@ -512,6 +639,7 @@ def main() -> None:
                 "lr": round(cur_lr, 8),
                 "loss": round(mean_loss, 5),
                 "spec_aux_loss": round(spec_aux_sum / max(1, valid_mbs), 5),
+                "packed_docs": step_packed_docs,
                 "step_s": round(time.perf_counter() - st0, 2),
                 "peak_vram_gb": round(torch.cuda.max_memory_allocated(bundle.device) / 1e9, 2),
                 "live_vram_gb": round(torch.cuda.memory_allocated(bundle.device) / 1e9, 2),
@@ -528,7 +656,7 @@ def main() -> None:
             step_logs.append(row)
             if step == 1 or step % 5 == 0 or step == args.steps:
                 print(
-                    f"[Stage1-Asym64] step={step}/{args.steps} loss={row['loss']:.4f} aux={row['spec_aux_loss']:.4f} "
+                    f"[Stage1-Asym64] step={step}/{args.steps} loss={row['loss']:.4f} aux={row['spec_aux_loss']:.4f} docs={step_packed_docs} "
                     f"vram={row['peak_vram_gb']:.2f}GB live={row['live_vram_gb']:.2f}GB exp={row['updated_experts']} "
                     f"alpha=(p2:{row['alpha_p2_abs_mean']:.5f}, sb8:{row['alpha_mp_sb8_abs_mean']:.5f}, sb3:{row['alpha_mp_sb3_abs_mean']:.5f}, "
                     f"plan:{row['alpha_plan_abs_mean']:.5f}, vert:{row['alpha_vert_abs_mean']:.5f}) "
@@ -622,13 +750,14 @@ def main() -> None:
             ch_h, _ = bundle.forward_hidden(ch_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
             rj_h, _ = bundle.forward_hidden(rj_ids_b, use_loop64=False, use_checkpoint=True, use_coat=True)
 
-            # Find first assistant divergence token for exact FTPO anti-slop branch penalty
-            asst_start = int((ch_lbl != -100).nonzero()[0].item())
+            # Q31 FIX: Target FTPO strictly at the FIRST visible response token AFTER `</think>` (NEVER inside `<think>`!)
+            vis_ch = find_post_think_first_visible_pos(ch_ids.tolist(), ch_lbl.tolist(), think_end_id=think_end_id)
+            vis_rj = find_post_think_first_visible_pos(rj_ids.tolist(), rj_lbl.tolist(), think_end_id=think_end_id)
             slop_branches: list[tuple[int, int, int]] = []
-            if asst_start > 0 and asst_start < len(rj_ids):
-                bad_tok = int(rj_ids[asst_start].item())
-                if bad_tok != int(ch_ids[asst_start].item()):
-                    slop_branches.append((0, asst_start - 1, bad_tok))
+            if vis_ch is not None and vis_rj is not None and vis_ch > 0 and vis_rj < len(rj_ids):
+                bad_tok = int(rj_ids[vis_rj].item())
+                if bad_tok != int(ch_ids[vis_ch].item()):
+                    slop_branches.append((0, vis_ch - 1, bad_tok))
 
             total_loss, m = compute_qwen4_voice_v3_chunked_loss(
                 lm_head=bundle.lm_head,
@@ -641,6 +770,7 @@ def main() -> None:
                 slop_branch_positions=slop_branches,
                 think_start_id=think_start_id,
                 think_end_id=think_end_id,
+                think_close_boost=float(args.think_close_boost) if pair_has_think else 0.0,
                 chunk_tokens=128,
             )
             (total_loss / args.grad_accum).backward()
@@ -652,8 +782,9 @@ def main() -> None:
 
         bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
         exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
-        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-        opt.step()
+        if trainable_params:
+            torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
+            opt.step()
         if step % 32 == 0:
             torch.cuda.empty_cache()
         denom = max(1, valid_pairs)

@@ -1381,6 +1381,32 @@
               "highlight_kfc_doubao_zh": "行，去吧，那边能给你写小作文。 (alpha=-1.2: 行，走之前记得把 KFC 那顿报销了。)"
             },
             "public_community_hf_release": "TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4 (qwen4_35b_directed_rsi_expert_table.json + QWEN4_AFFECTIVE_AND_COGNITIVE_CIRCUIT_ATLAS.md)"
+          },
+          "v5_directed_rsi_diagnostic_run_and_forensic_lessons": {
+            "status": "stopped_and_superseded_by_v6_clean_base_restart",
+            "audited_at": "2026-12-06T13:38:00-06:00",
+            "hf_overwritten": false,
+            "verified_partial_scores": {
+              "siliconbench_omni_12mcp": "5/12 (55.90 7-axis, +12.67 rebound vs v4 43.23)",
+              "web_research": "2/5 (0.6483, +0.133 vs v4)",
+              "feel_8axis": 0.9752,
+              "long_context_115k": "3/3 + ledger + 0.9944 Feel",
+              "social_hfe_v1": "4/6 PASS (0.90)",
+              "antisyc12_v1": "11/12 (91.7%, 0 servility cliches)",
+              "esp32_s3": "9/10 (C=4/5, HW=5/5)",
+              "verilogeval_v2": "93/156 (59.62%, 193.7s — monotonic decay from 103->99->95->93)",
+              "hfe_and_pcb": "27/32 (32/32 semantic, 3 unclosed </think>, think=20.6ch) / PCB 2/6 (rushed arithmetic)",
+              "uw_madison": "0/5 (0.3704, egr397_ethics=0.90)"
+            },
+            "hardware_proof": "Directed k=48/256 cut peak VRAM -8.40 GB (21.74 -> 13.34 GB) and awakened 177/256 (69.1%) specialists cleanly",
+            "six_structural_bugs_exposed_for_v6_fix": [
+              "BUG1_FTPO_INSIDE_THINK: train_qwen4_omni_rsi.py targeted asst_start=token0 inside <think>, penalizing 'Let'/'Step' reasoning openers; stacked 132 cumulative Stage-2 ORPO steps across v3->v4->v5 collapsed <think> length (PCB 6/6->2/6, Verilog 103->93, 3 unclosed </think>).",
+              "BUG2_SPARSE_SERVILITY_UNDERPOWERED: 56 ORPO steps with backbone lr=2e-6 gave L06.E212 ~6 tiny hits while native RLHF servility in shared_expert & L24..L31 Basal o_proj stayed untouched; fixed via zero-latency Basal orthogonal weight bake + lr=5e-5 pure_servility_retrain.",
+              "BUG3_TOOL_CALL_STARVATION: Only 5/36,874 (0.013%) corpus records had native <tool_call> schema and _tokenize_chat_record never passed tools= to apply_chat_template.",
+              "BUG4_TEMPLATE_CLONING_AND_HIDDEN_DUPS: qwen4_q2_v2_super_shards contained 4,397 (11.9%) dup user prompts (UW 62%, Voice 82%, Silicon 38%), and v4/v5 cloned ~6 hand-written templates x4/x5 while ignoring 3,140 real iverilog -g2012 compiling HDL circuits (92% pass rate!).",
+              "BUG5_UNPACKED_MICROBATCHES: train_qwen4_omni_rsi.py sent 1 unpacked sample/microbatch instead of doc_ids block-diagonal packing (wasting 4x-6x real data exposure per step!).",
+              "BUG6_5GEN_CHAIN_DRIFT: Chaining Base->v1->v2->v3->v4->v5 accumulated ~900 shared-backbone steps on small synthetic mixes -> v6 restarts cleanly from pristine Base NVFP4 with 55K+ unique generalist-balanced zero-dup corpus!"
+            ]
           }
         }
       }

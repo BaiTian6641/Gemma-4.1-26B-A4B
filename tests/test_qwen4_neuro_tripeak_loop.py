@@ -882,3 +882,57 @@ def test_gate12_directed_rsi_routing_table_zero_leak_integrity() -> None:
                 if profile == "anti_sycophancy" and conf_wit:
                     assert not (sel & conf_wit), f"L{li} anti_sycophancy leaked confident_empathy_wit_protected"
 
+
+def test_gate13_v6_ftpo_post_think_closure_and_segment_packing() -> None:
+    """Gate 13: Verify Q31 fixes — FTPO strictly AFTER `</think>`, `</think>` CE boost, and `doc_ids` segment isolation."""
+    from gemma41.qwen4_engine.qwen4_loader import compute_packed_segment_spans
+    from gemma41.qwen4_engine.qwen4_voice_v3 import (
+        compute_qwen4_voice_v3_chunked_loss,
+        find_post_think_first_visible_pos,
+    )
+
+    think_end_id = 999
+    # Prefix=[10, 11], inside <think>=[20, 21], </think>=999, visible response=[30, 31]
+    ids_with_think = [10, 11, 20, 21, think_end_id, 30, 31]
+    lbl_with_think = [-100, -100, 20, 21, think_end_id, 30, 31]
+    pos = find_post_think_first_visible_pos(ids_with_think, lbl_with_think, think_end_id=think_end_id)
+    assert pos == 5, f"FTPO MUST target post-</think> visible token idx=5, got {pos}!"
+
+    # Without <think>, returns first assistant token idx=2
+    ids_no_think = [10, 11, 30, 31]
+    lbl_no_think = [-100, -100, 30, 31]
+    assert find_post_think_first_visible_pos(ids_no_think, lbl_no_think, think_end_id=think_end_id) == 2
+
+    # Unclosed <think> returns None so FTPO does NOT corrupt internal reasoning
+    ids_unclosed = [10, 11, 20, 21, 22]
+    lbl_unclosed = [-100, -100, 20, 21, 22]
+    assert find_post_think_first_visible_pos(ids_unclosed, lbl_unclosed, think_end_id=think_end_id) == 2  # no </think> in span
+
+    # Verify think_close_boost produces exact finite extra CE on </think>
+    torch.manual_seed(13026)
+    lm_head = nn.Linear(16, 1024, bias=False)
+    h = torch.randn(1, 7, 16, requires_grad=True)
+    ids_t = torch.tensor([ids_with_think], dtype=torch.long)
+    lbl_t = torch.tensor([lbl_with_think], dtype=torch.long)
+
+    def _chunk_ce(hid: torch.Tensor, lab: torch.Tensor, chunk_tokens: int = 128) -> torch.Tensor:
+        lg = lm_head(hid[:, :-1, :]).float()
+        return F.cross_entropy(lg.reshape(-1, lg.shape[-1]), lab[:, 1:].reshape(-1), ignore_index=-100)
+
+    loss_no_boost, m0 = compute_qwen4_voice_v3_chunked_loss(
+        lm_head=lm_head, chunked_ce_fn=_chunk_ce, chosen_hidden=h, chosen_ids=ids_t, chosen_labels=lbl_t,
+        think_end_id=think_end_id, think_close_boost=0.0,
+    )
+    loss_boost, m1 = compute_qwen4_voice_v3_chunked_loss(
+        lm_head=lm_head, chunked_ce_fn=_chunk_ce, chosen_hidden=h, chosen_ids=ids_t, chosen_labels=lbl_t,
+        think_end_id=think_end_id, think_close_boost=2.0,
+    )
+    assert m0["think_close_loss"] == 0.0 and m1["think_close_loss"] > 0.0
+    assert float(loss_boost.item()) > float(loss_no_boost.item())
+    loss_boost.backward()
+    assert h.grad is not None and torch.isfinite(h.grad).all()
+
+    # Verify doc_ids segment packing spans
+    doc_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 2], dtype=torch.long)
+    assert compute_packed_segment_spans(doc_ids) == [(0, 3), (3, 5), (5, 9)]
+

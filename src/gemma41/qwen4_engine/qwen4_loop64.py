@@ -1065,16 +1065,18 @@ class Qwen4MiddleLoop64Controller(nn.Module):
 
         try:
             h = hidden_states
-            # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1)
+            landmark_slots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1; capture Q29 Pulse-Aligned L05 early Eureka anchor!)
             for li in range(0, cfg.loop_start):
                 h = layer_call_fn(li, layers[li], h, 1)
+                if li == 5 and self.cortical_vertical_mhc is not None:
+                    landmark_slots[5] = _quantize_landmark_fp8(h)
             h_entry = h
             telemetry["taps"]["L11"] = h_entry.detach()
 
             # Initialize compact 64-dim Thalamic Context Bus & FP8 E4M3 Landmark Bank
             if self.thalamic_bus is not None:
                 self.current_thalamic_state = self.thalamic_bus.init_state(h_entry)
-            landmark_slots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             if self.cortical_vertical_mhc is not None:
                 landmark_slots[11] = _quantize_landmark_fp8(h_entry)
 
@@ -1166,8 +1168,8 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                         h_pl_merged = self.bridge_plan.merge_output(h, h_pl_run)
                         h = torch.where(pl_mask.unsqueeze(-1), h_pl_merged, h)
 
-                # Record FP8 QSA boundary landmarks & update persistent Thalamic Context Bus
-                if li in (15, 19, 23, 27, 31):
+                # Q30 Pulse-Aligned FP8 cortical landmarks (empirically measured Q29 Apical pulse & DEQ contraction boundaries!)
+                if li in (14, 19, 24, 27, 31, 34):
                     if self.cortical_vertical_mhc is not None:
                         landmark_slots[li] = _quantize_landmark_fp8(h)
                     if self.thalamic_bus is not None and self.current_thalamic_state is not None:
@@ -1206,8 +1208,8 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                     if self.cortical_vertical_mhc is not None and li in top_down_hub_map:
                         h_cur = self.cortical_vertical_mhc.forward_top_down(h_cur, h_pass1, hub_idx=top_down_hub_map[li])
                     h_cur = layer_call_fn(li, layers[li], h_cur, 2)
-                    # Close bidirectional loop: update FP8 landmark slots & thalamic bus with Pass-2 refined QSA hubs!
-                    if li in (15, 23, 27, 35):
+                    # Close bidirectional loop: update FP8 pulse-aligned landmark slots & thalamic bus!
+                    if li in (14, 24, 27, 34, 35):
                         if self.cortical_vertical_mhc is not None:
                             landmark_slots[li] = _quantize_landmark_fp8(h_cur)
                         if self.thalamic_bus is not None and self.current_thalamic_state is not None:

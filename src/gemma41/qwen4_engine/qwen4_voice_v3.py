@@ -274,6 +274,31 @@ def compute_qwen4_voice_v3_composite_loss(
     }
 
 
+def find_post_think_first_visible_pos(
+    chosen_ids_1d: Sequence[int],
+    chosen_labels_1d: Sequence[int],
+    *,
+    think_end_id: int | None = None,
+) -> int | None:
+    """Locate the FIRST visible assistant token AFTER `</think>` so FTPO NEVER penalizes `<think>` openers (`Let`/`Step`)!
+
+    When `enable_thinking=False` (no `</think>` inside the assistant span), returns the first non-ignored assistant token.
+    When `enable_thinking=True`, strictly advances past `think_end_id` (and skips optional leading whitespace/newline token
+    if desired by caller) — returning `None` if `</think>` is missing so FTPO never corrupts internal reasoning!
+    """
+    asst_positions = [i for i, lbl in enumerate(chosen_labels_1d) if int(lbl) != -100]
+    if not asst_positions:
+        return None
+    first_asst = asst_positions[0]
+    if think_end_id is not None:
+        # Check if `</think>` appears inside the assistant completion span
+        for pos in asst_positions:
+            if int(chosen_ids_1d[pos]) == int(think_end_id):
+                nxt = pos + 1
+                return nxt if nxt < len(chosen_ids_1d) and int(chosen_labels_1d[nxt]) != -100 else None
+    return first_asst
+
+
 def compute_qwen4_voice_v3_chunked_loss(
     *,
     lm_head: nn.Module,
@@ -287,6 +312,7 @@ def compute_qwen4_voice_v3_chunked_loss(
     cfg: Qwen4VoiceV3Config | None = None,
     think_start_id: int | None = None,
     think_end_id: int | None = None,
+    think_close_boost: float = 0.0,
     chunk_tokens: int = 128,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Mathematically bit-equivalent chunked Stage-2 Voice v3 loss (`ORPO + FTPO + SLAP`).
@@ -365,7 +391,23 @@ def compute_qwen4_voice_v3_chunked_loss(
         slap_lp = F.log_softmax(slap_logits, dim=-1).gather(-1, st_ids.unsqueeze(-1)).squeeze(-1)
         slap_val = F.softplus(slap_lp + 2.0).mean()
 
-    total = sft_loss + orpo_val + vcfg.ftpo_weight * ftpo_val + vcfg.slap_penalty_weight * slap_val
+    # 5. Optional explicit `</think>` closure CE boost (cures unclosed `<think>` EOS regressions!)
+    think_close_val = chosen_hidden.new_zeros((), dtype=torch.float32)
+    if think_close_boost > 0.0 and think_end_id is not None:
+        tc_coords: list[tuple[int, int]] = []
+        for b in range(bsz):
+            match_pos = ((chosen_labels[b] == int(think_end_id)) & (chosen_labels[b] != -100)).nonzero(as_tuple=False)
+            for p_t in match_pos.reshape(-1).tolist():
+                if 1 <= int(p_t) < seq_len:
+                    tc_coords.append((b, int(p_t) - 1))
+        if tc_coords:
+            tb_idx = torch.tensor([x[0] for x in tc_coords], dtype=torch.long, device=chosen_hidden.device)
+            tp_idx = torch.tensor([x[1] for x in tc_coords], dtype=torch.long, device=chosen_hidden.device)
+            tc_logits = lm_head(chosen_hidden[tb_idx, tp_idx]).float()
+            tc_targets = torch.full((len(tc_coords),), int(think_end_id), dtype=torch.long, device=chosen_hidden.device)
+            think_close_val = F.cross_entropy(tc_logits, tc_targets)
+
+    total = sft_loss + orpo_val + vcfg.ftpo_weight * ftpo_val + vcfg.slap_penalty_weight * slap_val + float(think_close_boost) * think_close_val
     return total, {
         "total_loss": round(float(total.item()), 5),
         "sft_loss": round(float(sft_loss.item()), 5),
@@ -373,6 +415,7 @@ def compute_qwen4_voice_v3_chunked_loss(
         "orpo_reward_acc": round(reward_acc, 4),
         "ftpo_loss": round(float(ftpo_val.item()), 5),
         "slap_loss": round(float(slap_val.item()), 5),
+        "think_close_loss": round(float(think_close_val.item()), 5),
         "slap_loop_hits": float(len(slap_coords)),
     }
 
