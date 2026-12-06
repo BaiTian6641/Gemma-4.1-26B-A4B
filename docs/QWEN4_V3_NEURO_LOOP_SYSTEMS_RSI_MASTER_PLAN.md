@@ -136,4 +136,18 @@ Recent breakthroughs in deep learning (**Attention Residuals / `AttnRes`**, Moon
   - Pre-sprint estimated `~210s` -> Post-APOLLO/D2H (`aa4338d`) **`163.78s`** -> Post-QSA/BiCortical/Engram (`20d22ab`) **`60.74s`** (**`3.46x` real end-to-end speedup!**), `vram0 = 19.04 GB`, `live0 = 12.73 GB` (0.000 MB leak), `vram1 = 14.47 GB`.
 - **Native 40L (`4/4` microbatches at `1792 tokens`)**:
   - `66.73s` (`aa4338d`) -> **`27.28s`** (`fwd+bwd = 19.11s` = **`4.78 s` per 1792-token microbatch!**), `vram0 = 13.97 GB`, `live0 = 12.70 GB`.
-- **Projected Real Round-4 Stage-1 Average (`65%` `loop64`, mixed lengths)**: `~71 s/step` -> **`~18-26 s/step`** (**`200` steps in `~75-85 min`** vs `4.0 hours`!).
+- **Actual Measured Round-4 Stage-1 (`65%` `loop64`, 200 steps, `Subspace C = 128/256` = 50% MoE)**: **`7351.3s` (`2h02m`, `~36.8 s/step` incl. 4 full surgical checkpoints vs `4.0 hours` in Round-3)**, `loss 0.5537 -> 0.3427 (min 0.0075)`, `vram = 19.10 GB` flat (`0.000 MB` leak).
+
+### 10.4 Final `v3_neuro_omni` Release & Zero-Contamination Benchmark Ledger (`2026-12-05 23:21 CST`)
+- **Public HuggingFace Open-Weights Release**: [`TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4`](https://huggingface.co/TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4) (`private=False`, commit `13f6f2adf5daceb1a0a021678f38335585052703`, `32` files / `46.21 GB`, uploaded in `151.9s`; includes `7` shared-`w13` NVFP4 safetensors shards, `qwen4_loop64_controller.pt`, experimental `dspark_drafter_frspec32k.pt`, and zero-`N/A` Model Card).
+- **Live Serving & Disk**: `vLLM MTP-3` ONLINE at `http://127.0.0.1:8000/v1` (`176.7-183.3 tok/s` BS=1, `230.8-267.2 tok/s` BS=4, MTP-3 acceptance `2.40-2.92`, `80-90%` prefix cache); workstation `work/ = 254G / 350G`.
+- **Headline Wins vs `scaleup_v2`**:
+  - `SiliconBench-Omni 12-MCP` 7-Axis Composite: `58.60 -> 63.18` (`+4.58`, `6/12`, `L0=2/2`, `engineering_reporting=100%`, `team_collaboration=100%`).
+  - `HFE 8x4` & Anti-Overthinking: `28/32 (pass^4 4/8) -> 30/32 (93.75%, pass^4 6/8 = 75.0%)`, Tier-0 `34.2 chars`, `0.0%` overthinking, `0` loops.
+  - `Adversarial Web Research`: `1/5 (0.5233) -> 4/5 (0.8475)` (`+0.3242`); `UW ESL 118 / InterEGR 397`: `0.3685 -> 0.4618`; `Feel Pacing`: `0.9005 -> 0.9255` (`0.9778` composite); `115K Long-Context`: `3/3` needles + `ledger=True` + ALL `8/8` Feel `1.0000` (`24.26s`).
+  - `TriPeak-4iter` + `BiCorticalVerticalMHC`: solved community low-loop-rate / repetition (`Peak-1 SB3 = 93.12%`, `Peak-3 SB8 = 94.24%`, Ouro adaptive `3.17/4` iters, STEM NLL `-0.0567`, Chat NLL `-0.0956`, `0` repetition loops).
+  - `VerilogEval v2 (N=156)`: `99/156 (63.46%)` in `258.1s` (`1.42x` faster than `scaleup_v2`).
+- **Transparent Regression Audit & `v4` Action Items**:
+  - `HLE-Verified (N=64) + HLE-Rolling (N=36)`: `14/64 + 4/36 (18/100) -> 7/64 + 2/36 (9/100)`. Paired item-level forensic diff confirmed `HLE-Verified` mean completion length contracted `-24.8%` (`7762.1 -> 5835.6` tokens; 4/7 lost questions cut `1.7x-10x` shorter, e.g., Physics `12288 -> 1203` tok) from `116` cumulative Stage-2 anti-overthinking steps (`48` v2 + `32` R3 + `36` R4) combined with native 40L vLLM serving (where `qwen4_loop64_controller.pt` is not yet hooked into vLLM).
+  - `ESP32-S3 / MCU`: `10/10 -> 8/10` (`HW-FW = 5/5` intact at `1.0/1.0`; `C-sandbox = 3/5` with a single undeclared var typo on `c3` and runtime edge case on `c5`).
+  - `v4` Fix Plan: (1) Condition Stage-2 ORPO on difficulty tier by pairing Tier-0 conciseness with **Tier-3 Long-CoT Preservation Pairs** (`4K-10K` verified derivations vs premature `<2K` exits); (2) expose `qwen4_loop64_controller.pt` as a native vLLM plugin; (3) stabilize `DSpark` with `out_norm` + lower LR (`2e-4` + cosine warmup).

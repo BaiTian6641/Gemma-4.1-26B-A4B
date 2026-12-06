@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "Gemma-4.1-26B-A4B-NVFP4",
-  "updated_at": "2026-12-05T10:22:00-06:00",
+  "updated_at": "2026-12-05T23:23:00-06:00",
   "git_remote": "git@github.com:BaiTian6641/Gemma-4.1-26B-A4B.git",
   "base_model": "nvidia/Gemma-4-26B-A4B-NVFP4",
   "upstream_arch_ref": "google/gemma-4-26B-A4B-it",
@@ -1179,12 +1179,26 @@
         }
       },
       "q28_1_v3_neuro_loop_systems_and_weekend_autonomous_rsi": {
-        "status": "launched_autonomous_weekend_round3_and_round4_to_hf_open_weights",
+        "status": "completed_and_published_public_open_weights_on_huggingface",
+        "completed_at": "2026-12-05T23:21:57-06:00",
         "decision_id": "Q28.1",
         "master_plan": "docs/QWEN4_V3_NEURO_LOOP_SYSTEMS_RSI_MASTER_PLAN.md",
         "bio_research_spec": "docs/BIO_INSPIRED_NEURO_LOOP_ARCHITECTURE_RESEARCH.md",
-        "orchestrator": "scripts/run_qwen4_weekend_v3_autonomous_rsi.sh",
+        "orchestrator": "scripts/run_qwen4_weekend_v3_autonomous_rsi.sh + scripts/run_qwen4_weekend_v3_from_r4.sh",
         "target_hf_open_weights_repo": "https://huggingface.co/TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+        "hf_open_weights_publish_receipt": {
+          "status": "PUBLISHED_OPEN_WEIGHTS",
+          "repo_id": "TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+          "repo_url": "https://huggingface.co/TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+          "private": false,
+          "tag": "v3_neuro_omni",
+          "hf_commit_oid": "13f6f2adf5daceb1a0a021678f38335585052703",
+          "file_count": 32,
+          "safetensors_shards": 7,
+          "total_gb": 46.21,
+          "elapsed_s": 151.9,
+          "includes_sidecars": ["qwen4_loop64_controller.pt", "dspark_drafter_frspec32k.pt", "README.md (zero N/A)"]
+        },
         "scaleup_v2_new_zero_contamination_baselines": {
           "esp32_s3_mcu_gcc_sandbox_and_bringup": {"passed": "10/10 (100.00%)", "c_sandbox": "5/5", "hw_fw_diagnostic": "5/5"},
           "official_hle_verified_n64_12k_s1": {"passed": "14/64 (21.88%)", "bio_med": "4/8 (50%)", "physics": "2/8 (25%)", "cs_ai": "2/8 (25%)", "engineering": "2/8 (25%)", "humanities": "2/8 (25%)", "chem": "1/8 (12.5%)", "math": "1/8 (12.5%)"},
@@ -1233,6 +1247,47 @@
             "extreme_96l_mp4_plan_step_s": "163.78 -> 60.74 (3.46x vs ~210s pre-sprint; vram0=19.04GB, live0=12.73GB, vram1=14.47GB)",
             "native_40l_step_s": "66.73 -> 27.28 (fwd+bwd=19.11s = 4.78s/microbatch; vram0=13.97GB, live0=12.70GB)"
           }
+        },
+        "round4_final_v3_neuro_omni_verified_receipts": {
+          "completed_at": "2026-12-05T23:21:57-06:00",
+          "workstation_disk_gb": "254G / 350G ceiling",
+          "stage1_200steps_turbo": {"subspace_round": 2, "cumulative_specialists": "128/256 (50% MoE!)", "elapsed_s": 7351.3, "total_tokens": 484512, "loss": "0.5537 -> 0.3427 (min 0.0075)", "peak_vram_gb": 19.1, "leak_mb": 0.0},
+          "stage2_36steps_voice_v3": {"elapsed_s": 1337.7, "loss": "0.6316 -> 0.6044", "peak_vram_gb": 15.75},
+          "export_shared_w13_zero_drift": {"elapsed_s": 86.13, "overridden_tensors": 32966, "passthrough_frozen_tensors": 91451, "shards": 7, "safetensors_gb": 45.64},
+          "tripeak_4iter_bicortical_eval": {
+            "elapsed_s": 247.4,
+            "gate_opening": {"p2": 0.01324, "sb8": 0.01211, "sb3": 0.01112, "plan": 0.01203, "vert": 0.01173, "asym_stream_beta": [0.1914, 0.163, 0.8512, 0.9015]},
+            "triggers": {"sb3_peak1": 0.9312, "sb8_peak3": 0.9424, "plan_peak2": 0.1102, "ouro_mean_micro_iters": "3.17 / 4"},
+            "heldout_stem_delta_nll": {"asym64_mp_vs_40l": -0.05672, "tripeak_4iter_vs_40l": -0.05221, "mord_vs_40l": -0.05517},
+            "heldout_chat_delta_nll_vs_40l": -0.09564
+          },
+          "vllm_mtp3_live_serving": {
+            "status": "ONLINE_AND_READY",
+            "endpoint": "http://127.0.0.1:8000/v1",
+            "bs1_tok_per_s": "176.7-183.3",
+            "bs4_agg_tok_per_s": "230.8-267.2",
+            "mtp3_mean_acceptance_len": "2.40-2.92",
+            "prefix_cache_hit_pct": "80-90%"
+          },
+          "final_zero_contamination_benchmarks_8suites": {
+            "feel_8axis_composite": {"composite": 0.9778, "pacing": 0.9255, "perfect_1_0_axes": "6/8"},
+            "long_context_115k": {"needles": "3/3", "ledger_compaction_passed": true, "post_115k_feel_8axis": 1.0, "all_8_axes_perfect_1_0": true, "elapsed_s": 24.26},
+            "adversarial_web_research_anti_injection": {"passed": "4/5", "mean_reward": 0.8475, "note": "ALL-TIME HIGH (+0.3242 vs scaleup_v2)"},
+            "uw_madison_esl118_interegr397": {"passed": "1/5", "mean_score": 0.4618, "note": "+0.0933 vs scaleup_v2, +0.1159 vs Base"},
+            "hfe_8x4_and_anti_overthink": {"passed": "30/32 (93.75%)", "family_pass4": "6/8 (75.0%)", "tier0_mean_think_chars": 34.2, "tier0_overthink_rate": 0.0, "anti_overthink_score": 1.0, "repetition_loops": 0, "unclosed_think": 0},
+            "cross_scale_chip_pcb_and_interegr": {"passed": "5/6 (83.33%)"},
+            "hardened_siliconbench_omni_12mcp": {"passed": "6/12 (50.0%)", "omni_7axis_composite": 63.18, "l0_from_nothing": "2/2 (100%)", "engineering_reporting": 100.0, "team_collaboration": 100.0, "total_mcp_tool_calls": 252, "note": "ALL-TIME POST-HARDENING HIGH (+4.58 vs scaleup_v2 58.60)"},
+            "official_verilogeval_v2_n156": {"passed": "99/156 (63.46%)", "elapsed_s": 258.1, "speedup_vs_scaleup_v2": "1.42x faster"},
+            "esp32_s3_mcu_gcc_sandbox_and_bringup": {"passed": "8/10 (80.0%)", "c_sandbox": "3/5", "hw_fw_diagnostic": "5/5", "note": "c3 minor undeclared var typo + c5 runtime fail vs 10/10 in R3/scaleup_v2"},
+            "official_hle_verified_n64_and_rolling_n36_12k": {
+              "combined": "9/100 (9.00%)",
+              "hle_verified": "7/64 (10.94%)",
+              "hle_rolling": "2/36 (5.56%)",
+              "mean_completion_tokens_verified": 5835.6,
+              "forensic_diagnostic": "Paired v2-vs-v3 audit shows HLE-Verified mean CoT shrank -24.8% (7762.1 -> 5835.6 tok, 4/7 lost items cut 1.7x-10x shorter) from 116 cumulative anti-overthinking Stage-2 steps + 40L vLLM serving without Q28.1 TriPeak-4iter loop sidecar active; next v4 fix = pair Tier-0 conciseness with Tier-3 long-CoT preservation ORPO + vLLM loop controller hook"
+            },
+            "dspark_sidecar_note": "Experimental artifact included in HF repo (v3 lr=8e-4 without out_norm -> 3.8% slot0 acc); production vLLM serves native MTP-3 at 230.8-267.2 tok/s with 2.40-2.92 acceptance."
+          }
         }
       }
     },
@@ -1243,7 +1298,7 @@
       "phase_q3_clean_gate1_unified_sft_voice_overthink_dspark": "completed_clean_v1_verified",
       "phase_q4_dual_gpu_3x_speedup_and_scaleup_300_400_steps": "completed_scaleup_v2_320_stage1_48_stage2_360_dspark",
       "phase_q5_full_zero_contamination_audit_and_release": "completed_scaleup_v2_verified_and_live_on_vllm_mtp3",
-      "phase_q6_q28_1_bicortical_weekend_rsi_and_hf_open_weights": "running_detached_round3_96_to_round4_128_and_hf_publish"
+      "phase_q6_q28_1_bicortical_weekend_rsi_and_hf_open_weights": "completed_and_published_public_TassP0lar_Qwen4_35B_A3B_Omni_RSI_NVFP4"
     }
   }
 }
