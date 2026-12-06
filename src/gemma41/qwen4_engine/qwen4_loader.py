@@ -635,11 +635,20 @@ class LoadedQwen4SurgicalBundle:
         return ApolloMergedOptimizer(groups, lr=lr, weight_decay=weight_decay)
 
     def zero_all_expert_grads(self) -> None:
+        from .qwen4_split_moe import flush_all_async_specialist_grads
+        flush_all_async_specialist_grads()
         for bank in self.moe_banks:
-            bank.zero_pending_grads()
+            bank._pending_grads.clear()
+            if bank._slot_touched:
+                bank._slot_touched = [False] * len(bank._slot_touched)
+            bank._all_slots_touched = False
+            bank._any_slot_touched = False
+            bank._has_non_slab_grads = False
 
     def total_pending_expert_grad_sq_norm(self) -> float:
-        return sum(bank.pending_grad_sq_norm() for bank in self.moe_banks)
+        from .qwen4_split_moe import flush_all_async_specialist_grads
+        flush_all_async_specialist_grads()
+        return sum(bank.pending_grad_sq_norm(_already_flushed=True) for bank in self.moe_banks)
 
     def step_all_experts(
         self,
@@ -661,6 +670,7 @@ class LoadedQwen4SurgicalBundle:
                 grad_scale=grad_scale,
                 refresh_packed_cache=True,
                 compute_device=step_dev,
+                _already_flushed=True,
             )
         return {"updated_expert_matrices": updated, "global_grad_norm": round(total_norm, 5), "clip_scale": round(clip_scale, 5)}
 
@@ -1004,6 +1014,45 @@ def load_surgical_qwen4_nvfp4(
             down_s2=_get_tensor(f"{ep}.down_proj.weight_scale_2", "cpu"),
         )
 
+    # Install SM120 Triton 3.9+ fused `causal_conv1d_silu` (`K=4`) across all 30 GDN layers (0 PyTorch fallback!)
+    from .qwen4_triton_kernels import install_triton_causal_conv1d_hook
+    install_triton_causal_conv1d_hook()
+
+    # Dedicated cuda:0 side-stream so `SharedExpert(cuda:0)` runs simultaneously with `RoutedExperts(cuda:1)`!
+    shared_moe_stream: torch.cuda.Stream | None = (
+        torch.cuda.Stream(device=dev) if (dev.type == "cuda" and sec_dev is not None and sec_dev.type == "cuda") else None
+    )
+
+    def _install_dual_gpu_moe_overlap(mlp_mod: nn.Module) -> None:
+        if shared_moe_stream is None:
+            return
+        import torch.nn.functional as _F
+
+        def _overlap_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+            bsz_m, seq_m, h_dim = hidden_states.shape
+            h_flat = hidden_states.view(-1, h_dim)
+            if not h_flat.is_cuda:
+                sh_out = _F.sigmoid(mlp_mod.shared_expert_gate(h_flat)) * mlp_mod.shared_expert(h_flat)
+                _, rw, se = mlp_mod.gate(h_flat)
+                return (mlp_mod.experts(h_flat, se, rw) + sh_out).reshape(bsz_m, seq_m, h_dim)
+
+            main_s = torch.cuda.current_stream(h_flat.device)
+            ev_in = torch.cuda.Event()
+            ev_in.record(main_s)
+            with torch.cuda.stream(shared_moe_stream):
+                shared_moe_stream.wait_event(ev_in)
+                sh_out = _F.sigmoid(mlp_mod.shared_expert_gate(h_flat)) * mlp_mod.shared_expert(h_flat)
+                ev_sh = torch.cuda.Event()
+                ev_sh.record(shared_moe_stream)
+            h_flat.record_stream(shared_moe_stream)
+            _, rw, se = mlp_mod.gate(h_flat)
+            exp_out = mlp_mod.experts(h_flat, se, rw)
+            main_s.wait_event(ev_sh)
+            sh_out.record_stream(main_s)
+            return (exp_out + sh_out).reshape(bsz_m, seq_m, h_dim)
+
+        mlp_mod.forward = _overlap_forward  # type: ignore[method-assign]
+
     moe_banks: list[Qwen4SurgicalMoEBank] = []
     for li, lyr in enumerate(lm.layers):
         # ALL 28 trainable layers L12..L39 (`28 x 432 MiB = 11.81 GiB`) fit natively inside RTX 5070 Ti 16GB HBM
@@ -1025,6 +1074,8 @@ def load_surgical_qwen4_nvfp4(
             bank.compile_packed_3d_cache(release_dict=True)
         lyr.mlp.experts = bank
         wrap_qwen4_router_with_pass_adapter(lyr.mlp, bank)
+        if on_secondary:
+            _install_dual_gpu_moe_overlap(lyr.mlp)
         moe_banks.append(bank)
 
     return LoadedQwen4SurgicalBundle(

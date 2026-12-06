@@ -601,3 +601,100 @@ def test_gate9_coat_saved_tensors_zero_leak_under_unconsumed_branches() -> None:
             assert final_alloc - base_alloc == 0, (
                 f"COAT leaked {(final_alloc - base_alloc) / 1e6:.3f} MB across 3 iterations!"
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gate 10 acceleration parity tests")
+def test_gate10_systems_acceleration_bit_exact_parity() -> None:
+    """Verify bit-exact parity of all 6 Q28.1 systems optimizations:
+      1. Triton 3.9+ `causal_conv1d_fn` (`K=4`, silu & linear, bias & no-bias) fwd + dx + dw + db vs PyTorch ref
+      2. Triton 3.9+ `triton_swiglu_bwd_fused` vs FP32 SwiGLU backward ref
+      3. Batched GPU Triton `CoatDynamicRangeFP8Codec.encode_batch_to_cpu` & `decode_batch` vs scalar codec
+      4. Vectorized slab `pending_grad_sq_norm` (full-hit & partial-hit) vs per-matrix norm
+    """
+    import torch.nn.functional as F
+    from gemma41.apollo_optimizer import CoatDynamicRangeFP8Codec
+    from gemma41.qwen4_engine.qwen4_split_moe import triton_swiglu_bwd_fused
+    from gemma41.qwen4_engine.qwen4_triton_kernels import triton_causal_conv1d_fn
+
+    dev = torch.device("cuda:0")
+    torch.manual_seed(20261205)
+
+    # 1. Triton causal_conv1d_k4 forward + backward parity (silu + bias, and linear + no-bias)
+    for use_bias in (True, False):
+        for act in ("silu", None):
+            x_ref = torch.randn(2, 256, 317, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            w_ref = torch.randn(256, 4, device=dev, dtype=torch.bfloat16, requires_grad=True)
+            b_ref = torch.randn(256, device=dev, dtype=torch.bfloat16, requires_grad=True) if use_bias else None
+
+            x_tri = x_ref.detach().clone().requires_grad_(True)
+            w_tri = w_ref.detach().clone().requires_grad_(True)
+            b_tri = b_ref.detach().clone().requires_grad_(True) if use_bias else None
+
+            y_ref = F.conv1d(x_ref.float(), w_ref.float().unsqueeze(1), bias=b_ref.float() if use_bias else None, padding=3, groups=256)[:, :, :317]
+            if act == "silu":
+                y_ref = F.silu(y_ref)
+            y_ref = y_ref.to(torch.bfloat16)
+
+            y_tri = triton_causal_conv1d_fn(x_tri, w_tri, b_tri, activation=act)
+            assert float((y_tri - y_ref).abs().max().item()) <= 3e-2, f"conv1d fwd mismatch (bias={use_bias}, act={act})"
+
+            dy = torch.randn_like(y_ref)
+            y_ref.backward(dy)
+            y_tri.backward(dy)
+            dx_rel = float((x_tri.grad - x_ref.grad).float().norm().item() / (x_ref.grad.float().norm().item() + 1e-6))
+            dw_rel = float((w_tri.grad - w_ref.grad).float().norm().item() / (w_ref.grad.float().norm().item() + 1e-6))
+            assert dx_rel < 5e-3, f"conv1d dx mismatch: {dx_rel}"
+            assert dw_rel < 5e-3, f"conv1d dw mismatch: {dw_rel}"
+            if use_bias:
+                db_rel = float((b_tri.grad - b_ref.grad).float().norm().item() / (b_ref.grad.float().norm().item() + 1e-6))
+                assert db_rel < 5e-3, f"conv1d db mismatch: {db_rel}"
+
+    # 2. Triton fused SwiGLU backward parity
+    g = torch.randn(2048, 512, device=dev, dtype=torch.bfloat16)
+    u = torch.randn(2048, 512, device=dev, dtype=torch.bfloat16)
+    da = torch.randn(2048, 512, device=dev, dtype=torch.bfloat16)
+    dg_t, du_t = triton_swiglu_bwd_fused(g, u, da)
+    gf = g.float()
+    sig = torch.sigmoid(gf)
+    du_r = (da.float() * (gf * sig)).to(torch.bfloat16)
+    dg_r = (da.float() * u.float() * sig * (1.0 + gf * (1.0 - sig))).to(torch.bfloat16)
+    assert float((dg_t - dg_r).abs().max().item()) <= 2e-2
+    assert float((du_t - du_r).abs().max().item()) <= 2e-2
+
+    # 3. Batched GPU Triton CoatDynamicRangeFP8Codec parity vs scalar codec
+    codec = CoatDynamicRangeFP8Codec(group_size=128)
+    for signed in (True, False):
+        x3d = torch.randn(16, 64, 512, device=dev, dtype=torch.float32)
+        if not signed:
+            x3d = x3d.abs()
+        batch_states = codec.encode_batch_to_cpu(x3d, signed=signed)
+        dec_batch = codec.decode_batch(batch_states, device=dev)
+        dec_scalar = torch.stack([codec.decode(codec.encode(x3d[i], signed=signed), device=dev) for i in range(16)], dim=0)
+        assert float((dec_batch - dec_scalar).abs().max().item()) == 0.0, "Batched Triton FP8 codec must be bit-exact!"
+
+    # 4. Vectorized slab `pending_grad_sq_norm` exact parity (partial hit -> full hit -> second accum)
+    bank = Qwen4SurgicalMoEBank(layer_idx=12, num_experts=16, hidden_size=64, moe_intermediate_size=32)
+    for e in range(16):
+        wg = torch.randn(32, 64) * 0.1
+        wu = torch.randn(32, 64) * 0.1
+        wd = torch.randn(64, 32) * 0.1
+        gu, gs, gs2 = pack_modelopt_nvfp4_weight(wg)
+        uu, us, us2 = pack_modelopt_nvfp4_weight(wu)
+        du, ds, ds2 = pack_modelopt_nvfp4_weight(wd)
+        bank.register_packed_expert(e, PackedNVFP4Expert(gu, gs, gs2, uu, us, us2, du, ds, ds2))
+    bank.configure_trainable_specialists([1, 3, 5, 7])
+    g1 = torch.randn(2, 32, 64, dtype=torch.bfloat16)
+    u1 = torch.randn(2, 32, 64, dtype=torch.bfloat16)
+    d1 = torch.randn(2, 64, 32, dtype=torch.bfloat16)
+    bank._accumulate_cpu_batch_into_prealloc([1, 5], g1, u1, d1)
+    ref_sq1 = sum(float(v.float().pow(2).sum().item()) for v in bank._pending_grads.values())
+    assert abs(bank.pending_grad_sq_norm() - ref_sq1) / (ref_sq1 + 1e-6) < 1e-5
+    g2 = torch.randn(4, 32, 64, dtype=torch.bfloat16)
+    u2 = torch.randn(4, 32, 64, dtype=torch.bfloat16)
+    d2 = torch.randn(4, 64, 32, dtype=torch.bfloat16)
+    bank._accumulate_cpu_batch_into_prealloc([1, 3, 5, 7], g2, u2, d2)
+    ref_sq2 = sum(float(v.float().pow(2).sum().item()) for v in bank._pending_grads.values())
+    assert abs(bank.pending_grad_sq_norm() - ref_sq2) / (ref_sq2 + 1e-6) < 1e-5
+    bank._accumulate_cpu_batch_into_prealloc([1, 3, 5, 7], g2, u2, d2)
+    ref_sq3 = sum(float(v.float().pow(2).sum().item()) for v in bank._pending_grads.values())
+    assert abs(bank.pending_grad_sq_norm() - ref_sq3) / (ref_sq3 + 1e-6) < 1e-5

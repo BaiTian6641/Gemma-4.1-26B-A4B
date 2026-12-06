@@ -254,6 +254,102 @@ class CoatDynamicRangeFP8Codec:
             restored = restored * torch.sign(qf)
         return restored.reshape(-1)[:numel].reshape(state_obj["shape"])
 
+    def encode_zero(self, shape: tuple[int, ...], *, signed: bool = True) -> dict[str, Any]:
+        """O(1) bit-exact zero-initialized COAT FP8 moment dict (zero CPU FP8 compute)."""
+        numel = 1
+        for d in shape:
+            numel *= int(d)
+        pad = (-numel) % self.group_size
+        num_groups = (numel + pad) // self.group_size
+        return {
+            "__coat_fp8__": True,
+            "q": torch.zeros((num_groups, self.group_size), dtype=FP8_DTYPE),
+            "amax": torch.zeros((num_groups,), dtype=torch.float32),
+            "exp": torch.ones((num_groups,), dtype=torch.bfloat16),
+            "shape": tuple(int(d) for d in shape),
+            "numel": int(numel),
+            "signed": bool(signed),
+        }
+
+    def encode_batch_to_cpu(
+        self,
+        tensor_3d: torch.Tensor,
+        *,
+        signed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Single-launch GPU Triton COAT FP8 encode for `[S, ...]` -> compact CPU state dicts (>100x faster!)."""
+        s_cnt = int(tensor_3d.shape[0])
+        per_shape = tuple(int(d) for d in tensor_3d.shape[1:])
+        per_numel = 1
+        for d in per_shape:
+            per_numel *= d
+        if s_cnt == 0:
+            return []
+        if per_numel % self.group_size == 0 and tensor_3d.is_cuda:
+            per_groups = per_numel // self.group_size
+            enc = self.encode(tensor_3d.contiguous(), signed=signed)
+            q_cpu = enc["q"].reshape(s_cnt, per_groups, self.group_size).to("cpu")
+            amax_cpu = enc["amax"].reshape(s_cnt, per_groups).to("cpu")
+            exp_cpu = enc["exp"].reshape(s_cnt, per_groups).to("cpu")
+            return [
+                {
+                    "__coat_fp8__": True,
+                    "q": q_cpu[i].clone(),
+                    "amax": amax_cpu[i].clone(),
+                    "exp": exp_cpu[i].clone(),
+                    "shape": per_shape,
+                    "numel": per_numel,
+                    "signed": bool(signed),
+                }
+                for i in range(s_cnt)
+            ]
+        t_cpu = tensor_3d.detach().to("cpu")
+        return [self.encode(t_cpu[i], signed=signed) for i in range(s_cnt)]
+
+    @classmethod
+    def decode_batch(
+        cls,
+        state_objs: list[dict[str, Any]],
+        *,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+        """Single batched H2D + single GPU Triton COAT FP8 decode for homogeneous `[S, ...]` moment dicts."""
+        s_cnt = len(state_objs)
+        assert s_cnt > 0
+        s0 = state_objs[0]
+        per_shape = tuple(s0["shape"])
+        per_numel = int(s0["numel"])
+        signed = bool(s0["signed"])
+        per_groups, group_size = s0["q"].shape
+        can_batch = (
+            per_numel == per_groups * group_size
+            and all(
+                s["q"].shape == (per_groups, group_size)
+                and int(s["numel"]) == per_numel
+                and bool(s["signed"]) == signed
+                for s in state_objs
+            )
+        )
+        if can_batch:
+            q_cat = torch.cat([s["q"] for s in state_objs], dim=0)
+            amax_cat = torch.cat([s["amax"] for s in state_objs], dim=0)
+            exp_cat = torch.cat([s["exp"] for s in state_objs], dim=0)
+            if device is not None:
+                q_cat = q_cat.to(device=device, non_blocking=True)
+                amax_cat = amax_cat.to(device=device, non_blocking=True)
+                exp_cat = exp_cat.to(device=device, non_blocking=True)
+            merged = {
+                "__coat_fp8__": True,
+                "q": q_cat,
+                "amax": amax_cat,
+                "exp": exp_cat,
+                "shape": (s_cnt, *per_shape),
+                "numel": s_cnt * per_numel,
+                "signed": signed,
+            }
+            return cls.decode(merged, device=device)
+        return torch.stack([cls.decode(s, device=device) for s in state_objs], dim=0)
+
     @staticmethod
     def storage_bytes(state_obj: dict[str, Any]) -> int:
         return (

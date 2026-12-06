@@ -189,7 +189,10 @@ class MmapShardedFP8NGramEmbedding(nn.Module):
             pos = torch.where(mask)[0]
             sl = self._get_slice(int(sid))
             rows = local_ids[pos].tolist()
-            fetched = torch.stack([sl[int(r)] for r in rows], dim=0)
+            try:
+                fetched = sl[rows]
+            except Exception:
+                fetched = torch.stack([sl[int(r)] for r in rows], dim=0)
             out[pos] = fetched.to(torch.bfloat16) * self.weight_scale
         return out.reshape(*orig_shape, self.embed_dim)
 
