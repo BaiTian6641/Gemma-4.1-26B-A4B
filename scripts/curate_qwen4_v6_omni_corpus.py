@@ -235,7 +235,8 @@ def _stream_hf_dataset(
     dedup: GlobalZeroDupRegistry,
     fw: HFEContaminationFirewall,
     min_asst_chars: int = 120,
-    max_asst_chars: int = 14000,
+    max_asst_chars: int = 8500,
+    max_total_chars: int = 9200,
     require_think: bool = False,
 ) -> list[dict[str, Any]]:
     """Stream unique, zero-contamination, servility-scrubbed chat records from a public HF training dataset."""
@@ -254,14 +255,16 @@ def _stream_hf_dataset(
         scanned += 1
         if scanned > max_scan or len(out) >= max_take:
             break
-        if time.perf_counter() - t0 > 90.0:
+        if time.perf_counter() - t0 > 95.0:
             break
-        rec = _normalize_hf_row(row, domain=domain)
+        rec = _normalize_hf_row(row, domain=domain, max_total_chars=max_total_chars)
         if rec is None:
             continue
         msgs = rec["messages"]
         u_txt, all_txt = _extract_user_and_all(rec)
         if not u_txt or len(u_txt) < 12:
+            continue
+        if len(all_txt) > max_total_chars:
             continue
         asst_txt = "\n".join(str(m.get("content", "")) + str(m.get("reasoning_content", "")) for m in msgs if m.get("role") == "assistant")
         if len(asst_txt) < min_asst_chars or len(asst_txt) > max_asst_chars:
@@ -276,12 +279,33 @@ def _stream_hf_dataset(
         if not dedup.admit(u_txt):
             continue
         out.append(rec)
-    print(f"  [HF-Stream] {repo_id:44s} -> admitted {len(out):5d} unique (scanned {scanned}, {time.perf_counter()-t0:.1f}s)", flush=True)
+    print(f"  [HF-Stream] {repo_id:44s} ({str(config or 'default'):18s}) -> admitted {len(out):5d} unique (scanned {scanned}, {time.perf_counter()-t0:.1f}s)", flush=True)
     return out
 
 
-def _normalize_hf_row(row: dict[str, Any], *, domain: str) -> dict[str, Any] | None:
-    """Convert diverse HF schemas (messages / conversations / xlam tools / prompt+solution) into canonical Qwen4 format."""
+def _slice_multiturn_to_budget(msgs: list[dict[str, Any]], max_total_chars: int) -> list[dict[str, Any]]:
+    """Slice long multi-turn agent trajectories cleanly on complete assistant turns so `max_seq_len=2560` NEVER cuts mid-turn!"""
+    if len(msgs) <= 2:
+        return msgs
+    acc: list[dict[str, Any]] = []
+    tot = 0
+    last_good_len = 0
+    has_user = False
+    for m in msgs:
+        c_len = len(str(m.get("content", ""))) + len(str(m.get("reasoning_content", "")))
+        if tot + c_len > max_total_chars and last_good_len > 0:
+            break
+        acc.append(m)
+        tot += c_len
+        if m.get("role") == "user":
+            has_user = True
+        if m.get("role") == "assistant" and has_user and c_len >= 16:
+            last_good_len = len(acc)
+    return acc[:last_good_len] if last_good_len >= 2 else msgs
+
+
+def _normalize_hf_row(row: dict[str, Any], *, domain: str, max_total_chars: int = 9200) -> dict[str, Any] | None:
+    """Convert diverse HF schemas (messages / conversations / Hermes & xLAM tools / prompt+solution) into canonical Qwen4 format."""
     # 1. Native function-calling datasets (`Salesforce/xlam-function-calling-60k`)
     if "query" in row and "tools" in row and "answers" in row:
         try:
@@ -319,9 +343,20 @@ def _normalize_hf_row(row: dict[str, Any], *, domain: str) -> dict[str, Any] | N
         except Exception:
             return None
 
-    # 2. Messages / conversations format
+    # 2. Messages / conversations format (UltraChat, Tulu-3, Nemotron-Science-v2, Nemotron-Terminal, OpenThoughts-Agent, Hermes-FC)
     raw_msgs = row.get("messages") or row.get("conversations")
     if isinstance(raw_msgs, list) and len(raw_msgs) >= 2:
+        parsed_tools: list[dict[str, Any]] | None = None
+        if isinstance(row.get("tools"), list) and row["tools"]:
+            parsed_tools = row["tools"]
+        elif isinstance(row.get("tools"), str) and row["tools"].strip().startswith("["):
+            try:
+                t_obj = json.loads(row["tools"])
+                if isinstance(t_obj, list) and t_obj:
+                    parsed_tools = t_obj[:8]
+            except Exception:
+                parsed_tools = None
+
         msgs = []
         for m in raw_msgs:
             if not isinstance(m, dict):
@@ -338,14 +373,21 @@ def _normalize_hf_row(row: dict[str, Any], *, domain: str) -> dict[str, Any] | N
             else:
                 continue
             content = str(m.get("content") or m.get("value") or "")
+            # Strip duplicate Hermes XML `<tools>` system block when canonical `tools=` schema is attached!
+            if role == "system" and parsed_tools and "<tools>" in content:
+                continue
+            # Strip `<tool_response>` wrapper inside `role="tool"` because Qwen4 template wraps `role="tool"` itself!
+            if role == "tool" and "<tool_response>" in content:
+                content = re.sub(r"</?tool_response>", "", content).strip()
             nm: dict[str, Any] = {"role": role, "content": content}
             if m.get("reasoning_content"):
                 nm["reasoning_content"] = str(m["reasoning_content"])
             msgs.append(nm)
+        msgs = _slice_multiturn_to_budget(msgs, max_total_chars=max_total_chars)
         if any(m["role"] == "user" for m in msgs) and any(m["role"] == "assistant" for m in msgs):
             rec: dict[str, Any] = {"domain": domain, "messages": msgs}
-            if isinstance(row.get("tools"), list) and row["tools"]:
-                rec["tools"] = row["tools"]
+            if parsed_tools:
+                rec["tools"] = parsed_tools
             return rec
         return None
 
@@ -577,15 +619,15 @@ def _gen_rubric_verified_uw_records(rng: random.Random, dedup: GlobalZeroDupRegi
             u = (
                 f"Write a crisp 100-140 word InterEGR 397 executive BLUF update for a VP of Engineering on our **{proj}** (#{3000+i}): "
                 f"Sentence 1 states the exact quantified decision (`{opt_a}`, `+{gain_pct}%` margin); "
-                f"Sentence 2 states the concrete tradeoff (`\${cost_k}k` NRE vs schedule risk of `{opt_b}`); "
+                f"Sentence 2 states the concrete tradeoff (`${cost_k}k` NRE vs schedule risk of `{opt_b}`); "
                 f"Sentence 3 gives the exact decision/signoff requested by Friday."
             )
             if not dedup.admit(u):
                 continue
             body = (
                 f"We recommend locking **{opt_a}** for the {proj} because bench validation shows a **+{gain_pct}%** operating margin over `{opt_b}` with zero layout respins. "
-                f"Choosing `{opt_a}` adds **\${cost_k}k** in tooling NRE, whereas staying on `{opt_b}` carries a high likelihood of failing thermal-corner qualification and slipping pilot delivery by four weeks. "
-                f"Please approve the \${cost_k}k purchase requisition by Friday so procurement can release EVT hardware on Monday and keep Q3 signoff on track."
+                f"Choosing `{opt_a}` adds **${cost_k}k** in tooling NRE, whereas staying on `{opt_b}` carries a high likelihood of failing thermal-corner qualification and slipping pilot delivery by four weeks. "
+                f"Please approve the ${cost_k}k purchase requisition by Friday so procurement can release EVT hardware on Monday and keep Q3 signoff on track."
             )
             recs.append({
                 "domain": "uw_interegr397_bluf_strict",
@@ -749,23 +791,25 @@ def main() -> None:
         print("[v6-Curator] Streaming latest open-source HF corpora (Generalist Text + HLE-Sibling + Terminal/Tool + HDL)...", flush=True)
         # 3A. Rich Generalist Text, Humanities, Writing & Everyday Bilingual Dialogue (USER NORTH STAR!)
         pools["general_prose"].extend(_stream_hf_dataset("HuggingFaceTB/everyday-conversations-llama3.1-2k", split="train_sft", domain="general_everyday_dialogue", max_take=1500, max_scan=3000, dedup=dedup, fw=fw, min_asst_chars=60))
-        pools["general_prose"].extend(_stream_hf_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", domain="general_prose_ultrachat", max_take=4500, max_scan=10000, dedup=dedup, fw=fw, min_asst_chars=180))
-        pools["general_prose"].extend(_stream_hf_dataset("allenai/tulu-3-sft-mixture", split="train", domain="general_writing_analysis_tulu3", max_take=4500, max_scan=12000, dedup=dedup, fw=fw, min_asst_chars=180))
+        pools["general_prose"].extend(_stream_hf_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", domain="general_prose_ultrachat", max_take=6000, max_scan=12000, dedup=dedup, fw=fw, min_asst_chars=180))
+        pools["general_prose"].extend(_stream_hf_dataset("allenai/tulu-3-sft-mixture", split="train", domain="general_writing_analysis_tulu3", max_take=6000, max_scan=15000, dedup=dedup, fw=fw, min_asst_chars=180))
 
-        # 3B. Latest HLE-Sibling Frontier Multi-Discipline STEM (Math, Physics, Chem, Bio, CS, Logic)
-        pools["stem"].extend(_stream_hf_dataset("open-thoughts/OpenThoughts3-1.2M", split="train", domain="hle_sibling_openthoughts3", max_take=5000, max_scan=12000, dedup=dedup, fw=fw, min_asst_chars=300))
-        pools["stem"].extend(_stream_hf_dataset("nvidia/Nemotron-SFT-Science-v2", split="train", domain="hle_sibling_nemotron_science", max_take=2500, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=250))
-        pools["stem"].extend(_stream_hf_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train", domain="hle_sibling_dapo_math", max_take=1800, max_scan=5000, dedup=dedup, fw=fw, min_asst_chars=150))
+        # 3B. Latest HLE-Sibling Frontier Multi-Discipline STEM (Math, Physics, Chem, Bio, CS, Logic + Python eval tool!)
+        pools["stem"].extend(_stream_hf_dataset("nvidia/Nemotron-SFT-Science-v2", config="rqa", split="train", domain="hle_sibling_nemotron_science_rqa", max_take=2800, max_scan=10000, dedup=dedup, fw=fw, min_asst_chars=200, max_asst_chars=8200))
+        pools["stem"].extend(_stream_hf_dataset("nvidia/Nemotron-SFT-Science-v2", config="syn_mcq", split="train", domain="hle_sibling_nemotron_science_mcq", max_take=1800, max_scan=8000, dedup=dedup, fw=fw, min_asst_chars=180, max_asst_chars=8200))
+        pools["stem"].extend(_stream_hf_dataset("nvidia/Nemotron-SFT-Science-v2", config="so", split="train", domain="hle_sibling_nemotron_science_so", max_take=1200, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=180, max_asst_chars=8200))
+        pools["stem"].extend(_stream_hf_dataset("open-thoughts/OpenThoughts3-1.2M", split="train", domain="hle_sibling_openthoughts3", max_take=1500, max_scan=15000, dedup=dedup, fw=fw, min_asst_chars=250, max_asst_chars=8200))
 
         # 3C. Latest Terminal-Bench-Sibling & Native `<tool_call>` Multi-Turn Agentic Workflows
-        pools["native_tools"].extend(_stream_hf_dataset("Salesforce/xlam-function-calling-60k", split="train", domain="native_toolcall_xlam", max_take=3500, max_scan=9000, dedup=dedup, fw=fw, min_asst_chars=25))
-        pools["coding_terminal"].extend(_stream_hf_dataset("nvidia/Nemotron-Terminal-Corpus", split="train", domain="terminal_sibling_nemotron", max_take=2500, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=150))
-        pools["coding_terminal"].extend(_stream_hf_dataset("open-thoughts/OpenThoughts-Agent-SFT-100K", split="train", domain="agent_sibling_openthoughts", max_take=2500, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=200))
+        pools["native_tools"].extend(_stream_hf_dataset("NousResearch/hermes-function-calling-v1", config="func_calling", split="train", domain="native_toolcall_hermes_mt", max_take=2400, max_scan=8000, dedup=dedup, fw=fw, min_asst_chars=30, max_asst_chars=7500))
+        pools["native_tools"].extend(_stream_hf_dataset("NousResearch/hermes-function-calling-v1", config="func_calling_singleturn", split="train", domain="native_toolcall_hermes_st", max_take=1600, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=30, max_asst_chars=7500))
+        pools["coding_terminal"].extend(_stream_hf_dataset("nvidia/Nemotron-Terminal-Corpus", config="skill_based_mixed", split="train", domain="terminal_sibling_nemotron_mixed", max_take=2400, max_scan=7000, dedup=dedup, fw=fw, min_asst_chars=120, max_asst_chars=8200, max_total_chars=8800))
+        pools["coding_terminal"].extend(_stream_hf_dataset("nvidia/Nemotron-Terminal-Corpus", config="skill_based_medium", split="train", domain="terminal_sibling_nemotron_med", max_take=1400, max_scan=5000, dedup=dedup, fw=fw, min_asst_chars=120, max_asst_chars=8200, max_total_chars=8800))
+        pools["coding_terminal"].extend(_stream_hf_dataset("open-thoughts/OpenThoughts-Agent-SFT-100K", split="train", domain="agent_sibling_openthoughts", max_take=2000, max_scan=8000, dedup=dedup, fw=fw, min_asst_chars=120, max_asst_chars=8200, max_total_chars=8800))
 
-        # 3D. Additional Real HDL Verified Through `iverilog -g2012`
+        # 3D. Additional Real HDL Verified Through `iverilog -g2012` (concise `<think>` fitting inside 2560 ctx!)
         hf_hdl_raw: list[dict[str, Any]] = []
-        hf_hdl_raw.extend(_stream_hf_dataset("wilyub/verithoughts-datasets", split="train", domain="hdl_verithoughts_sv2012", max_take=2500, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=150))
-        hf_hdl_raw.extend(_stream_hf_dataset("zhuyaoyu/CodeV-R1-dataset", split="train", domain="hdl_codev_r1_sv2012", max_take=2500, max_scan=6000, dedup=dedup, fw=fw, min_asst_chars=150))
+        hf_hdl_raw.extend(_stream_hf_dataset("zhuyaoyu/CodeV-R1-dataset", config="sft", split="train", domain="hdl_codev_r1_sv2012", max_take=2600, max_scan=12000, dedup=dedup, fw=fw, min_asst_chars=150, max_asst_chars=8500, max_total_chars=9200))
         if hf_hdl_raw:
             hf_hdl_ok, h_ok, h_fail = _verify_hdl_batch_iverilog(hf_hdl_raw, iv_bin)
             pools["hdl_verified"].extend(hf_hdl_ok)
@@ -786,13 +830,13 @@ def main() -> None:
     print(f"[v6-Curator] Final 100% unique pool sizes: {json.dumps(pool_sizes, indent=2)}", flush=True)
 
     # 5. Assemble 4 Clean, Balanced, 0-Duplicate Bundles!
-    # 5A. Stage-1A Unified Generalist Omni Foundation (Target ~32% General Text/Prose, ~28% STEM, ~22% Code/Tool, ~14% HDL/Silicon, ~4% LongCtx/UW)
+    # 5A. Stage-1A Unified Generalist Omni Foundation (Target ~35% General Text/Prose, ~27% STEM, ~23% Terminal/Tool/Code, ~11% HDL/Silicon, ~4% LongCtx/UW)
     s1a_records = (
-        pools["general_prose"][:14000]
-        + pools["stem"][:12500]
-        + pools["coding_terminal"][:6500]
-        + pools["native_tools"][:3500]
-        + pools["hdl_verified"][:5000]
+        pools["general_prose"][:16500]
+        + pools["stem"][:13000]
+        + pools["coding_terminal"][:7500]
+        + pools["native_tools"][:4000]
+        + pools["hdl_verified"][:4500]
         + pools["silicon_eda"][:900]
         + pools["planning_comm"][:700]
         + pools["long_context"][:1580]

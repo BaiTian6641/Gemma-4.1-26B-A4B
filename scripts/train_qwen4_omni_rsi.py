@@ -163,6 +163,8 @@ def _load_surgical_delta_into_bundle(bundle: Any, ckpt_dir: Path) -> dict[str, A
     if bb_path.exists():
         sd = torch.load(bb_path, map_location="cpu", weights_only=True)
         bundle.lm.load_state_dict(sd, strict=False)
+        if hasattr(bundle, "modified_backbone_keys"):
+            bundle.modified_backbone_keys.update(sd.keys())
     loop_path = ckpt_dir / "loop64_controller.pt"
     if loop_path.exists() and bundle.loop_controller is not None:
         obj = torch.load(loop_path, map_location=bundle.device, weights_only=False)
@@ -362,7 +364,7 @@ def main() -> None:
             keep = False
             if unfreeze_set:
                 for li in unfreeze_set:
-                    if f"layers.{li}." in name and any(k in name for k in ("o_proj", "shared_expert.down_proj", "hyper_connection")):
+                    if f"layers.{li}." in name and any(k in name for k in ("o_proj", "out_proj", "shared_expert.down_proj", "hyper_connection")):
                         keep = True
                         break
             if keep:

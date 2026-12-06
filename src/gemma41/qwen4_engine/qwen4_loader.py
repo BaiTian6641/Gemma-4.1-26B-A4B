@@ -264,6 +264,9 @@ class LoadedQwen4SurgicalBundle:
         self.loop_controller: Qwen4MiddleLoop64Controller | None = None
         self.loop_enabled: bool = False
         self.expert_optimizer = DDR5ExpertBankOptimizer(lr=1e-5, rank=64)
+        # Q31 FIX: Track every backbone key modified in prior stages (or loaded from checkpoint) so
+        # `--freeze-backbone-experts-only` cartridges NEVER wipe `trainable_backbone.pt` on save or skip on export!
+        self.modified_backbone_keys: set[str] = set()
 
     def attach_loop64_controller(
         self,
@@ -524,7 +527,12 @@ class LoadedQwen4SurgicalBundle:
                     bank.active_pass_router_adapter = None
                     bank.active_fired_snapshot = None
 
-            do_ckpt = bool(use_checkpoint and li >= self.freeze_cfg.freeze_layers_below)
+            has_trainable_here = bool(bank.trainable_specialist_ids) or any(p.requires_grad for p in lyr.parameters())
+            if torch.is_grad_enabled() and (self.lm.training or bank.training) and has_trainable_here and not h_in.requires_grad:
+                # Guarantee `checkpoint(..., use_reentrant=False)` and custom MoE autograd preserve full backward
+                # through `L05..L11` (`L06.E212` anti-sycophancy) and `L12..L39` under `--freeze-backbone-experts-only`!
+                h_in = h_in.detach().requires_grad_(True)
+            do_ckpt = bool(use_checkpoint and (li >= self.freeze_cfg.freeze_layers_below or bool(bank.trainable_specialist_ids)))
             if thal_state is not None:
                 out_h = run_checkpointed_layer(_inner_with_thal, h_in, thal_state, use_checkpoint=do_ckpt)
             else:
@@ -801,8 +809,11 @@ class LoadedQwen4SurgicalBundle:
         t0 = time.perf_counter()
 
         trainable_backbone = {
-            k: v.detach().cpu() for k, v in self.lm.named_parameters() if v.requires_grad
+            k: v.detach().cpu()
+            for k, v in self.lm.named_parameters()
+            if v.requires_grad or k in self.modified_backbone_keys
         }
+        self.modified_backbone_keys.update(trainable_backbone.keys())
         torch.save(trainable_backbone, slot_dir / "trainable_backbone.pt")
 
         if self.loop_controller is not None:
@@ -877,17 +888,18 @@ class LoadedQwen4SurgicalBundle:
 
         # Build override table for updated parameters only
         overrides: dict[str, torch.Tensor] = {}
-        # 1. Repack trainable MXFP8 attention weights
+        # 1. Repack trainable OR previously-modified MXFP8 attention weights
         for full_k, mod in self.mxfp8_modules.items():
-            if mod.weight.requires_grad:
+            lm_weight_k = full_k.removeprefix("model.language_model.") + ".weight"
+            if mod.weight.requires_grad or lm_weight_k in self.modified_backbone_keys:
                 q_fp8, e8m0 = mod.export_mxfp8()
                 overrides[f"{full_k}.weight"] = q_fp8.cpu()
                 overrides[f"{full_k}.weight_scale"] = e8m0.cpu()
 
-        # 2. Export updated non-MXFP8 trainable backbone parameters
+        # 2. Export updated non-MXFP8 trainable OR previously-modified backbone parameters
         lm_params = dict(self.lm.named_parameters())
         for name, p in lm_params.items():
-            if not p.requires_grad:
+            if not p.requires_grad and name not in self.modified_backbone_keys:
                 continue
             full_k = f"model.language_model.{name}".replace(".mlp.gate.base_gate.", ".mlp.gate.")
             # Skip MXFP8 weights already repacked above

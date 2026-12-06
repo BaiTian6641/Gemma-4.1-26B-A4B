@@ -951,3 +951,61 @@ def test_gate13_v6_ftpo_post_think_closure_and_segment_packing() -> None:
     doc_ids = torch.tensor([0, 0, 0, 1, 1, 2, 2, 2, 2], dtype=torch.long)
     assert compute_packed_segment_spans(doc_ids) == [(0, 3), (3, 5), (5, 9)]
 
+
+def test_gate14_frozen_backbone_expert_grads_and_ckpt_backbone_preservation(tmp_path: Path) -> None:
+    """Gate 14: Verify Q31 frozen-backbone MoE expert gradient flow (`L05..L11` & cartridges) and zero backbone wipe on save."""
+    from gemma41.nvfp4_qat import pack_modelopt_nvfp4
+    from gemma41.qwen4_engine.qwen4_loader import LoadedQwen4SurgicalBundle, Qwen4SurgicalFreezeConfig
+    from gemma41.qwen4_engine.qwen4_split_moe import PackedNVFP4Expert, Qwen4SurgicalMoEBank
+
+    torch.manual_seed(14026)
+    bank = Qwen4SurgicalMoEBank(layer_idx=6, num_experts=4, hidden_size=32, moe_intermediate_size=16, residency_device="cpu")
+    for eid in range(4):
+        g = pack_modelopt_nvfp4(torch.randn(16, 32) * 0.1)
+        u = pack_modelopt_nvfp4(torch.randn(16, 32) * 0.1)
+        d = pack_modelopt_nvfp4(torch.randn(32, 16) * 0.1)
+        bank.register_packed_expert(
+            eid,
+            PackedNVFP4Expert(
+                gate_u8=g["weight"], gate_s=g["weight_scale"], gate_s2=g["weight_scale_2"],
+                up_u8=u["weight"], up_s=u["weight_scale"], up_s2=u["weight_scale_2"],
+                down_u8=d["weight"], down_s=d["weight_scale"], down_s2=d["weight_scale_2"],
+            ),
+        )
+    bank.configure_trainable_specialists([1, 3])
+    bank.train()
+
+    # Both hidden_states AND top_k_weights have requires_grad=False (exact L06 frozen-backbone condition!)
+    h_frozen = torch.randn(6, 32, dtype=torch.bfloat16, requires_grad=False)
+    tk_idx = torch.tensor([[1, 0], [3, 2], [1, 3], [0, 2], [1, 2], [3, 1]], dtype=torch.long)
+    tk_w = torch.full((6, 2), 0.5, dtype=torch.bfloat16, requires_grad=False)
+    out = bank(h_frozen, tk_idx, tk_w)
+    assert out.requires_grad, "Qwen4SurgicalMoEBank MUST keep autograd graph live when trainable specialists exist!"
+    out.float().pow(2).mean().backward()
+    sq = bank.pending_grad_sq_norm()
+    assert sq > 0.0, f"Frozen-backbone specialist gradient norm MUST be > 0 (got {sq})!"
+
+    # Verify save_surgical_checkpoint NEVER wipes previously modified backbone keys when frozen!
+    dummy_lm = nn.Sequential(nn.Linear(8, 8, bias=False), nn.Linear(8, 8, bias=False))
+    bundle = LoadedQwen4SurgicalBundle(
+        model_dir=tmp_path,
+        config=None,
+        tokenizer=None,
+        lm=dummy_lm,
+        lm_head=nn.Linear(8, 8, bias=False),
+        moe_banks=[bank],
+        mxfp8_modules={},
+        weight_map={},
+        shard_handles={},
+        device=torch.device("cpu"),
+        secondary_device=None,
+        freeze_cfg=Qwen4SurgicalFreezeConfig(),
+    )
+    bundle.modified_backbone_keys.update(k for k, _ in dummy_lm.named_parameters())
+    for p in dummy_lm.parameters():
+        p.requires_grad_(False)
+    ckpt_dir = tmp_path / "ckpt_frozen_cartridge"
+    bundle.save_surgical_checkpoint(ckpt_dir, step=10)
+    saved_bb = torch.load(ckpt_dir / "trainable_backbone.pt", map_location="cpu", weights_only=True)
+    assert set(saved_bb.keys()) == {"0.weight", "1.weight"}, f"Backbone keys wiped under frozen cartridge: {saved_bb.keys()}!"
+

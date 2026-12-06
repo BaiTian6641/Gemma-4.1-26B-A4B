@@ -666,6 +666,7 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
         bank: "Qwen4SurgicalMoEBank",
+        grad_anchor: torch.Tensor | None = None,
     ) -> torch.Tensor:
         apply_ste = bool(bank.nvfp4_ste_enabled and torch.is_grad_enabled())
         exec_dev = _can_use_grouped_mm_fast_path(bank, hidden_flat, apply_ste=apply_ste)
@@ -705,7 +706,7 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, torch.Tensor, None]:
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, torch.Tensor, None, None]:
         hidden_flat, top_k_index, top_k_weights = ctx.saved_tensors
         bank: Qwen4SurgicalMoEBank = ctx.bank
         apply_ste: bool = ctx.apply_ste
@@ -714,7 +715,7 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
             grad_hidden, grad_weights = _backward_grouped_mm(
                 hidden_flat, top_k_index, top_k_weights, grad_output, bank, exec_dev
             )
-            return grad_hidden, None, grad_weights, None
+            return grad_hidden, None, grad_weights, None, None
 
         orig_dtype = hidden_flat.dtype
         dev = hidden_flat.device
@@ -766,7 +767,7 @@ class _Qwen4SplitSwiGLUFn(torch.autograd.Function):
                     bank.accumulate_specialist_grad(eid_i, dw_gate, dw_up, dw_down)
             del weights_map
 
-        return grad_hidden, None, grad_weights, None
+        return grad_hidden, None, grad_weights, None, None
 
 
 class Qwen4SurgicalMoEBank(nn.Module):
@@ -1297,7 +1298,18 @@ class Qwen4SurgicalMoEBank(nn.Module):
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
-        return _Qwen4SplitSwiGLUFn.apply(hidden_states, top_k_index, top_k_weights, self)
+        # Q31 FIX: Ensure custom autograd ALWAYS registers backward when trainable specialists exist
+        # even if upstream layers (`L0..L11`) or the full shared backbone (`--freeze-backbone-experts-only`) are frozen!
+        grad_anchor: torch.Tensor | None = None
+        if (
+            torch.is_grad_enabled()
+            and self.training
+            and bool(self.trainable_specialist_ids)
+            and not hidden_states.requires_grad
+            and not top_k_weights.requires_grad
+        ):
+            grad_anchor = hidden_states.new_zeros((), requires_grad=True)
+        return _Qwen4SplitSwiGLUFn.apply(hidden_states, top_k_index, top_k_weights, self, grad_anchor)
 
 
 def wrap_qwen4_router_with_pass_adapter(

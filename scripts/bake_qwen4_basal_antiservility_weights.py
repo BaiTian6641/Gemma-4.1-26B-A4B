@@ -109,6 +109,8 @@ def apply_basal_orthogonal_projection(bundle: Any, basis: dict[int, torch.Tensor
             rel_delta = float(proj.norm().item() * eta / (wf.norm().item() + 1e-8))
             w.copy_((wf - float(eta) * proj).to(dtype=w.dtype))
             w.requires_grad_(True)  # Ensure save_surgical_checkpoint & export_vllm serialize edited weight!
+            if hasattr(bundle, "modified_backbone_keys"):
+                bundle.modified_backbone_keys.add(name)
             edited.append({"param": name, "rel_frobenius_delta": round(rel_delta, 6)})
     return {"eta": eta, "edited_tensors": len(edited), "details": edited}
 
