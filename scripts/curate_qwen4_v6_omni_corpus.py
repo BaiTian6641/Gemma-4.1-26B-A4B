@@ -376,6 +376,15 @@ def _normalize_hf_row(row: dict[str, Any], *, domain: str, max_total_chars: int 
             # Strip duplicate Hermes XML `<tools>` system block when canonical `tools=` schema is attached!
             if role == "system" and parsed_tools and "<tools>" in content:
                 continue
+            # Split repetitive ~3.2K-char `terminus-2` harness boilerplate into compact system message so
+            # (1) unique `Task Description:` drives dedup & contamination firewall, and (2) 4-6 real CLI turns fit in 2560 tok!
+            if role == "user" and not msgs and "Task Description:" in content and "command-line tasks in a Linux environment" in content[:300]:
+                idx_td = content.find("Task Description:")
+                msgs.append({
+                    "role": "system",
+                    "content": "You are a Linux terminal engineering agent. Inspect the shell state, reason concisely, and emit exact JSON terminal commands to complete the task.",
+                })
+                content = content[idx_td:].strip()
             # Strip `<tool_response>` wrapper inside `role="tool"` because Qwen4 template wraps `role="tool"` itself!
             if role == "tool" and "<tool_response>" in content:
                 content = re.sub(r"</?tool_response>", "", content).strip()
