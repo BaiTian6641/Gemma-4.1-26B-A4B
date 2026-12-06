@@ -438,8 +438,9 @@ def main() -> None:
                 anneal_end = max(1, int(0.40 * args.steps))
                 dm_b = args.anneal_dark_matter_bias * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (step - 1) / anneal_end))) if step <= anneal_end else 0.0
                 for li_dm, d_ids in dark_ids_by_layer.items():
+                    key_dm = str(li_dm)
                     for rmap in (ctrl.pass2_routers, ctrl.mp_routers, ctrl.mp_form_routers, ctrl.plan_routers):
-                        ad = rmap.get(str(li_dm))
+                        ad = rmap[key_dm] if key_dm in rmap else None
                         if ad is not None and hasattr(ad, "cls_expert_bias"):
                             idx_t = torch.tensor(d_ids, dtype=torch.long, device=ad.cls_expert_bias.device)
                             ad.cls_expert_bias.index_fill_(0, idx_t, float(dm_b))
@@ -475,15 +476,10 @@ def main() -> None:
                         s_ids, s_lbl = pair
                         s_len = int(s_ids.numel())
                         if cur_len > 0 and cur_len + s_len > args.max_seq_len:
+                            # Never slice mid-document (protects `</think>` & EOS closure 100%!)
                             if cur_len >= int(args.max_seq_len * 0.72):
                                 break
-                            rem = args.max_seq_len - cur_len
-                            if rem < 192:
-                                break
-                            s_ids, s_lbl = s_ids[:rem], s_lbl[:rem]
-                            if int((s_lbl != -100).sum().item()) < 8:
-                                continue
-                            s_len = rem
+                            continue
                         dom = str(rec.get("domain", "")).lower()
                         rec_tier = int(rec.get("tier", 1)) if "tier" in rec else 1
                         is_mp_d = any(k in dom for k in ("silicon", "math", "physics", "stem", "hdl", "mlir", "long_context", "chip", "pcb", "code", "sirsi", "science", "esp32", "mcu", "embedded", "chem"))
