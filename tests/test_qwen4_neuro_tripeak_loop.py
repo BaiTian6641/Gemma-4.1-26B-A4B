@@ -954,24 +954,15 @@ def test_gate13_v6_ftpo_post_think_closure_and_segment_packing() -> None:
 
 def test_gate14_frozen_backbone_expert_grads_and_ckpt_backbone_preservation(tmp_path: Path) -> None:
     """Gate 14: Verify Q31 frozen-backbone MoE expert gradient flow (`L05..L11` & cartridges) and zero backbone wipe on save."""
-    from gemma41.nvfp4_qat import pack_modelopt_nvfp4
     from gemma41.qwen4_engine.qwen4_loader import LoadedQwen4SurgicalBundle, Qwen4SurgicalFreezeConfig
-    from gemma41.qwen4_engine.qwen4_split_moe import PackedNVFP4Expert, Qwen4SurgicalMoEBank
 
     torch.manual_seed(14026)
     bank = Qwen4SurgicalMoEBank(layer_idx=6, num_experts=4, hidden_size=32, moe_intermediate_size=16, residency_device="cpu")
     for eid in range(4):
-        g = pack_modelopt_nvfp4(torch.randn(16, 32) * 0.1)
-        u = pack_modelopt_nvfp4(torch.randn(16, 32) * 0.1)
-        d = pack_modelopt_nvfp4(torch.randn(32, 16) * 0.1)
-        bank.register_packed_expert(
-            eid,
-            PackedNVFP4Expert(
-                gate_u8=g["weight"], gate_s=g["weight_scale"], gate_s2=g["weight_scale_2"],
-                up_u8=u["weight"], up_s=u["weight_scale"], up_s2=u["weight_scale_2"],
-                down_u8=d["weight"], down_s=d["weight_scale"], down_s2=d["weight_scale_2"],
-            ),
-        )
+        gu, gs, gs2 = pack_modelopt_nvfp4_weight(torch.randn(16, 32) * 0.1)
+        uu, us, us2 = pack_modelopt_nvfp4_weight(torch.randn(16, 32) * 0.1)
+        du, ds, ds2 = pack_modelopt_nvfp4_weight(torch.randn(32, 16) * 0.1)
+        bank.register_packed_expert(eid, PackedNVFP4Expert(gu, gs, gs2, uu, us, us2, du, ds, ds2))
     bank.configure_trainable_specialists([1, 3])
     bank.train()
 
