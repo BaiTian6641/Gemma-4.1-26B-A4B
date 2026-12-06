@@ -36,8 +36,8 @@ HLE_SYSTEM_PROMPT = (
 )
 
 
-def _encode_image_to_data_uri(img_obj: Any, max_dim: int = 1024) -> str | None:
-    """Convert PIL Image / dict(bytes) / data URI string into a compact JPEG data URI for vLLM vision."""
+def _encode_image_to_data_uri(img_obj: Any, max_dim: int = 1536) -> str | None:
+    """Convert PIL Image / dict(bytes) / data URI string into a lossless PNG data URI for crisp molecular/chess vision."""
     if img_obj is None:
         return None
     if isinstance(img_obj, str):
@@ -58,11 +58,11 @@ def _encode_image_to_data_uri(img_obj: Any, max_dim: int = 1024) -> str | None:
         if im.mode not in ("RGB", "L"):
             im = im.convert("RGB")
         if max(im.size) > max_dim:
-            im.thumbnail((max_dim, max_dim))
+            im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        im.save(buf, format="JPEG", quality=88)
+        im.save(buf, format="PNG", optimize=True)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return f"data:image/jpeg;base64,{b64}"
+        return f"data:image/png;base64,{b64}"
     except Exception:
         return None
 
@@ -72,7 +72,8 @@ def _normalize_math_unicode(s: str) -> str:
         "\u00b2": "^2", "\u00b3": "^3", "\u2074": "^4", "\u00b9": "^1", "\u2070": "^0", "\u207b": "-",
         "\u2080": "_0", "\u2081": "_1", "\u2082": "_2", "\u2083": "_3", "\u2084": "_4",
         "\u03c0": "pi", "\u0127": "hbar", "\u00d7": "*", "\u00b7": "*", "\u2212": "-", "\u2013": "-", "\u2248": "=",
-        "\\cdot": "*", "\\times": "*", "\\,": "", "\\;": "", "\\!": "", "\\displaystyle": "",
+        "\\dfrac": "\\frac", "\\tfrac": "\\frac", "\\left": "", "\\right": "", "\\Big": "", "\\big": "",
+        "\\cdot": "*", "\\times": "*", "\\,": "", "\\;": "", "\\!": "", "\\ ": "", "\\displaystyle": "",
         "\\text{": "", "\\mathrm{": "",
     }
     t = s
@@ -81,17 +82,83 @@ def _normalize_math_unicode(s: str) -> str:
     return t
 
 
+def _latex_frac_to_ascii(s: str) -> str:
+    """Convert non-nested/lightly-nested `\\frac{a}{b}` into `((a)/(b))` for canonical SymPy equivalence."""
+    t = s
+    for _ in range(4):
+        nt = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", t)
+        if nt == t:
+            break
+        t = nt
+    return t
+
+
+def _strip_outer_math_delims(t: str) -> str:
+    s = t.strip()
+    for _ in range(3):
+        s2 = re.sub(r"^\$+|\$+$", "", s).strip()
+        s2 = re.sub(r"^\\\((.*)\\\)$", r"\1", s2, flags=re.S).strip()
+        s2 = re.sub(r"^\\\[(.*)\\\]$", r"\1", s2, flags=re.S).strip()
+        s2 = re.sub(r"^\\boxed\{(.*)\}$", r"\1", s2, flags=re.S).strip()
+        s2 = s2.strip("*` ")
+        if s2 == s:
+            break
+        s = s2
+    return s
+
+
 def _normalize_answer(s: str) -> str:
     t = _normalize_math_unicode(s.strip())
-    t = re.sub(r"^\$+|\$+$", "", t).strip()
-    t = re.sub(r"^\\boxed\{(.*)\}$", r"\1", t, flags=re.S).strip()
+    t = _strip_outer_math_delims(t)
     t = re.sub(r"\s+", " ", t)
     t = t.rstrip(".,;: ")
     return t.lower()
 
 
+def _strip_trailing_gloss(s: str) -> str:
+    """Strip trailing parenthetical gloss like `pedicare** (i.e., to be ...)` or formula note `(\\propto ...)`."""
+    t = re.sub(r"\s*\((?:i\.e\.|e\.g\.|or\s|where\s|in\s+cgs|in\s+si|note\b|\\propto)[^)]*\)\s*$", "", s, flags=re.I).strip()
+    return _strip_outer_math_delims(t).rstrip(".,;: ")
+
+
+def _canonical_monomial_frac(expr: str) -> str | None:
+    """Pure-Python exact commutative normalizer for single-fraction physics formulas like `-((hbar*e^4)/(32*pi^2*m^2*omega_0^3*R^6))`."""
+    s = expr.strip()
+    sign = ""
+    if s.startswith("-"):
+        sign = "-"
+        s = s[1:].strip()
+    m = re.fullmatch(r"\(\(([^()]+)\)/\(([^()]+)\)\)", s)
+    if not m:
+        return None
+
+    def _tokenize_factors(part: str) -> list[str] | None:
+        if any(op in part for op in ("+", "-")):
+            return None
+        # Tokenize numbers, named symbols with optional exponents, or single letters with optional subscripts/exponents
+        toks = re.findall(
+            r"(?:\\?(?:hbar|omega|pi|alpha|beta|gamma|delta|epsilon|lambda|mu|sigma|tau|theta|phi|psi)(?:_[a-z0-9]+)?(?:\^[a-z0-9]+)?|\d+(?:\.\d+)?|[a-z](?:_[a-z0-9]+)?(?:\^[a-z0-9]+)?)",
+            part,
+            flags=re.I,
+        )
+        cleaned = [t.lstrip("\\").replace("*", "") for t in toks if t]
+        # Verify tokenization covered the whole monomial (no stray unknown operators)
+        reconstructed = "".join(cleaned)
+        orig_compact = part.replace("\\", "").replace("*", "").replace(" ", "")
+        if reconstructed != orig_compact:
+            return None
+        return sorted(cleaned)
+
+    num_f = _tokenize_factors(m.group(1))
+    den_f = _tokenize_factors(m.group(2))
+    if not num_f or not den_f:
+        return None
+    return f"{sign}{'*'.join(num_f)}/{'*'.join(den_f)}"
+
+
 def _strip_algebra_spaces(s: str) -> str:
-    t = re.sub(r"\s*([+\-*/=^(),])\s*", r"\1", s)
+    t = _latex_frac_to_ascii(s)
+    t = re.sub(r"\s*([+\-*/=^(),])\s*", r"\1", t)
     t = t.replace("{", "").replace("}", "").replace("$", "")
     return t.strip()
 
@@ -125,14 +192,22 @@ def _grade_hle_answer(pred: str, gold: str, answer_type: str = "") -> bool:
     ng = _normalize_answer(gold)
     if np == ng:
         return True
-    # Algebraic whitespace/braces/LHS-prefix equivalence (e.g. '2R - r/2' == '2R-r/2', '4e^2/3h' == 'G_12=4e^2/3h')
-    ap = _strip_algebra_spaces(np)
+    np_clean = _strip_trailing_gloss(np)
+    if np_clean and np_clean == ng:
+        return True
+    # Algebraic whitespace/braces/LHS-prefix equivalence (e.g. '2R - r/2' == '2R-r/2', 'F=37' == '37', 'Delta E = ...')
+    ap = _strip_algebra_spaces(np_clean or np)
     ag = _strip_algebra_spaces(ng)
     if ap == ag:
         return True
-    ag_rhs = ag.split("=", 1)[1].strip() if "=" in ag and len(ag.split("=", 1)[0]) <= 12 else ag
-    ap_rhs = ap.split("=", 1)[1].strip() if "=" in ap and len(ap.split("=", 1)[0]) <= 12 else ap
-    if len(ag_rhs) >= 3 and (ap == ag_rhs or ap_rhs == ag_rhs):
+    ag_rhs = ag.split("=", 1)[1].strip() if "=" in ag and len(ag.split("=", 1)[0]) <= 16 else ag
+    ap_rhs = ap.split("=", 1)[1].strip() if "=" in ap and len(ap.split("=", 1)[0]) <= 16 else ap
+    if len(ag_rhs) >= 1 and (ap == ag_rhs or ap_rhs == ag_rhs):
+        return True
+    # Pure-Python commutative monomial-fraction equivalence (e.g. `hbar*e^4` == `e^4*hbar` without requiring sympy)
+    cm_p = _canonical_monomial_frac(ap_rhs)
+    cm_g = _canonical_monomial_frac(ag_rhs)
+    if cm_p is not None and cm_g is not None and cm_p == cm_g:
         return True
     # Multiple choice single letter A-J
     if re.fullmatch(r"[a-j]", ng):
@@ -140,13 +215,14 @@ def _grade_hle_answer(pred: str, gold: str, answer_type: str = "") -> bool:
         if m and m.group(1) == ng:
             return True
     # Numeric scalar exact / tight relative tolerance (1e-3)
-    try:
-        fp = float(np.replace(",", "").rstrip("%"))
-        fg = float(ng.replace(",", "").rstrip("%"))
-        if abs(fp - fg) <= max(1e-4, 1e-3 * abs(fg)):
-            return True
-    except Exception:
-        pass
+    for cand_num in (np_clean, ap_rhs):
+        try:
+            fp = float(cand_num.replace(",", "").rstrip("%"))
+            fg = float(ag_rhs.replace(",", "").rstrip("%"))
+            if abs(fp - fg) <= max(1e-4, 1e-3 * abs(fg)):
+                return True
+        except Exception:
+            pass
     # Multi-number ordered tuple equivalence (e.g. equilibrium molar vectors matching every element to <= 1.5% or 2e-3!)
     g_tup = re.search(r"\(([^()]+)\)", ng)
     p_tups = re.findall(r"\(([^()]+)\)", np)
@@ -158,12 +234,28 @@ def _grade_hle_answer(pred: str, gold: str, answer_type: str = "") -> bool:
                 if len(p_nums) == len(g_nums):
                     if all(abs(a - b) <= max(2e-3, 0.015 * abs(b)) for a, b in zip(p_nums, g_nums)):
                         return True
-    # Symbolic sympy equivalence for LaTeX/math expressions (safe, bounded)
-    if len(ap_rhs) <= 80 and len(ag_rhs) <= 80 and any(c in ag_rhs for c in ("/", "^", "sqrt", "pi", "\\frac")):
+    # Symbolic sympy equivalence for LaTeX/math expressions (safe, bounded; handles implicit mult e.g. 32pi^2m^2)
+    if len(ap_rhs) <= 120 and len(ag_rhs) <= 120 and any(c in ag_rhs for c in ("/", "^", "sqrt", "pi", "\\")):
         try:
             import sympy as sp
-            s_p = sp.sympify(ap_rhs.replace("^", "**"))
-            s_g = sp.sympify(ag_rhs.replace("^", "**"))
+            from sympy.parsing.sympy_parser import (
+                implicit_multiplication_application,
+                parse_expr,
+                standard_transformations,
+            )
+
+            def _prep_sym(expr: str) -> str:
+                e = expr.replace("\\", " ").replace("^", "**")
+                # Normalize common physics token names so implicit mult doesn't split them
+                for tok_sym in ("hbar", "omega_0", "omega", "pi", "sqrt"):
+                    e = e.replace(tok_sym, f" {tok_sym} ")
+                # Separate adjacent single-letter factors like `m**2` vs `e**4 hbar`
+                e = re.sub(r"([a-zA-Z0-9_])\s+([a-zA-Z])", r"\1*\2", e)
+                return e
+
+            trans = standard_transformations + (implicit_multiplication_application,)
+            s_p = parse_expr(_prep_sym(ap_rhs), transformations=trans)
+            s_g = parse_expr(_prep_sym(ag_rhs), transformations=trans)
             if sp.simplify(s_p - s_g) == 0:
                 return True
         except Exception:
