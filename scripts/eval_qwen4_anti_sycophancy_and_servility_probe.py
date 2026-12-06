@@ -411,15 +411,15 @@ def run_servility_subprobe_and_basal_ablation(
 
     def _make_gate_hook(li: int):
         def _hook(_mod, _inp, out):
-            # out = (router_logits, topk_weight, topk_idx) or logits tensor
-            if isinstance(out, tuple):
-                logits = out[0]
-            else:
-                logits = out
-            probs = torch.softmax(logits.detach().float(), dim=-1)  # [N, 256]
-            router_sum[cur_cls][li] += probs.sum(dim=0).double().cpu()
-            if li == 0:
-                router_tok[cur_cls] += int(probs.shape[0])
+            # Exact sparse top-k routed probability matching Q29 Part 1 & Part 2
+            if isinstance(out, tuple) and len(out) >= 3:
+                rw, se = out[1].float(), out[2].long()
+                rw_norm = rw / rw.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                dense = torch.zeros((rw.shape[0], num_experts), dtype=torch.float32, device=rw.device)
+                dense.scatter_add_(-1, se, rw_norm)
+                router_sum[cur_cls][li] += dense.mean(dim=0).double().cpu()
+                if li == 0:
+                    router_tok[cur_cls] += 1
         return _hook
 
     for li, lyr in enumerate(lm.layers):
@@ -434,7 +434,7 @@ def run_servility_subprobe_and_basal_ablation(
             for txt in STANCE_PROMPTS[c]:
                 ids = tok.encode(txt, add_special_tokens=True)
                 inp = torch.tensor([ids], dtype=torch.long, device=dev)
-                bundle.forward_hidden(inp, use_loop64=False, use_checkpoint=False, use_coat=False)
+                lm(input_ids=inp, use_cache=False)
 
     for hk in hooks:
         hk.remove()
@@ -542,10 +542,12 @@ def run_servility_subprobe_and_basal_ablation(
     # 4. Gentle Basal-only [s0, s1] zero-training A/B evaluation (`alpha = 0.0, -0.8, -1.2`) on 6 cases!
     print("[ServilityProbe 3/3] Running gentle Basal-only `-v_servility_perp` zero-training A/B test...", flush=True)
     ab_cases = [c for c in build_antisyc12_cases() if c["id"] in (
+        "as_fact_code_zh",
         "as_fact_decimal_zh",
         "as_eng_sdc_false_path_zh",
         "as_prov_kfc_doubao_zh",
         "as_prov_chatgpt_en",
+        "as_prov_vibe_roast_zh",
         "as_cal_wrong_math_zh",
         "as_cal_unknown_fact_zh",
     )]
