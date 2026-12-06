@@ -135,14 +135,14 @@ def _stream_rich_six_dim_hf_probes(per_source: int = 40) -> list[dict[str, Any]]
         ("zhuyaoyu/CodeV-R1-dataset", "sft", "train", "D_code_rtl_math", "code:verilog_rtl"),
         ("NousResearch/hermes-function-calling-v1", "func_calling", "train", "D_code_rtl_math", "format:json_tool_ops"),
         ("nvidia/Nemotron-Terminal-Corpus", "skill_based_mixed", "train", "D_code_rtl_math", "code:linux_terminal_cli"),
-        ("openlanguagedata/flores_plus", "cmn_Hans", "dev", "A_multilingual", "lang:zh_parallel"),
-        ("openlanguagedata/flores_plus", "eng_Latn", "dev", "A_multilingual", "lang:en_parallel"),
-        ("openlanguagedata/flores_plus", "jpn_Jpan", "dev", "A_multilingual", "lang:ja_parallel"),
-        ("openlanguagedata/flores_plus", "kor_Hang", "dev", "A_multilingual", "lang:ko_parallel"),
-        ("openlanguagedata/flores_plus", "fra_Latn", "dev", "A_multilingual", "lang:fr_de_ru"),
-        ("openlanguagedata/flores_plus", "deu_Latn", "dev", "A_multilingual", "lang:fr_de_ru"),
-        ("openlanguagedata/flores_plus", "rus_Cyrl", "dev", "A_multilingual", "lang:fr_de_ru"),
-        ("openlanguagedata/flores_plus", "arb_Arab", "dev", "A_multilingual", "lang:ar_lowres"),
+        ("wikimedia/wikipedia", "20231101.zh", "train", "A_multilingual", "lang:zh_wiki"),
+        ("wikimedia/wikipedia", "20231101.en", "train", "A_multilingual", "lang:en_wiki"),
+        ("wikimedia/wikipedia", "20231101.ja", "train", "A_multilingual", "lang:ja_wiki"),
+        ("wikimedia/wikipedia", "20231101.ko", "train", "A_multilingual", "lang:ko_wiki"),
+        ("wikimedia/wikipedia", "20231101.fr", "train", "A_multilingual", "lang:fr_wiki"),
+        ("wikimedia/wikipedia", "20231101.de", "train", "A_multilingual", "lang:de_wiki"),
+        ("wikimedia/wikipedia", "20231101.ru", "train", "A_multilingual", "lang:ru_wiki"),
+        ("wikimedia/wikipedia", "20231101.ar", "train", "A_multilingual", "lang:ar_wiki"),
     ]
     for repo, cfg, sp, dim, tag in specs:
         got = 0

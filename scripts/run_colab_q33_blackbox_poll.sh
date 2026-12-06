@@ -13,8 +13,8 @@ COLAB_BIN="${COLAB_BIN:-/Users/tianrui6641/.local/bin/colab}"
 SESSION_NAME="${COLAB_SESSION_NAME:-q33-blackbox-dissect}"
 POLL_INTERVAL="${POLL_INTERVAL:-60}"
 MAX_ATTEMPTS="${MAX_ATTEMPTS:-120}"
-GPU_CANDIDATES="${GPU_CANDIDATES:-G4 H100 A100}"
-HF_RICH_PROBES="${HF_RICH_PROBES:-35}"
+GPU_CANDIDATES="${GPU_CANDIDATES:-A100 G4}"
+HF_RICH_PROBES="${HF_RICH_PROBES:-30}"
 OUT_LOCAL="${REPO_ROOT}/work/reports/qwen4_blackbox_v3"
 PHASE3_LOCAL="${REPO_ROOT}/work/reports/QWEN4_PHASE3_STATIC_WEIGHT_GEOMETRY_10240.json"
 mkdir -p "$OUT_LOCAL"
@@ -80,7 +80,7 @@ def sh(cmd):
 
 sh("nvidia-smi --query-gpu=name,memory.total,power.limit,compute_cap --format=csv,noheader")
 sh("rm -rf /content/repo && git clone --depth 1 https://github.com/BaiTian6641/Gemma-4.1-26B-A4B.git /content/repo")
-sh("pip -q install -U 'transformers>=5.25.1' accelerate datasets safetensors huggingface_hub tiktoken")
+sh("pip -q install -U 'transformers>=5.25.1' accelerate datasets safetensors huggingface_hub tiktoken xgrammar einops")
 sh("""
 cd /content/repo && PYTHONPATH=src python3 scripts/probe_qwen4_blackbox_full_dissection.py \\
   --hf-repo local-inference-lab/Qwen4-35B-A3B-NVFP4 \\
