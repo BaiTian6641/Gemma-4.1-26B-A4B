@@ -69,6 +69,12 @@ class Qwen4Loop64Config:
     enable_cortical_vertical_mhc: bool = True
     vertical_attn_rank: int = 64
     vertical_num_heads: int = 8
+    # Q32 BiCorticalVerticalMHC v2 + Cerebellar Latent Verification (100% backward-compatible with v6 checkpoints!)
+    vertical_v2_compartment_split: bool = False
+    vertical_use_ohc_so4: bool = False
+    vertical_bpc_aux_weight: float = 0.0
+    always_on_bottom_up_vertical: bool = False
+    enable_latent_verifier: bool = False
     enable_bac_gating: bool = True
     bac_rank: int = 64
     enable_thalamic_bus: bool = True
@@ -346,6 +352,88 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         return out.to(dtype=orig_dtype)
 
 
+def compute_acc_apical_basal_conflict(
+    h_4stream: torch.Tensor,
+    *,
+    hc_count: int = 4,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Zero-parameter Anterior Cingulate Cortex (ACC) Conflict Detector (`Q32`).
+
+    Measures per-token normalized disagreement between Basal (`[s0, s1]`, social/prosodic/fast habit)
+    and Apical (`[s2, s3]`, symbolic/factual/top-down truth) streams in `[0, 1]`:
+      `D_ACC = 0.5 * (1 - cos(Basal, Apical)) + 0.25 * |log(RMS(Apical) / RMS(Basal))|.tanh()`.
+    High `D_ACC` flags factual-vs-social or intuition-vs-algebra conflict (e.g. RLHF apology overriding truth!),
+    triggering conditional `SB8` verification loops with ZERO extra parameters!
+    """
+    orig_shape = h_4stream.shape[:-1]
+    d_total = h_4stream.shape[-1]
+    if hc_count < 4 or d_total % hc_count != 0:
+        return h_4stream.new_zeros(orig_shape, dtype=torch.float32)
+    h4 = h_4stream.float().view(*orig_shape, hc_count, d_total // hc_count)
+    basal = 0.5 * (h4[..., 0, :] + h4[..., 1, :])
+    apical = 0.5 * (h4[..., 2, :] + h4[..., 3, :])
+    b_rms = torch.sqrt(basal.pow(2).mean(dim=-1) + eps)
+    a_rms = torch.sqrt(apical.pow(2).mean(dim=-1) + eps)
+    cos_ba = F.cosine_similarity(basal, apical, dim=-1, eps=eps).clamp(-1.0, 1.0)
+    ang_disagree = 0.5 * (1.0 - cos_ba)  # [0, 1]
+    mag_disagree = torch.tanh(torch.abs(torch.log((a_rms + eps) / (b_rms + eps))))
+    return (0.75 * ang_disagree + 0.25 * mag_disagree).clamp(0.0, 1.0)
+
+
+class CerebellarLatentVerifier(nn.Module):
+    """Q32 Lightweight Cerebellar Forward-Model Latent Math/Logic Verifier (`~0.5M` params).
+
+    Evaluates hidden-state step consistency at `L27 (QSA)` & `L35 (SB8)` using:
+      (1) Apical/Basal state features, (2) `z_thal` context, (3) `bPC` prediction error,
+      (4) `ACC` Apical-vs-Basal conflict, and (5) DEQ contraction ratio.
+    Emits calibrated error probability `p_err in [0, 1]` and unified Latent Free Energy `E_free`
+    to drive live vLLM `SB8` verification loops and energy-gated `</think>` stopping!
+    """
+
+    def __init__(self, hidden_size: int = 2048, hc_count: int = 4, thal_dim: int = 64, rank: int = 128, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.eps = float(eps)
+        self.proj_apical = nn.Linear(self.hidden_size, rank, bias=False)
+        self.proj_basal = nn.Linear(self.hidden_size, rank, bias=False)
+        self.proj_thal = nn.Linear(int(thal_dim), rank, bias=False)
+        self.proj_scalars = nn.Linear(3, rank, bias=True)
+        self.out_err = nn.Linear(rank, 1, bias=True)
+        nn.init.normal_(self.out_err.weight, std=0.02)
+        nn.init.constant_(self.out_err.bias, -1.0)
+
+    def forward(
+        self,
+        h_4stream: torch.Tensor,
+        *,
+        z_thal: torch.Tensor | None = None,
+        bpc_err: torch.Tensor | None = None,
+        acc_conflict: torch.Tensor | None = None,
+        rel_contraction: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(p_err [...,], free_energy [...,])` in FP32."""
+        orig_shape = h_4stream.shape[:-1]
+        h4 = h_4stream.float().view(*orig_shape, self.hc_count, self.hidden_size)
+        basal = 0.5 * (h4[..., 0, :] + h4[..., 1, :]) if self.hc_count >= 4 else h4.mean(dim=-2)
+        apical = 0.5 * (h4[..., 2, :] + h4[..., 3, :]) if self.hc_count >= 4 else basal
+        b_n = basal * torch.rsqrt(basal.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        a_n = apical * torch.rsqrt(apical.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        w_dt = self.proj_apical.weight.dtype
+        feat = self.proj_apical(a_n.to(w_dt)).float() + self.proj_basal(b_n.to(w_dt)).float()
+        if z_thal is not None:
+            feat = feat + self.proj_thal(z_thal.float().to(self.proj_thal.weight.dtype)).float()
+        acc_v = acc_conflict if acc_conflict is not None else compute_acc_apical_basal_conflict(h_4stream, hc_count=self.hc_count, eps=self.eps)
+        bpc_v = bpc_err if bpc_err is not None else h_4stream.new_zeros(orig_shape, dtype=torch.float32)
+        rho_v = rel_contraction if rel_contraction is not None else h_4stream.new_zeros(orig_shape, dtype=torch.float32)
+        sc = torch.stack([acc_v.float(), bpc_v.float(), rho_v.float()], dim=-1)
+        feat = feat + self.proj_scalars(sc.to(self.proj_scalars.weight.dtype)).float()
+        p_err = torch.sigmoid(self.out_err(F.silu(feat).to(self.out_err.weight.dtype)).float()).squeeze(-1)
+        free_energy = (0.35 * rho_v.float().clamp(0.0, 2.0) + 0.25 * bpc_v.float().clamp(0.0, 2.0) + 0.20 * acc_v.float() + 0.40 * p_err).clamp(0.0, 2.0)
+        return p_err, free_energy
+
+
 class BiCorticalVerticalMHC(nn.Module):
     """Q28.1 Bio-Inspired Bidirectional Cortical Column:
       1. **Bottom-Up Multi-Head `Block-MHAR` (`H=8`)**: Each of `4` streams x `8` heads queries compressed `FP8 E4M3`
@@ -367,6 +455,8 @@ class BiCorticalVerticalMHC(nn.Module):
         num_hubs: int = 10,
         sinkhorn_iters: int = 20,
         eps: float = 1e-6,
+        use_compartment_split: bool = False,
+        use_ohc_so4: bool = False,
     ) -> None:
         super().__init__()
         assert hidden_size % num_heads == 0, f"hidden_size={hidden_size} must be divisible by num_heads={num_heads}"
@@ -379,7 +469,10 @@ class BiCorticalVerticalMHC(nn.Module):
         self.num_hubs = int(num_hubs)
         self.sinkhorn_iters = int(sinkhorn_iters)
         self.eps = float(eps)
+        self.use_compartment_split = bool(use_compartment_split and self.hc_count == 4)
+        self.use_ohc_so4 = bool(use_ohc_so4 and self.hc_count == 4)
         stream_dim = self.hidden_size * self.hc_count
+        half_dim = self.hidden_size * 2
 
         # Per-hub MHAR static pseudo-queries (zero-init per AttnRes/MHAR) + shared lightweight per-head content Q/K
         self.hub_pseudo_q = nn.Parameter(torch.zeros(self.num_hubs, self.hc_count, self.num_heads, self.head_dim, dtype=torch.float32))
@@ -387,10 +480,25 @@ class BiCorticalVerticalMHC(nn.Module):
         self.k_proj = nn.Linear(self.head_dim, self.head_rank, bias=False)
 
         # Shared Top-Down bPC Generative Predictor (deep L35 prior -> lower super-block prediction)
-        self.td_down = nn.Linear(stream_dim, self.attn_rank, bias=False)
+        # Q32 v2: Optional compartment-split Basal [s0,s1] vs Apical [s2,s3] predictors prevent voice/logic cross-talk!
+        if self.use_compartment_split:
+            self.td_down_basal = nn.Linear(half_dim, self.attn_rank, bias=False)
+            self.td_up_basal = nn.Linear(self.attn_rank, half_dim, bias=False)
+            self.td_down_apical = nn.Linear(half_dim, self.attn_rank, bias=False)
+            self.td_up_apical = nn.Linear(self.attn_rank, half_dim, bias=False)
+            nn.init.normal_(self.td_up_basal.weight, std=0.02 / math.sqrt(self.attn_rank))
+            nn.init.normal_(self.td_up_apical.weight, std=0.02 / math.sqrt(self.attn_rank))
+            self.td_down = None
+            self.td_up = None
+        else:
+            self.td_down = nn.Linear(stream_dim, self.attn_rank, bias=False)
+            self.td_up = nn.Linear(self.attn_rank, stream_dim, bias=False)
+            nn.init.normal_(self.td_up.weight, std=0.02 / math.sqrt(self.attn_rank))
+            self.td_down_basal = None
+            self.td_up_basal = None
+            self.td_down_apical = None
+            self.td_up_apical = None
         self.td_hub_emb = nn.Parameter(torch.zeros(self.num_hubs, self.attn_rank, dtype=torch.float32))
-        self.td_up = nn.Linear(self.attn_rank, stream_dim, bias=False)
-        nn.init.normal_(self.td_up.weight, std=0.02 / math.sqrt(self.attn_rank))
 
         # Precision weights + heterogeneous dendritic error processor (non-zero dend_out fixes double-zero-init stall!)
         self.precision_logits = nn.Parameter(torch.zeros(self.num_hubs, self.hc_count, self.hidden_size, dtype=torch.float32))
@@ -399,19 +507,36 @@ class BiCorticalVerticalMHC(nn.Module):
         self.dend_out = nn.Linear(self.attn_rank, stream_dim, bias=False)
         nn.init.normal_(self.dend_out.weight, std=0.02 / math.sqrt(self.attn_rank))
 
-        # Asymmetric Birkhoff mHC (`||P||_2 <= 1.00005`) + per-hub exact zero-init exit gates
+        # Asymmetric Birkhoff mHC (`||P||_2 <= 1.00005`) OR closed-form oHC SO(4) quaternion rotation + zero-init exit gates
         self.mix_logits = nn.Parameter(_make_asymmetric_birkhoff_init(self.hc_count, asymmetric_streams=True))
+        if self.use_ohc_so4:
+            # Identity quaternion init `(1,0,0,0)` -> exact `I_4` at Step 0 with zero Sinkhorn over-smoothing!
+            self.ohc_quat_left = nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]] * self.num_hubs, dtype=torch.float32))
+            self.ohc_quat_right = nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]] * self.num_hubs, dtype=torch.float32))
+        else:
+            self.ohc_quat_left = None
+            self.ohc_quat_right = None
         self.stream_gain = nn.Parameter(
             torch.tensor([0.15, 0.15, 0.85, 0.85] if self.hc_count == 4 else [0.5] * self.hc_count, dtype=torch.float32)
         )
         self.hub_alpha_gates = nn.Parameter(torch.zeros(self.num_hubs, stream_dim, dtype=torch.float32))
+        # Live per-token prediction error telemetry & optional explicit local bPC self-supervised losses
+        self.last_bpc_error_norm: torch.Tensor | None = None
+        self._collected_bpc_losses: list[torch.Tensor] = []
 
     @property
     def vert_alpha_gate(self) -> nn.Parameter:
         """Backward-compatible accessor returning per-hub vertical exit gates."""
         return self.hub_alpha_gates
 
-    def _apply_bpc_update(self, h_cur: torch.Tensor, c_ctx_4d: torch.Tensor, hub_idx: int) -> torch.Tensor:
+    def _apply_bpc_update(
+        self,
+        h_cur: torch.Tensor,
+        c_ctx_4d: torch.Tensor,
+        hub_idx: int,
+        *,
+        record_bpc_loss: bool = False,
+    ) -> torch.Tensor:
         orig_dtype = h_cur.dtype
         bsz, seq, _ = h_cur.shape
         hi = int(hub_idx) % self.num_hubs
@@ -423,10 +548,18 @@ class BiCorticalVerticalMHC(nn.Module):
         h4_norm = h4 / rms_h4
         ctx_norm = c_ctx_4d * torch.rsqrt(c_ctx_4d.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         err_norm = h4_norm - ctx_norm
+        # Per-token calibrated predictive-coding anomaly scalar `[B, T]` (used by live vLLM free-energy verifier!)
+        self.last_bpc_error_norm = err_norm.detach().pow(2).mean(dim=(-1, -2)).sqrt()
+        if record_bpc_loss and self.training and torch.is_grad_enabled():
+            self._collected_bpc_losses.append((ctx_norm - h4_norm.detach()).pow(2).mean())
+
         prec = torch.sigmoid(self.precision_logits[hi]).view(1, 1, self.hc_count, self.hidden_size)
         err_prec = err_norm * prec
 
-        p_mat = sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
+        if self.use_ohc_so4 and self.ohc_quat_left is not None and self.ohc_quat_right is not None:
+            p_mat = _quat_to_so4_rotation(self.ohc_quat_left[hi], self.ohc_quat_right[hi], eps=self.eps)
+        else:
+            p_mat = sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
         err_mix = torch.einsum("ij,btjd->btid", p_mat, err_prec) * self.stream_gain.view(1, 1, self.hc_count, 1)
 
         err_flat = err_mix.reshape(bsz, seq, self.hc_count * self.hidden_size)
@@ -487,25 +620,56 @@ class BiCorticalVerticalMHC(nn.Module):
             )
         return self._forward_bottom_up_impl(h_cur, landmarks, hub_idx)
 
-    def _forward_top_down_impl(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
+    def _forward_top_down_impl(
+        self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int, *, record_bpc_loss: bool = False
+    ) -> torch.Tensor:
         bsz, seq, _ = h_cur.shape
         hi = int(hub_idx) % self.num_hubs
         ht = h_top.float()
-        ht_norm = ht * torch.rsqrt(ht.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        z_td = F.silu(self.td_down(ht_norm.to(self.td_down.weight.dtype)).float() + self.td_hub_emb[hi].view(1, 1, -1))
-        h_hat_td = self.td_up(z_td.to(self.td_up.weight.dtype)).float().view(bsz, seq, self.hc_count, self.hidden_size)
-        return self._apply_bpc_update(h_cur, h_hat_td, hub_idx=hi)
+        if (
+            self.use_compartment_split
+            and self.td_down_basal is not None
+            and self.td_up_basal is not None
+            and self.td_down_apical is not None
+            and self.td_up_apical is not None
+        ):
+            ht4 = ht.view(bsz, seq, 4, self.hidden_size)
+            hb = ht4[:, :, :2, :].reshape(bsz, seq, 2 * self.hidden_size)
+            ha = ht4[:, :, 2:, :].reshape(bsz, seq, 2 * self.hidden_size)
+            hb_n = hb * torch.rsqrt(hb.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            ha_n = ha * torch.rsqrt(ha.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            hub_e = self.td_hub_emb[hi].view(1, 1, -1)
+            zb = F.silu(self.td_down_basal(hb_n.to(self.td_down_basal.weight.dtype)).float() + hub_e)
+            za = F.silu(self.td_down_apical(ha_n.to(self.td_down_apical.weight.dtype)).float() + hub_e)
+            pred_b = self.td_up_basal(zb.to(self.td_up_basal.weight.dtype)).float().view(bsz, seq, 2, self.hidden_size)
+            pred_a = self.td_up_apical(za.to(self.td_up_apical.weight.dtype)).float().view(bsz, seq, 2, self.hidden_size)
+            h_hat_td = torch.cat([pred_b, pred_a], dim=2)
+        else:
+            assert self.td_down is not None and self.td_up is not None
+            ht_norm = ht * torch.rsqrt(ht.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            z_td = F.silu(self.td_down(ht_norm.to(self.td_down.weight.dtype)).float() + self.td_hub_emb[hi].view(1, 1, -1))
+            h_hat_td = self.td_up(z_td.to(self.td_up.weight.dtype)).float().view(bsz, seq, self.hc_count, self.hidden_size)
+        return self._apply_bpc_update(h_cur, h_hat_td, hub_idx=hi, record_bpc_loss=record_bpc_loss)
 
-    def forward_top_down(self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int) -> torch.Tensor:
+    def forward_top_down(
+        self, h_cur: torch.Tensor, h_top: torch.Tensor, hub_idx: int, *, record_bpc_loss: bool = False
+    ) -> torch.Tensor:
         """Checkpointed Top-Down `bPC` Feedback: deep `L35` prior generates local prediction `h_hat_down` (0 VRAM bloat!)."""
-        if self.training and torch.is_grad_enabled() and h_cur.is_cuda:
+        if self.training and torch.is_grad_enabled() and h_cur.is_cuda and not record_bpc_loss:
             return torch.utils.checkpoint.checkpoint(
-                lambda hc, ht: self._forward_top_down_impl(hc, ht, hub_idx),
+                lambda hc, ht: self._forward_top_down_impl(hc, ht, hub_idx, record_bpc_loss=False),
                 h_cur,
                 h_top,
                 use_reentrant=False,
             )
-        return self._forward_top_down_impl(h_cur, h_top, hub_idx)
+        return self._forward_top_down_impl(h_cur, h_top, hub_idx, record_bpc_loss=record_bpc_loss)
+
+    def pop_bpc_aux_loss(self) -> torch.Tensor | None:
+        if not self._collected_bpc_losses:
+            return None
+        loss = sum(self._collected_bpc_losses) / len(self._collected_bpc_losses)
+        self._collected_bpc_losses.clear()
+        return loss
 
     def forward(
         self,
@@ -819,7 +983,20 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 num_hubs=9,
                 sinkhorn_iters=self.cfg.sinkhorn_iters,
                 eps=self.cfg.eps,
+                use_compartment_split=self.cfg.vertical_v2_compartment_split,
+                use_ohc_so4=self.cfg.vertical_use_ohc_so4,
             )
+        self.latent_verifier: CerebellarLatentVerifier | None = (
+            CerebellarLatentVerifier(
+                hidden_size=self.cfg.hidden_size,
+                hc_count=self.cfg.hc_count,
+                thal_dim=self.cfg.thalamic_dim,
+                rank=128,
+                eps=self.cfg.eps,
+            )
+            if self.cfg.enable_latent_verifier
+            else None
+        )
         self.ouro_qexit = OuroHazardQExit(
             stream_dim=self.cfg.stream_dim,
             thal_dim=self.cfg.thalamic_dim,
@@ -1206,7 +1383,12 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                             )
                     # Top-Down Bidirectional Predictive Coding feedback from L35 (`h_pass1`) — strictly skips L31!
                     if self.cortical_vertical_mhc is not None and li in top_down_hub_map:
-                        h_cur = self.cortical_vertical_mhc.forward_top_down(h_cur, h_pass1, hub_idx=top_down_hub_map[li])
+                        h_cur = self.cortical_vertical_mhc.forward_top_down(
+                            h_cur,
+                            h_pass1,
+                            hub_idx=top_down_hub_map[li],
+                            record_bpc_loss=bool(cfg.vertical_bpc_aux_weight > 0.0),
+                        )
                     h_cur = layer_call_fn(li, layers[li], h_cur, 2)
                     # Close bidirectional loop: update FP8 pulse-aligned landmark slots & thalamic bus!
                     if li in (14, 24, 27, 34, 35):
@@ -1298,6 +1480,14 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                     h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=2
                 )
             telemetry["taps"]["L39"] = h.detach()
+            # Q32: Always expose zero-parameter ACC Apical-vs-Basal conflict & optional bPC local predictive-coding loss!
+            telemetry["acc_conflict_mean"] = float(
+                compute_acc_apical_basal_conflict(h.detach(), hc_count=cfg.hc_count, eps=cfg.eps).mean().item()
+            )
+            if self.cortical_vertical_mhc is not None:
+                bpc_loss = self.cortical_vertical_mhc.pop_bpc_aux_loss()
+                if bpc_loss is not None and cfg.vertical_bpc_aux_weight > 0.0:
+                    telemetry["aux_losses"]["bpc_pred_loss"] = float(cfg.vertical_bpc_aux_weight) * bpc_loss
             if ouro_losses:
                 telemetry["aux_losses"]["ouro_halt_loss"] = sum(ouro_losses) / len(ouro_losses)
             return h, telemetry

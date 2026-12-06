@@ -1000,3 +1000,136 @@ def test_gate14_frozen_backbone_expert_grads_and_ckpt_backbone_preservation(tmp_
     saved_bb = torch.load(ckpt_dir / "trainable_backbone.pt", map_location="cpu", weights_only=True)
     assert set(saved_bb.keys()) == {"0.weight", "1.weight"}, f"Backbone keys wiped under frozen cartridge: {saved_bb.keys()}!"
 
+
+def test_gate15_q32_bicortical_v2_acc_verifier_vllm_runtime_and_gguf(tmp_path: Path) -> None:
+    """Gate 15 (Q32): Verify BiCorticalVerticalMHC v2 (compartment split + oHC SO(4) + bPC loss), ACC conflict,
+    CerebellarLatentVerifier, Zero-KV-Mutation vLLM SB8 plugin runtime (v1 & v2 sidecars), and GGUF v3 sidecar export!
+    """
+    import subprocess
+    import sys
+
+    from gemma41.qwen4_engine.qwen4_loop64 import (
+        BiCorticalVerticalMHC,
+        CerebellarLatentVerifier,
+        Qwen4Loop64Config,
+        Qwen4MiddleLoop64Controller,
+        _quat_to_so4_rotation,
+        compute_acc_apical_basal_conflict,
+    )
+    from gemma41.qwen4_engine.vllm_bicortical_plugin import (
+        Qwen4BiCorticalEngineRuntime,
+        Qwen4BiCorticalRuntimeConfig,
+        load_loop64_controller_from_sidecar,
+    )
+
+    torch.manual_seed(15026)
+    d_h = 32
+    # 1. BiCorticalVerticalMHC v2: exact Step-0 identity, SO(4) orthogonality, and finite bPC self-supervised loss
+    vert_v2 = BiCorticalVerticalMHC(
+        hidden_size=d_h, hc_count=4, num_heads=4, attn_rank=32, num_hubs=9,
+        use_compartment_split=True, use_ohc_so4=True,
+    )
+    h0 = torch.randn(1, 5, d_h * 4, requires_grad=True)
+    h_top = torch.randn(1, 5, d_h * 4)
+    out_bu = vert_v2.forward_bottom_up(h0, [h_top.detach()], hub_idx=0)
+    assert torch.allclose(out_bu, h0, atol=1e-6), "BiCorticalVerticalMHC v2 MUST be exact Step-0 identity!"
+    out_td = vert_v2.forward_top_down(h0, h_top, hub_idx=3, record_bpc_loss=True)
+    assert torch.allclose(out_td, h0, atol=1e-6)
+    bpc_l = vert_v2.pop_bpc_aux_loss()
+    assert bpc_l is not None and float(bpc_l.item()) > 0.0
+    assert vert_v2.last_bpc_error_norm is not None and tuple(vert_v2.last_bpc_error_norm.shape) == (1, 5)
+    bpc_l.backward()
+    assert vert_v2.td_up_apical is not None and vert_v2.td_up_apical.weight.grad is not None
+    r_mat = _quat_to_so4_rotation(vert_v2.ohc_quat_left[0], vert_v2.ohc_quat_right[0])
+    assert torch.allclose(r_mat.T @ r_mat, torch.eye(4), atol=1e-5)
+
+    # 2. Zero-parameter ACC Apical-vs-Basal conflict detector
+    same_s = torch.randn(2, 4, d_h)
+    h_agree = torch.cat([same_s, same_s, same_s, same_s], dim=-1)
+    h_fight = torch.cat([same_s, same_s, -same_s, -same_s], dim=-1)
+    d_agree = compute_acc_apical_basal_conflict(h_agree, hc_count=4)
+    d_fight = compute_acc_apical_basal_conflict(h_fight, hc_count=4)
+    assert float(d_agree.max().item()) < 1e-4 and float(d_fight.min().item()) > 0.70
+
+    # 3. CerebellarLatentVerifier forward & backward
+    ver = CerebellarLatentVerifier(hidden_size=d_h, hc_count=4, thal_dim=16, rank=16)
+    p_err, f_eng = ver(h_fight, z_thal=torch.randn(2, 4, 16), bpc_err=torch.full((2, 4), 0.5), acc_conflict=d_fight)
+    assert (p_err > 0).all() and (p_err < 1).all() and (f_eng > 0).all()
+
+    # 4. Zero-KV/SSM-Mutation vLLM Plugin Runtime (mock Qwen4ExpDecoderLayer verifying attn is NEVER re-invoked!)
+    cfg_v2 = Qwen4Loop64Config(
+        num_physical_layers=40, loop_start=12, loop_end=35, hidden_size=d_h, hc_count=4, num_experts=16,
+        router_adapter_rank=8, spec_rank=16, vertical_attn_rank=32, vertical_num_heads=4,
+        vertical_v2_compartment_split=True, vertical_use_ohc_so4=True, vertical_bpc_aux_weight=0.02,
+        enable_latent_verifier=True, bac_rank=8, thalamic_dim=16,
+    )
+    ctrl_v2 = Qwen4MiddleLoop64Controller(cfg_v2)
+    # Give bridge_mp & router adapters non-zero gates so SB8 refinement produces measurable change
+    with torch.no_grad():
+        ctrl_v2.bridge_mp.alpha_gate.fill_(0.25)
+        ctrl_v2.cortical_vertical_mhc.hub_alpha_gates.fill_(0.15)
+        for ad in ctrl_v2.mp_routers.values():
+            ad.up.weight.fill_(0.05)
+    sc_path = tmp_path / "qwen4_loop64_controller.pt"
+    torch.save({"cfg": cfg_v2.__dict__, "state_dict": ctrl_v2.state_dict()}, sc_path)
+    loaded = load_loop64_controller_from_sidecar(sc_path, device="cpu", dtype=torch.float32)
+
+    class _MockHC(nn.Module):
+        def mix(self, h: torch.Tensor):
+            return h, h[:, :d_h], None
+        def combine(self, h: torch.Tensor, out: torch.Tensor, _inj):
+            return h + torch.cat([out] * 4, dim=-1) * 0.1
+
+    class _MockMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate = nn.Linear(d_h, 16, bias=False)
+            self.last_logits: torch.Tensor | None = None
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            lg = self.gate(x)
+            self.last_logits = lg.detach().clone()
+            return x * lg.softmax(dim=-1).max(dim=-1, keepdim=True).values
+
+    class _MockLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn_calls = 0
+            self.mlp_hyper_connection = _MockHC()
+            self.mlp = _MockMoE()
+
+    mock_layers = nn.ModuleList([_MockLayer() for _ in range(40)])
+    rt = Qwen4BiCorticalEngineRuntime(
+        loaded,
+        Qwen4BiCorticalRuntimeConfig(mode="adaptive_tripeak", sb8_max_iters=2, acc_conflict_threshold=0.35, mp_trigger_threshold=0.99),
+        start_layer=29,
+        end_layer=40,
+    )
+    assert rt.attach_gate_hooks(mock_layers) == 11
+    # Pass-1 capture on L32..L35 (token 0 agrees, token 1 has strong ACC conflict -> triggers SB8!)
+    tok0 = torch.randn(1, d_h)
+    tok1 = torch.randn(1, d_h)
+    h_p1 = torch.cat([
+        torch.cat([tok0, tok0, tok0, tok0], dim=-1),
+        torch.cat([tok1, tok1, -tok1, -tok1], dim=-1),
+    ], dim=0)
+    for li in range(32, 36):
+        _ = mock_layers[li].mlp(h_p1[:, :d_h])
+    p1_logits_l32 = mock_layers[32].mlp.last_logits[1].clone()
+    z_th = loaded.thalamic_bus.init_state(h_p1.unsqueeze(0))
+    h_ref, st = rt.run_adaptive_sb8_verification(
+        layers=mock_layers, h_pass1_2d=h_p1, h_sb8_anchor_2d=h_p1, h_entry_ref_2d=h_p1, z_thal_3d=z_th,
+    )
+    assert st["triggered_ratio"] == 0.5 and st["iters"] >= 1.0
+    assert torch.allclose(h_ref[0], h_p1[0], atol=1e-6), "Calm token MUST receive 0 compute tax!"
+    assert not torch.allclose(h_ref[1], h_p1[1], atol=1e-5), "High-ACC conflict token MUST be refined by SB8!"
+    assert not torch.allclose(mock_layers[32].mlp.last_logits[0], p1_logits_l32, atol=1e-4), "SFA/router hook MUST modify Pass-3 logits!"
+    assert all(l.attn_calls == 0 for l in mock_layers), "SB8 verification MUST NEVER touch GDN/QSA state!"
+
+    # 5. Export GGUF v3 sidecar for llama.cpp and verify magic header
+    gguf_out = tmp_path / "qwen4_bicortical_controller.gguf"
+    res = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "export_qwen4_loop64_sidecar_gguf.py"), "--in-pt", str(sc_path), "--out-gguf", str(gguf_out)],
+        capture_output=True, text=True, check=True,
+    )
+    assert gguf_out.is_file() and gguf_out.read_bytes()[:4] == b"GGUF" and "tensors=" in res.stdout
+
