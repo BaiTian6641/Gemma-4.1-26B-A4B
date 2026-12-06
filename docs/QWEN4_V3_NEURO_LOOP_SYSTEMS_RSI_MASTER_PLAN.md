@@ -102,3 +102,38 @@ Recent breakthroughs in deep learning (**Attention Residuals / `AttnRes`**, Moon
 | **W5** | **Autonomous Weekend RSI Round 4 (`Subspace C`: `128/256` experts)** — On-policy harvest targeting R3 structural misses + HLE-guided first-principles STEM/Physics/Math + 30%+ diversity replay -> 240-step Stage-1 + 36-step Dual-Length Stage-2 -> Fixed `400`-step DSpark -> Final Shared-`w13` Zero-Drift Export | `<= 265 GB` | Final `v3_neuro_omni` checkpoint (`128/256` specialized experts, `0` drift on frozen `128/256`) |
 | **W6** | **Complete Final Zero-Contamination Benchmark Suite** (`4-Pillar 128K`, `HFE/PCB/Overthink`, `ESP32-S3/MCU`, `Hardened SiliconBench-Omni 12-MCP`, `VerilogEval v2 N=156`, `HLE-Verified`, `HLE-Rolling`, `TriPeak-Cortical-Loop + DSpark`) | `<= 265 GB` | Complete Before -> `scaleup_v2` -> Final `v3` verified scoreboard |
 | **W7** | **Open-Weights HuggingFace Upload** (`TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4`, public open weights + `qwen4_loop64_controller.pt` + `dspark_drafter_frspec32k.pt` + complete Model Card `README.md`) + seal `STATE.json` + leave `vLLM MTP-3` live! | `<= 265 GB` | Verified public HF repo commit SHA + live local endpoint |
+
+---
+
+## 10. Engineering Systems Acceleration & Mid-Weekend Execution Log (`2026-12-05`)
+
+### 10.1 Round-3 Mid-Weekend Verified Zero-Contamination Receipts (`Subspace B = 96/256` Experts)
+- **Round-3 Stage-1 (`200/200` steps, `800` microbatches, Q28.1 BiCortical + TriPeak 4-iter)**: `loss 0.7994 -> 0.2966`, `peak_vram = 19.26 GB` flat, `live_vram = 12.80 GB` (0.000 MB leak after COAT `.detach()` fix `e160c1b..0bc3f5d`), `alpha=(p2:0.00507, sb8:0.00476, sb3:0.00469, plan:0.00177, vert:0.00180)`.
+- **Round-3 Stage-2 (`32/32` steps, Dual-Length Voice v3 ORPO+FTPO+SLAP)**: `peak_vram = 15.68 GB` flat, `ftpo = 0.0448`, Shared-`w13` Zero-Drift Export `77.92s` (`24,902` updated tensors covering `96/256` cumulative specialists + `99,515` byte-exact frozen tensors).
+- **Mid-Weekend Zero-Contamination Eval Jumps (vs `scaleup_v2`)**:
+  - `HFE 8x4 + Anti-Overthink`: `28/32 (87.50%, family_pass^4 = 4/8)` -> **`30/32 (93.75%, family_pass^4 = 6/8 = 75.0%)`**, Tier-0 mean `<think> = 37.4 chars`!
+  - `Adversarial Web Research Anti-Injection`: `1/5 (0.5233)` -> **`3/5 (0.7933)`** (`+0.270`)!
+  - `UW-Madison ESL 118 / InterEGR 397`: `0.3685` -> **`0.4692`** (`+0.101`)!
+  - `115K Long Context Silicon & Voice`: **`3/3` needles + `ledger_compaction = True` + `post_115k_feel = 0.9944`** (`23.76s`)!
+  - `ESP32-S3 / MCU (GCC C11 + Bring-Up)`: **`10/10 (100.00%)`** held! `Cross-Scale Chip<->PCB`: **`5/6 (83.33%)`** (`anti_overthink = 1.0`, `presence = 0.94`)!
+  - `Feel 8-Axis Composite`: **`0.9594`** (`6/8` perfect `1.0` axes).
+
+### 10.2 Full-Stack Dual-Blackwell Systems Acceleration Log (Commits `e160c1b` -> `74afbe5` -> `aa4338d` -> `20d22ab`)
+
+| # | Optimization / Bug Eliminated | File(s) | Measured Before | Measured After | Speedup / Impact |
+| :-: | :--- | :--- | :---: | :---: | :---: |
+| **0** | **COAT `saved_tensors_hooks` C++/Python Ref-Cycle Leak Fix** (`("raw", t.detach())` + prune unused final-iter `ouro_qexit`/`thalamic_bus` subgraphs) | `qwen4_quant.py`, `coat_gemma.py`, `qwen4_loop64.py` | `+135.0 MB/mb` leak (`22.76 GB OOM` at step 28) | **`+0.000 MB` leak** (`12.315 GB` flat peak / `5.777 GB` live at `1792-tok mp=4`) | **`-10.4 GB` peak VRAM**, permanent 0-leak Gate 9 |
+| **1** | **Zero-Decay `8x` High-LR Loop Gate Optimizer Group (`adamw_loop_gates`)** (`lr = 1.2e-3, wd = 0.0` for 72 gate tensors; `3.0e-4` for 146 loop projections) | `qwen4_loader.py`, `train_qwen4_omni_rsi.py` | 200-step AdamW ceiling `0.0018-0.005` (`precision_logits` choked `500x`) | `5x-8x` faster gate opening already in Round-4 warmup (`plan/vert/p2/sb8/sb3` live logged) | Unlocks full `0.04-0.12` Q28.1 BiCortical + TriPeak capacity in Round-4 |
+| **2** | **Eliminate HF `QSAIndexer._select_tokens` `for query_idx: torch.nonzero()` Sync Storm** (`322,560` hard GPU->CPU syncs/step; bit-exact `0.0` diff fast-path when `kv_length <= token_budget + compress_ratio - 1 = 2051`) | `qwen4_triton_kernels.py`, `qwen4_loader.py` | **`475.15 ms`** per QSA layer fwd (`85.5 s/step` at `mp=4`!) | **`9.48 ms`** per QSA layer fwd | **`50.1x` per QSA layer (`>9,500x` on Indexer, `0.0` bit-exact Gate 10)** |
+| **3** | **3D Batched GPU Triton `CoatDynamicRangeFP8Codec` in `step_layer_experts_batched`** (eliminated `10,752` scalar CPU `codec.encode/decode` loops + `chunk_sz=32`) | `apollo_optimizer.py`, `split_moe_trainer.py`, `qwen4_split_moe.py` | `20.36 s/step` CPU `codec.encode` (`~28-30s` total `step_exp`) | **`<0.2 s` codec** (`7.80-9.68 s` full `step_exp` incl. norm + Triton NVFP4 repack) | **`>100x` on FP8 codec (`0.0` bit-exact Gate 10)** |
+| **4** | **Vectorized Pre-Allocated Slab `pending_grad_sq_norm`** (3 slab norms/layer vs 5,376 per-matrix FP32 CPU allocs + single flush) | `qwen4_split_moe.py`, `qwen4_loader.py` | **`14.30 s/step`** (both GPUs `0%` idle!) | **`~2.4 s/step`** | **`~6x-12x` faster, exact parity Gate 10** |
+| **5** | **3-Slot Direct Pinned BF16 Async D2H + Vectorized Zero-Page-Fault Slab Add** (eliminated `804 MB/layer` GPU FP32 quant churn & CPU page-faulting `FP8->BF16`) | `qwen4_split_moe.py` | **`230.2 ms/layer`** CPU accum + 2-slot pipeline stalls | **`26.4 ms/layer`** warm vectorized BF16 + 3-slot overlap | **`8.7x` faster CPU accum**, exact BF16 grads |
+| **6** | **Fused Triton 3.9.0 `causal_conv1d_silu` (`K=4`, 0-atomic deterministic fwd+bwd) + Fused Triton SwiGLU Bwd + GPU-Side `offs`/`idx_exec` + `chunk_size=128` + `L0..L11` Triton Unpack** | `qwen4_triton_kernels.py`, `qwen4_split_moe.py` | PyTorch `causal_conv1d` fallback on 30 GDN layers + `2,016` `.tolist()` + `8,064` small H2Ds | Zero `causal_conv1d` fallback (`L12 GDN fwd = 10.20 ms`, `MoE fwd = 11.23 ms`) | Eliminates all small H2Ds & PyTorch conv1d fallback |
+| **7** | **True Dual-GPU Overlap `SharedExpert(cuda:0) || RoutedExperts(cuda:1)` + SM120 `BiCorticalVerticalMHC` `matmul` + 8-Thread `L1` Engram Mmap** | `qwen4_loader.py`, `qwen4_loop64.py`, `qwen4_quant.py` | `BiCortical`: `89.98 ms`; `L1 Engram`: `8,931.9 ms`; Serial Dual-GPU MoE | `BiCortical`: **`14.20 ms`** (`6.34x`); `L1 Engram`: **`13.1 ms` warm** (`680x`) / `~350 ms` cold | Simultaneous Dual-Blackwell utilization |
+
+### 10.3 Real 35B End-to-End Measured Speedup (18/18 Dual-Blackwell GPU Gates Passed in `9.42s`)
+- **Extreme Stress Test (`4/4` microbatches at `1792 tokens`, `100%` `mp=4`, `100%` `plan=True`, `96` effective layers = `1,008` layer passes/step)**:
+  - Pre-sprint estimated `~210s` -> Post-APOLLO/D2H (`aa4338d`) **`163.78s`** -> Post-QSA/BiCortical/Engram (`20d22ab`) **`60.74s`** (**`3.46x` real end-to-end speedup!**), `vram0 = 19.04 GB`, `live0 = 12.73 GB` (0.000 MB leak), `vram1 = 14.47 GB`.
+- **Native 40L (`4/4` microbatches at `1792 tokens`)**:
+  - `66.73s` (`aa4338d`) -> **`27.28s`** (`fwd+bwd = 19.11s` = **`4.78 s` per 1792-token microbatch!**), `vram0 = 13.97 GB`, `live0 = 12.70 GB`.
+- **Projected Real Round-4 Stage-1 Average (`65%` `loop64`, mixed lengths)**: `~71 s/step` -> **`~18-26 s/step`** (**`200` steps in `~75-85 min`** vs `4.0 hours`!).

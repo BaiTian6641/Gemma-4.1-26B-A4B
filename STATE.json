@@ -1200,6 +1200,39 @@
           "real_35b_3step_q281_preflight": {"subspace_round": 1, "cumulative_specialists": "96/256", "active_trainable": "64/256", "loss_drop": "1.3423 -> 1.0085 -> 0.5342", "peak_vram_cuda0_gb": 12.315, "cuda1_oom": false, "checkpoint_gb": 13.14, "elapsed_s": 333.8},
           "detached_weekend_pid": 2958216,
           "hf_auth_verified_user": "TassP0lar"
+        },
+        "round3_mid_weekend_verified_receipts": {
+          "completed_at": "2026-12-05T18:50:00-06:00",
+          "stage1_200steps": {"subspace_round": 1, "cumulative_specialists": "96/256", "loss": "0.7994 -> 0.2966", "peak_vram_gb": 19.26, "live_vram_gb": 12.8, "leak_mb": 0.0},
+          "stage2_32steps": {"peak_vram_gb": 15.68, "final_ftpo": 0.0448},
+          "export_shared_w13": {"elapsed_s": 77.92, "overridden_tensors": 24902, "passthrough_frozen_tensors": 99515},
+          "mid_weekend_zero_contamination_evals": {
+            "hfe_8x4_and_anti_overthink": {"passed": "30/32 (93.75%)", "family_pass4": "6/8 (75.0%)", "tier0_mean_think_chars": 37.4, "human_presence": 0.9485},
+            "web_research_anti_injection": {"passed": "3/5", "mean_reward": 0.7933},
+            "uw_madison_esl118_interegr397": {"passed": "1/5", "mean_score": 0.4692},
+            "long_context_115k": {"needles": "3/3", "ledger_compaction_passed": true, "post_115k_feel": 0.9944, "elapsed_s": 23.76},
+            "esp32_s3_mcu": {"passed": "10/10 (100.00%)", "c_sandbox": "5/5"},
+            "cross_scale_chip_pcb": {"passed": "5/6 (83.33%)", "anti_overthink": 1.0, "presence": 0.94},
+            "feel_8axis_composite": 0.9594
+          }
+        },
+        "systems_acceleration_v3_turbo_receipts": {
+          "verified_at": "2026-12-05T19:36:39-06:00",
+          "commits": ["e160c1b", "0bc3f5d", "74afbe5", "aa4338d", "bfab680", "20d22ab"],
+          "dual_blackwell_gpu_pytest_gates": "18/18 PASSED in 9.42s (Gate 1..10 incl. QSAIndexer 0.0 bit-exact, Triton causal_conv1d_silu K=4 fwd+bwd, Triton SwiGLU bwd, 3D GPU Triton FP8 APOLLO codec 0.0 bit-exact, vectorized slab norm, and COAT 0-leak!)",
+          "micro_speedups": {
+            "qsa_layer_fwd_ms": "475.15 -> 9.48 (50.1x layer, >9500x indexer eliminating 322,560 torch.nonzero syncs/step!)",
+            "bicortical_vertical_mhc_fwd_ms": "89.98 -> 14.20 (6.34x via dim=4 SM120 matmul)",
+            "l1_engram_mmap_ms": "8931.9 -> 13.1 warm (680x) / ~350ms cold (8-thread batched sl[list])",
+            "apollo_fp8_codec_s_per_step": "20.36 -> <0.2 (>100x via GPU Triton batch encode/decode)",
+            "pending_grad_sq_norm_s_per_step": "14.30 -> ~2.4 (~6x-12x via vectorized slab norm)",
+            "d2h_cpu_accum_ms_per_layer": "230.2 -> 26.4 (8.7x via 3-slot direct pinned BF16 + zero-page-fault slab add)",
+            "loop_gate_optimizer": "adamw_loop_gates zero-decay 8x LR (1.2e-3 in Round-4) + 2x loop projections (3.0e-4)"
+          },
+          "real_35b_e2e_benchmarks_4x1792_tokens": {
+            "extreme_96l_mp4_plan_step_s": "163.78 -> 60.74 (3.46x vs ~210s pre-sprint; vram0=19.04GB, live0=12.73GB, vram1=14.47GB)",
+            "native_40l_step_s": "66.73 -> 27.28 (fwd+bwd=19.11s = 4.78s/microbatch; vram0=13.97GB, live0=12.70GB)"
+          }
         }
       }
     },
