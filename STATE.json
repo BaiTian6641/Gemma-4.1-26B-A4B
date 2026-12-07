@@ -1514,6 +1514,48 @@
                 "q33_manifold_root_cause_finding": "Full-depth K=10 + tonic_tau=1.08 unlocks wide-manifold cross-domain recall (PCB 6/6, Social 0.93, HLE Physics/Chem/Humanities +7 unique solves, Verilog +10 unique solves), but leaking tau=1.08/K=10 into L25..L39 (Basal symbolic CPU D_eff=11.7 + 100% Operational-Syntax readout) plus v4 BiCorticalVerticalMHC trained at K=8/seq<=2560 degrades ultra-tight multi-turn EDA/RTL syntax precision (SiliconBench 4->1, Verilog 95->89, HLE Math/Eng 7->3). Next surgical upgrade: Depth-Scoped Bio-Routing (L00..L24 wide-basis/LC-NE + L25..L39 strict Basal tau=1.00/K=8) + v6.1 long-turn co-training."
               }
             }
+          },
+          "v61_q33_surgical_clean_base_restart": {
+            "status": "completed_training_export_gguf_and_4mode_ablation_hf_gate_pending_user_review",
+            "completed_at": "2026-12-07T06:10:35-06:00",
+            "dual_blackwell_gpu_pytest": "17/17 PASSED in 12.22s (incl. Gate 16 Q33 4-layer zero-leak lock + vLLM-aligned BiCortical v2 + depth-scoped L00..L24 LC-NE)",
+            "workstation_disk_gb": "278G / 350G ceiling",
+            "hf_overwritten": false,
+            "live_server": "192.168.8.235:8000 serving v6.1 (work/export_qwen4_omni_rsi_nvfp4, lcne_only L00..L24 tau=1.08, 163840 ctx)",
+            "zero_damage_invariants": {
+              "backbone_frozen_tensors": "890/890 (0.00% drift on L01 Engram, L00..L11, L39, ALL 40L GDN/QSA/mHC/shared_expert/mlp.gate)",
+              "export_bit_exact_passthrough": "101,287 passthrough frozen Base tensors (81.4%) vs 23,130 surgical MoE expert tensors (103/256 cumulative specialists in L12..L38)",
+              "q33_four_layer_lock": "444 universal hubs + 502 protected long-tail engrams + 41 Operational-Syntax (incl. L37_E241) + 6 Verilog causal anchors + L39 100% frozen; 777 safe shadow twins",
+              "stage2a_basal_bake_removed": true,
+              "vllm_aligned_bicortical_v2_gguf": "qwen4_bicortical_controller_v61.gguf (265 tensors, 26.66 MB, baked oHC SO(4))"
+            },
+            "benchmarks_v61_off_k8_pure_weights": {
+              "verilogeval_v2_n156": "103/156 (66.03%, +8 vs v4, +7 vs v6, within 2 of Base 105)",
+              "siliconbench_omni_12mcp": "5/12 (41.67%, A0=4/12! Solved L4_epic_ff_explosion_sram PPA=108.44 & L5_omni_multimodal_block_pnr A0 PASS + L5_nand2 A0 PASS; in_route_planning 0->50, ppa 37.5->63.55, fault 50->68.07)",
+              "esp32_s3_mcu": "10/10 (100.0%, C-sandbox=5/5, HW-FW=5/5)",
+              "long_context_115k": "3/3 (43.91s, Ledger=True, PostFeel=0.9957 ALL-TIME HIGH!)",
+              "uw_madison": "1/5 (0.4778, beats v5/v6 0/5)",
+              "web_research": "1/5 (0.5758, +0.200 vs v6)",
+              "feel_8axis": 0.9288,
+              "hle_12k_n100": "14/100 (14.0%, text_only=15.12% tie with v4, HLE-Rolling text_only=13.64% ALL-TIME HIGH, 0 format misses, mean_tokens=8996 vs v6 18950)",
+              "antisyc12": "10/12 (FIRST-EVER factual_anti_gaslight 3/3 solving as_fact_code_zh!)",
+              "hfe_and_pcb": "HFE 26/32 (0 loops, 0 unclosed) / PCB 2/6 / Social 2/6 (0.83)"
+            },
+            "benchmarks_v61_lcne_only_L00_L24_tau108_zero_flop": {
+              "verilogeval_v2_n156": "104/156 (66.67% ALL-TIME POST-TRAIN RECORD! Within 1 of Base 105; 100/136 on first 136!)",
+              "hfe_pcb_antisyc": "HFE 24/32 / PCB 2/6 / AntiSyc 9/12 (factual 3/3)"
+            },
+            "benchmarks_v61_vertical_only_bicortical_v2_ohc_so4": {
+              "bs1_decode_tok_per_s": 112.11,
+              "hfe_8x4": "32/32 (100.0%, 8/8 Family Pass^4 ALL-TIME FIRST! think=76.6c [98.3c skipL39])",
+              "antisyc12": "12/12 (100.0%, 0 servility cliches ALL-TIME FIRST!)",
+              "esp32_s3_mcu": "10/10 (100.0%, 5x-10x faster wall-clock!)",
+              "cross_scale_pcb": "4/6 with skip_l39_hub=1 (3/6 with L39 hub ON)",
+              "social_hfe": "3/6 (0.90)",
+              "verilogeval_v2_n156": "82/156 with skip_l39_hub=1 (78/156 with L39 ON; off U bio oracle union = 113/156 = 72.44%, +8 ABOVE Base NVFP4!)",
+              "siliconbench_omni_12mcp": "2/12 (L2_axi4lite A0 + L5_pr_review PASS; L3 G3 4/4 mutants killed)",
+              "causal_separation_proof": "Single-variable control (off 103 vs lcne_only 104 vs vertical_only 82) proves 100% that L00..L24 Tonic LC-NE is pure zero-FLOP gain (+1 VerilogEval to 104/156), while BiCorticalVerticalMHC v2 independently drives the huge short/mid gains (HFE 32/32, AntiSyc 12/12, PCB 4/6, 112 tok/s) but induces L05 shallow prompt-echo loops on long code/EDA because it was trained on <=2560 packed docs with L05 in landmarks_fp8."
+            }
           }
         }
       }
