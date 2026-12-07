@@ -1409,47 +1409,56 @@
             ]
           },
           "v6_omni_clean_base_restart": {
-            "status": "running_stage1a_on_workstation",
+            "status": "completed_all_10_benchmarks_hf_gate_held_v4_preserved",
             "launched_at": "2026-12-06T14:08:16-06:00",
-            "workstation_pid": 3126085,
-            "log_path": "work/logs/v6_omni_clean.log",
+            "completed_at": "2026-12-06T20:47:38-06:00",
+            "workstation_disk_gb": "282G / 350G ceiling",
             "warmstart_from": "work/models/Qwen4-35B-A3B-NVFP4 (100% pristine Base NVFP4)",
-            "dual_blackwell_gpu_pytest": "15/15 PASSED in 8.94s (Gates 1..14 incl. post-</think> FTPO, doc_ids packing, frozen-backbone MoE grad anchor & ckpt backbone preservation)",
+            "hf_overwritten": false,
+            "hf_gate_decision": "HELD (keep public v4_super_omni intact) due to long-<think> repetition loops from Stage-2A eta=0.35 8-layer L24..L31 out_proj bake + Stage-2B 5e-5 unconverged ORPO",
+            "benchmarks_10suites": {
+              "feel_8axis": 0.9406,
+              "antisyc12_live": "11/12 (91.7%, 0 servility cliches)",
+              "social_hfe_v1": "3/6 (mean 0.8667)",
+              "hfe_8x4": "28/32 (87.5%, family_pass4=5/8, 0 loops, think=148.3ch, presence=0.951)",
+              "long_context_115k": "3/3 (30.68s, ledger_compaction=True)",
+              "esp32_s3_mcu": "9/10 (90.0%, c_sandbox=4/5, hw_diag=5/5)",
+              "cross_scale_pcb": "3/6 (xpcb_si/stackup hit 8-10K <think> loop)",
+              "verilogeval_v2_n156": "96/156 (61.54%, 703.6s)",
+              "siliconbench_omni_12mcp": "2/12 (L0_tiny_sram_cache + L5_pr_review A0 PASS, 231 tool calls)",
+              "hle_24k_n100": "12/100 (12.0%: verified 8/64=12.5%, rolling 4/36=11.1%, mean_tokens=18950.0 due to think loops)",
+              "uw_madison_and_web": "UW 0/5 (0.4432) / Web 1/5 (0.376)"
+            },
             "corpus_manifest": {
               "report_path": "work/reports/QWEN4_V6_OMNI_CORPUS_MANIFEST.json",
               "total_unique_records_across_pools": 52244,
-              "dedup_dropped": {"exact": 40233, "near_minhash": 15394},
-              "poison_dropped": 16,
-              "contamination_dropped": 769,
-              "benchmark_contamination_leaks": 0,
-              "pool_sizes": {
-                "general_prose": 20206,
-                "stem": 15313,
-                "coding_terminal": 8734,
-                "hdl_verified_iverilog_g2012": 4139,
-                "long_context": 1424,
-                "native_tools": 1187,
-                "silicon_eda": 839,
-                "planning_comm": 402
-              },
-              "stage_bundles": {
-                "s1a_omni_foundation": {"records": 44991, "shards": 16, "max_drift_pct": 0.0415, "generalist_prose_pct": 36.7},
-                "s1b_coding_rtl_cartridge": {"records": 8978, "shards": 8, "lr_backbone": 0.0},
-                "s1c_planning_tool_cartridge": {"records": 4889, "shards": 6, "lr_backbone": 0.0},
-                "s2b_escape_rlhf_voice_orpo": {"pairs": 736, "all_enable_thinking_false": true}
-              }
+              "benchmark_contamination_leaks": 0
+            }
+          },
+          "q32_q33_bicortical_v2_vllm_plugin_and_blackbox_dissection_v3": {
+            "status": "completed_on_local_dual_blackwell_zero_cu",
+            "completed_at": "2026-12-06T20:59:04-06:00",
+            "dual_blackwell_gpu_pytest": "16/16 PASSED in 10.37s (tests/test_qwen4_neuro_tripeak_loop.py Gates 1..15 incl. BiCorticalVerticalMHC v2 + vLLM zero-fork plugin)",
+            "colab_cu_balance_preserved": "195.60 CU (0 active sessions)",
+            "results_doc": "docs/QWEN4_BLACKBOX_DISSECTION_RESULTS_V3.md",
+            "phase3_static_geometry_doc": "docs/QWEN4_PHASE3_STATIC_GEOMETRY_REPORT.md",
+            "triaged_routing_table": "configs/qwen4_35b_directed_rsi_expert_table_v2_triaged.json",
+            "blackbox_dissection_v3": {
+              "mode": "Dual-Blackwell Full-Resident SM120 (cuda:0 L00..L15 12.90 GB + cuda:1 L16..L39 10.87 GB)",
+              "elapsed_s": 618.2,
+              "samples_and_tokens": "622 samples / 457,427 tokens / 36 tags",
+              "archetypes_10240": {"General-Buffer": 9188, "Semantic-Domain": 1008, "Operational-Syntax": 41, "Dormant-LongTail-Or-ShadowTwin": 3},
+              "alive_experts_pct": 99.97,
+              "l01_engram_zero_ablation_delta_ppl_pct": {"tier1_head": 1406.65, "tier2_mid": 612.61, "tier3_long_tail": 21412.35, "tier4_synth": 1723.6, "counterfactual": 939.12, "temporal_2025_2026": 1249.34},
+              "mhc_4stream_phase_inversion": "L00..L03 Apical 87.6%->71.9% -> L11 crossover 49.9%/50.1% -> L33..L35 Basal peak 77.5% -> L36..L39 Apical rebound 43.1% + 100% of 41 Operational-Syntax experts (incl. L37_E241 EOS/turn-boundary)",
+              "phase5b_causal_csi_verilog_rtl": {"masked_6_experts": ["L28.E064", "L24.E050", "L29.E077", "L16.E212", "L34.E237", "L33.E089"], "target_delta_ppl_pct": 22.14, "general_delta_ppl_pct": 0.6, "csi": 20.12, "verified": true}
             },
-            "verified_step1_telemetry": {
-              "loss": 0.9987,
-              "aux_loss": 0.0835,
-              "packed_docs_per_step": 12,
-              "updated_expert_matrices": 5247,
-              "peak_vram_cuda0_gb": 15.36,
-              "live_vram_cuda0_gb": 13.09,
-              "cuda1_used_gb": 14.79,
-              "work_disk_gb": 269
-            },
-            "hf_release_gate": "strict_manual_review_after_all_10_benchmarks"
+            "dark_matter_triage": {
+              "elapsed_s": 19.9,
+              "total_dormant_pool": 1280,
+              "protected_long_tail_engrams": "502 (39.2%)",
+              "recruitable_shadow_twins": "778 (60.8%)"
+            }
           }
         }
       }
