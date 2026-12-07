@@ -284,6 +284,7 @@ class Qwen4SinkhornMHCMixer(nn.Module):
         self.alpha_dyn = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         # Zero-init exit gate guarantees exact 0.000000 step-0 forward diff vs native 40L
         self.alpha_gate = nn.Parameter(torch.zeros(hc_count * hidden_size, dtype=torch.float32))
+        self.register_buffer("_id_quat", torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32).view(1, 1, 4), persistent=False)
 
     def birkhoff_matrix(self) -> torch.Tensor:
         return sinkhorn_knopp_birkhoff(self.mix_logits, iters=self.sinkhorn_iters, eps=self.eps)
@@ -307,7 +308,7 @@ class Qwen4SinkhornMHCMixer(nn.Module):
             gain_raw, quat_delta = bac_trunk.compute_coincidence(e4, p4)
             # Closed-form oHC SO(4) orthogonal rotation (zero iterations, zero over-smoothing, ||R||_2 === 1.0!)
             if self.hc_count == 4:
-                id_q = e4.new_tensor([1.0, 0.0, 0.0, 0.0]).view(1, 1, 4)
+                id_q = self._id_quat.to(dtype=e4.dtype)
                 dyn_s = torch.tanh(self.alpha_dyn)
                 ql = id_q + dyn_s * quat_delta[..., :4]
                 qr = id_q + dyn_s * quat_delta[..., 4:]
@@ -526,6 +527,11 @@ class BiCorticalVerticalMHC(nn.Module):
             torch.tensor([0.15, 0.15, 0.85, 0.85] if self.hc_count == 4 else [0.5] * self.hc_count, dtype=torch.float32)
         )
         self.hub_alpha_gates = nn.Parameter(torch.zeros(self.num_hubs, stream_dim, dtype=torch.float32))
+        self.register_buffer(
+            "_apical_pull_mask",
+            torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32).view(1, 1, 4, 1),
+            persistent=False,
+        )
         # Live per-token prediction error telemetry & optional explicit local bPC self-supervised losses
         self.last_bpc_error_norm: torch.Tensor | None = None
         self._collected_bpc_losses: list[torch.Tensor] = []
@@ -577,8 +583,7 @@ class BiCorticalVerticalMHC(nn.Module):
         direct_diff = ctx_matched - h4
         if self.apical_only_direct_pull:
             # Biological Layer-1 Apical Tuft rule: NEVER directly pull Basal [s0,s1] strict RTL/syntax highway!
-            apical_mask = h_cur.new_tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32).view(1, 1, 4, 1)
-            direct_diff = direct_diff * apical_mask
+            direct_diff = direct_diff * self._apical_pull_mask
         raw_update = direct_diff.reshape(bsz, seq, -1) * 0.25 + dend_delta
         gate = torch.tanh(self.hub_alpha_gates[hi]).view(1, 1, -1)
         out = h_cur.float() + gate * raw_update
