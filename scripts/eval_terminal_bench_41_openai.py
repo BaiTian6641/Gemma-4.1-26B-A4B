@@ -21,6 +21,7 @@ import collections
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -270,22 +271,64 @@ def _exec_in_container(cid: str, cmd: str, *, timeout_sec: float = 120.0) -> tup
         return 124, f"[TIMEOUT after {timeout_sec}s]"
 
 
-def _stream_artifacts_tar(agent_cid: str, verifier_cid: str, artifacts: list[str]) -> tuple[bool, str]:
+_REGISTRIES_CONF_PATH: Path | None = None
+
+
+def _podman_build_env() -> dict[str, str]:
+    """Provide permissive unqualified short-name resolution (`docker.io`, `ghcr.io`, `quay.io`) without touching host config."""
+    global _REGISTRIES_CONF_PATH
+    if _REGISTRIES_CONF_PATH is None or not _REGISTRIES_CONF_PATH.is_file():
+        fp = Path(tempfile.gettempdir()) / "g41_tb41_podman_registries.conf"
+        fp.write_text(
+            'short-name-mode = "permissive"\n'
+            'unqualified-search-registries = ["docker.io", "ghcr.io", "quay.io"]\n',
+            encoding="utf-8",
+        )
+        _REGISTRIES_CONF_PATH = fp
+    env = dict(os.environ)
+    env["CONTAINERS_REGISTRIES_CONF"] = str(_REGISTRIES_CONF_PATH)
+    return env
+
+
+def _normalize_artifacts(artifacts: list[Any]) -> list[dict[str, Any]]:
+    """Normalize Terminal-Bench 4.1 `artifacts` entries (both bare `str` paths and `{source, exclude}` dicts)."""
+    out: list[dict[str, Any]] = []
+    for item in artifacts or []:
+        if isinstance(item, str):
+            src = item.strip()
+            if src:
+                out.append({"source": src, "exclude": []})
+        elif isinstance(item, dict):
+            src = str(item.get("source") or item.get("path") or "").strip()
+            excl = [str(x).strip() for x in (item.get("exclude") or []) if str(x).strip()]
+            if src:
+                out.append({"source": src, "exclude": excl})
+    return out
+
+
+def _stream_artifacts_tar(agent_cid: str, verifier_cid: str, artifacts: list[Any]) -> tuple[bool, str]:
     """Stream ONLY declared `task.toml` artifacts from agent container into separate verifier container via POSIX tar."""
+    norm = _normalize_artifacts(artifacts)
     rels: list[str] = []
-    for a in artifacts:
-        clean = str(a).strip().lstrip("/").rstrip("/")
+    excludes: list[str] = []
+    for entry in norm:
+        clean = entry["source"].lstrip("/").rstrip("/")
         if clean:
             rels.append(clean)
+        for ex in entry["exclude"]:
+            ex_c = ex.lstrip("./")
+            if ex_c and ex_c not in excludes:
+                excludes.append(ex_c)
     if not rels:
         return True, "no_artifacts_declared"
 
     # Build a shell script inside agent_cid that packs all existing declared artifacts relative to `/`
     quoted = " ".join(f'"{r}"' for r in rels)
+    excl_flags = " ".join(f'--exclude="{ex}"' for ex in excludes)
     pack_cmd = (
         f"exist=(); for p in {quoted}; do [ -e \"/$p\" ] && exist+=(\"$p\"); done; "
         "if [ ${#exist[@]} -eq 0 ]; then exit 42; fi; "
-        "tar -C / -cf - \"${exist[@]}\""
+        f"tar -C / {excl_flags} -cf - \"${{exist[@]}}\""
     )
     p_pack = subprocess.run(_podman_cmd("exec", agent_cid, "bash", "-lc", pack_cmd), capture_output=True, timeout=120.0)
     if p_pack.returncode == 42:
@@ -351,6 +394,7 @@ def run_tb41_single_task(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_podman_build_env(),
             timeout=task["build_timeout_sec"],
         )
         if b_ag.returncode != 0:
@@ -391,7 +435,8 @@ def run_tb41_single_task(
             }
 
         _, init_ls = _exec_in_container(agent_cid, "pwd && ls -la | head -n 30", timeout_sec=15.0)
-        arts_str = ", ".join(task["artifacts"]) if task["artifacts"] else "(task directory)"
+        norm_arts = _normalize_artifacts(task["artifacts"])
+        arts_str = ", ".join(a["source"] for a in norm_arts) if norm_arts else "(task directory)"
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
@@ -483,6 +528,7 @@ def run_tb41_single_task(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_podman_build_env(),
                 timeout=task["build_timeout_sec"],
             )
             if b_vf.returncode != 0:

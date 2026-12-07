@@ -95,3 +95,9 @@ def test_tb41_reward_parser(tmp_path: Path) -> None:
     (tmp_path / "reward.json").write_text('{"reward": 0.5}', encoding="utf-8")
     ok2, rw2, _ = tb._parse_reward_dir(tmp_path)
     assert ok2 is False and rw2 == 0.5
+
+    norm = tb._normalize_artifacts([
+        "/app/out.json",
+        {"source": "/usr/local/lib/pkg", "exclude": ["./skip.py", "__pycache__"]},
+    ])
+    assert len(norm) == 2 and norm[0]["source"] == "/app/out.json" and norm[1]["exclude"] == ["./skip.py", "__pycache__"]
