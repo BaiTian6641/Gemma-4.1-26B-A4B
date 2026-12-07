@@ -534,6 +534,27 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 f"pos={tuple(positions.shape)} it_keys={list(intermediate_tensors.tensors.keys()) if intermediate_tensors is not None else None}",
                 flush=True,
             )
+        try:
+            return _patched_forward_body(
+                self, rt, _dbg, input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
+            )
+        except Exception:
+            import traceback
+            print(f"[Qwen4-BiCortical][ERROR] Exception in layers=[{self.start_layer}..{self.end_layer}):\n{traceback.format_exc()}", flush=True)
+            raise
+
+    def _patched_forward_body(
+        self: Any,
+        rt: Qwen4BiCorticalEngineRuntime,
+        _dbg: bool,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: Any | None,
+        inputs_embeds: torch.Tensor | None,
+        query_start_loc: torch.Tensor | None,
+        ngram_context: torch.Tensor | None,
+        deepstack_input_embeds: Any | None,
+    ) -> Any:
 
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
