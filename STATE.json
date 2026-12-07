@@ -1491,6 +1491,27 @@
                 "armB_k10_tonic_tau108": {"tok_per_s": 88.4, "total": "59/66 (89.4%)", "hfe": "31/32 (96.88%, fam4=7/8 ALL-TIME HIGH!)", "pcb": "4/6 (solved pdn_ztarget_srf!)", "esp32": "9/10", "antisyc": "11/12 (0 cliches)", "social_hfe": "4/6 (0.90)"},
                 "armC2_bicortical_vertical_cudagraph_k10_tau108_CHAMPION": {"tok_per_s": 83.1, "total": "60/66 (90.9% CHAMPION!)", "hfe": "29/32 (think=22.9c sharpest!)", "pcb": "6/6 (100% ALL-TIME FIRST!)", "esp32": "10/10 (100%)", "antisyc": "11/12 (0 cliches)", "social_hfe": "4/6 (0.93 ALL-TIME HIGH!)"},
                 "armC1_adaptive_tripeak_k10_tau108": {"tok_per_s": 37.9, "total": "56/66 (84.8%)", "telemetry": "sb8_trigger_rate=0.914 at acc_thresh=0.42 (mean_acc=0.450 -> raised default acc_thresh to 0.56 for selective triggering)"}
+              },
+              "live_vllm_armC2_heavy_frontier_benchmarks": {
+                "verified_at": "2026-12-06T23:36:00-06:00",
+                "server_state": "LIVE on 192.168.8.235:8000 (vertical_only + K=10 + tonic_tau=1.08 + PP=2 29,11 + MTP-3 + CUDA Graphs, 163840 ctx)",
+                "verilogeval_v2_n156": {
+                  "armC2_passed": "89/156 (57.05%, 210.4s, missing_module=0, compile_error=30, mismatch=37)",
+                  "v4_armA_baseline": "95/156 (60.90%, 231.7s)",
+                  "head_to_head": "both=79, armA_only=16, armC2_only=10, oracle_union=105/156 (67.31%)"
+                },
+                "siliconbench_omni_12mcp_flagship12": {
+                  "armC2_passed": "1/12 (8.33%, A0=1/12, 7-axis=25.85, tool_calls=285; passed L5_pr_review, L5_block_pnr near-miss 18.1%>18.0%)",
+                  "v4_armA_baseline": "4/12 (33.33%, A0=2/12, 7-axis=43.23, tool_calls=265)"
+                },
+                "hle_verified_rolling_12k_n100": {
+                  "armC2_combined": "14/100 (14.0%, 2111.1s; text_only=15.12% exact tie with v4, multimodal=7.14% 1/14, 0 format misses)",
+                  "armC2_verified_n64": "11/64 (17.19% exact tie with v4, mean_tokens=5015.0 vs v4 5541.9 [-9.5%], Physics 0->2, Chem 1->2, Humanities 0->1)",
+                  "armC2_rolling_n36": "3/36 (8.33%; text_only=9.09% tie, multimodal=1/14 vs v4 2/14)",
+                  "v4_armA_baseline": "15/100 (15.0%: verified 11/64, rolling 4/36)",
+                  "head_to_head": "combined both=7, armA_only=8, armC2_only=7, oracle_union=22/100 (22.0%!; verified union 16/64=25.0%, rolling union 6/36=16.7%)"
+                },
+                "q33_manifold_root_cause_finding": "Full-depth K=10 + tonic_tau=1.08 unlocks wide-manifold cross-domain recall (PCB 6/6, Social 0.93, HLE Physics/Chem/Humanities +7 unique solves, Verilog +10 unique solves), but leaking tau=1.08/K=10 into L25..L39 (Basal symbolic CPU D_eff=11.7 + 100% Operational-Syntax readout) plus v4 BiCorticalVerticalMHC trained at K=8/seq<=2560 degrades ultra-tight multi-turn EDA/RTL syntax precision (SiliconBench 4->1, Verilog 95->89, HLE Math/Eng 7->3). Next surgical upgrade: Depth-Scoped Bio-Routing (L00..L24 wide-basis/LC-NE + L25..L39 strict Basal tau=1.00/K=8) + v6.1 long-turn co-training."
               }
             }
           }
