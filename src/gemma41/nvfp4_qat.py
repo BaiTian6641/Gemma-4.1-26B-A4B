@@ -37,6 +37,19 @@ NVFP4_BLOCK_SIZE = 16
 
 
 _E2M1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_TRITON_FP8E4NV_CAP_CACHE: dict[int, bool] = {}
+
+
+def _cuda_supports_triton_fp8e4nv(device: torch.device) -> bool:
+    """Triton `tl.float8e4nv` requires Ada/Hopper/Blackwell (`SM >= 8.9`); Ampere A100 (`SM80`) falls back cleanly."""
+    if device.type != "cuda":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _TRITON_FP8E4NV_CAP_CACHE.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_capability(idx) >= (8, 9)
+        _TRITON_FP8E4NV_CAP_CACHE[idx] = cached
+    return cached
 
 
 def _get_e2m1_lut(device: torch.device) -> torch.Tensor:
@@ -90,7 +103,13 @@ def unpack_modelopt_nvfp4_3d_gathered(
     """Zero-sync vectorized 3D NVFP4 unpack for `[K, rows, cols // 2]` gathered experts on GPU."""
     k, rows, half_cols = weight_u8_3d.shape
     cols = half_cols * 2
-    if weight_u8_3d.is_cuda and out_dtype == torch.bfloat16 and cols % NVFP4_BLOCK_SIZE == 0 and _TRITON_NVFP4_AVAILABLE:
+    if (
+        weight_u8_3d.is_cuda
+        and out_dtype == torch.bfloat16
+        and cols % NVFP4_BLOCK_SIZE == 0
+        and _TRITON_NVFP4_AVAILABLE
+        and _cuda_supports_triton_fp8e4nv(weight_u8_3d.device)
+    ):
         idx_identity = torch.arange(k, device=weight_u8_3d.device, dtype=torch.long)
         return triton_gather_unpack_modelopt_nvfp4_3d(
             weight_u8_3d,
@@ -99,8 +118,8 @@ def unpack_modelopt_nvfp4_3d_gathered(
             idx_identity,
         )
     lut = _get_e2m1_lut(weight_u8_3d.device).to(out_dtype)
-    low_nib = (weight_u8_3d & 0x0F).to(torch.int32)
-    high_nib = ((weight_u8_3d >> 4) & 0x0F).to(torch.int32)
+    low_nib = (weight_u8_3d & 0x0F).long()
+    high_nib = ((weight_u8_3d >> 4) & 0x0F).long()
     vals = torch.stack((lut[low_nib], lut[high_nib]), dim=-1).reshape(k, rows, cols)
     block_scales = (weight_scale_fp8_3d.to(torch.float32) * weight_scale_2_f32_3d).to(out_dtype)
     dequant = (vals.reshape(k, rows, -1, NVFP4_BLOCK_SIZE) * block_scales.unsqueeze(-1)).reshape(k, rows, cols)
@@ -241,6 +260,7 @@ def triton_pack_modelopt_nvfp4_3d_inplace(
         and w_f32_3d.is_cuda
         and u8_bank.is_cuda
         and w_f32_3d.device == u8_bank.device
+        and _cuda_supports_triton_fp8e4nv(w_f32_3d.device)
         and cols % NVFP4_BLOCK_SIZE == 0
     ):
         dev = w_f32_3d.device
@@ -290,6 +310,7 @@ def triton_gather_unpack_modelopt_nvfp4_3d(
     if (
         not _TRITON_NVFP4_AVAILABLE
         or not weight_u8_bank.is_cuda
+        or not _cuda_supports_triton_fp8e4nv(weight_u8_bank.device)
         or out_dtype != torch.bfloat16
         or cols % NVFP4_BLOCK_SIZE != 0
     ):

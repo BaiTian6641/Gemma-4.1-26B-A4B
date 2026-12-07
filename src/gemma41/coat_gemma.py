@@ -118,7 +118,13 @@ def quantize_activation_per_group_fp8(
     pad = (-numel) % group_size
     num_groups = (numel + pad) // group_size
 
-    if HAS_TRITON and flat.is_cuda and num_groups > 0 and (group_size & (group_size - 1) == 0):
+    if (
+        HAS_TRITON
+        and flat.is_cuda
+        and torch.cuda.get_device_capability(flat.device) >= (8, 9)
+        and num_groups > 0
+        and (group_size & (group_size - 1) == 0)
+    ):
         q = torch.empty((num_groups, group_size), dtype=FP8_ACT_DTYPE, device=x.device)
         scale_bf16 = torch.empty((num_groups,), dtype=torch.bfloat16, device=x.device)
         gpb = max(1, min(32, 256 // max(1, group_size)))
@@ -153,7 +159,13 @@ def dequantize_activation_per_group_fp8(
 ) -> torch.Tensor:
     target_dtype = torch.float32 if as_float32 else orig_dtype
     num_groups, group_size = q.shape
-    if HAS_TRITON and q.is_cuda and num_groups > 0 and (group_size & (group_size - 1) == 0):
+    if (
+        HAS_TRITON
+        and q.is_cuda
+        and torch.cuda.get_device_capability(q.device) >= (8, 9)
+        and num_groups > 0
+        and (group_size & (group_size - 1) == 0)
+    ):
         out_flat = torch.empty((numel,), dtype=target_dtype, device=q.device)
         gpb = max(1, min(32, 256 // max(1, group_size)))
         grid = (triton.cdiv(num_groups, gpb),)

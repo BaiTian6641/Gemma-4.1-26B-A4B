@@ -88,7 +88,7 @@ def compute_min_k_plus_plus_and_zlib(logits: torch.Tensor, input_ids: torch.Tens
     """Exact Min-K%++ (ICLR 2025) over full 248,320 vocabulary + Zlib bits-per-byte calibration."""
     # logits: [1, T, V], input_ids: [1, T]
     if logits.shape[1] < 3:
-        return {"min_k_pp": 0.0, "nll": 0.0, "zlib_bpb": 1.0, "min_k_pp_zlib_ratio": 0.0}
+        return {"min_k_pp": 0.0, "nll": 0.0, "ppl": 1.0, "zlib_bpb": 1.0, "min_k_pp_zlib_ratio": 0.0}
     shift_lg = logits[0, :-1, :].float()  # [T-1, V]
     targets = input_ids[0, 1:].long()     # [T-1]
     log_probs = F.log_softmax(shift_lg, dim=-1)
@@ -262,23 +262,24 @@ def main() -> None:
     cur_sample_ent: list[float] = []
     step_top1_by_layer: dict[int, torch.Tensor] = {}
     engram_scale = [1.0]
+    telemetry_active = [True]
     masked_experts_by_layer: dict[int, list[int]] = {}
 
     hooks = []
 
     # Hook 1: L01 (`layers.1.ple`) Engram telemetry & Phase-5 zero-ablation switch!
+    # NOTE: `Qwen4ExpTextDecoderLayer` adds `hidden_states = hidden_states + decoder_layer.ple(...)`,
+    # so `out` IS the pure additive Engram delta (NOT `h_in + delta`)!
     if hasattr(lm.layers[1], "ple") and lm.layers[1].ple is not None:
         def _engram_hook(_m: Any, inp: tuple[Any, ...], out: Any) -> Any:
             h_in = inp[0] if inp and isinstance(inp[0], torch.Tensor) else None
             if isinstance(out, torch.Tensor):
-                if h_in is not None and h_in.shape == out.shape:
-                    delta_n = (out - h_in).detach().float().norm(dim=-1).mean().item()
+                if telemetry_active[0] and h_in is not None:
+                    delta_n = out.detach().float().norm(dim=-1).mean().item()
                     base_n = h_in.detach().float().norm(dim=-1).mean().clamp_min(1e-6).item()
                     engram_stats_by_tag[tags[cur_tag_i]].append(delta_n / base_n)
-                    if engram_scale[0] != 1.0:
-                        return h_in + (out - h_in) * float(engram_scale[0])
-                elif engram_scale[0] == 0.0:
-                    return torch.zeros_like(out)
+                if engram_scale[0] != 1.0:
+                    return out * float(engram_scale[0])
             return out
         hooks.append(lm.layers[1].ple.register_forward_hook(_engram_hook))
 
@@ -302,8 +303,8 @@ def main() -> None:
                     sc_m = sc_m / sc_m.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                     return (lg_m, sc_m.to(scores.dtype), idx_m)
 
-                if engram_scale[0] != 1.0:
-                    return out  # Skip telemetry update during ablation runs
+                if not telemetry_active[0] or engram_scale[0] != 1.0:
+                    return out  # Skip telemetry update during Phase 5 ablation runs
 
                 probs = F.softmax(logits.detach().float(), dim=-1)
                 ent = -(probs * torch.log(probs.clamp_min(1e-10))).sum(dim=-1)
@@ -328,7 +329,7 @@ def main() -> None:
 
         def _make_layer_hk(idx: int):
             def _hk(_m: Any, _inp: Any, out: Any) -> None:
-                if engram_scale[0] != 1.0 or masked_experts_by_layer:
+                if not telemetry_active[0] or engram_scale[0] != 1.0 or masked_experts_by_layer:
                     return
                 h = out[0] if isinstance(out, tuple) else out
                 if not isinstance(h, torch.Tensor) or h.ndim != 3:
@@ -368,6 +369,7 @@ def main() -> None:
             h_out = lm(input_ids=ids_t, use_cache=False).last_hidden_state
             logits = lm_head(h_out)
             p1_m = compute_min_k_plus_plus_and_zlib(logits, ids_t, p["text"])
+            del h_out, logits
             p1_m["mid_late_routing_entropy"] = round(sum(cur_sample_ent) / max(1, len(cur_sample_ent)), 4)
             phase1_samples.append({"dim": p["dim"], "tag": p["tag"], "tokens": len(ids_list), **p1_m})
 
@@ -384,6 +386,7 @@ def main() -> None:
                     if a.shape == b.shape:
                         qsa_coact[qi].index_put_((a, b), torch.ones_like(a, dtype=torch.float32), accumulate=True)
 
+    telemetry_active[0] = False
     print(f"[Q33-Dissect] Phase 1+2 streaming complete: {len(phase1_samples)} samples, {total_tokens} tokens ({time.perf_counter()-t0:.1f}s)", flush=True)
 
     # === OUTPUT-SIDE FUNCTIONAL SPECIALIZATION (Logit Lens JSD at k=10, 50, 1000) ===
