@@ -1458,6 +1458,16 @@
               "total_dormant_pool": 1280,
               "protected_long_tail_engrams": "502 (39.2%)",
               "recruitable_shadow_twins": "778 (60.8%)"
+            },
+            "hf_community_release_receipt": {
+              "status": "PUBLISHED_OPEN_SOURCE_APACHE2",
+              "repo_id": "TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
+              "hf_commit_oid": "27fcfd428a10ace59dcb64722b2ce3d852f26b79",
+              "commit_url": "https://huggingface.co/TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4/commit/27fcfd428a10ace59dcb64722b2ce3d852f26b79",
+              "files_committed": 14,
+              "total_mb": 16.92,
+              "v4_weight_shards_touched": 0,
+              "published_at": "2026-12-06T21:05:22-06:00"
             }
           }
         }
