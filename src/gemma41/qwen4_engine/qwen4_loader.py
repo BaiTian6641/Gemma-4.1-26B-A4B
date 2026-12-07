@@ -219,6 +219,7 @@ def _run_decoder_layer_with_segment_isolation(
 @dataclass
 class Qwen4SurgicalFreezeConfig:
     freeze_layers_below: int = 12
+    freeze_layers_above: int = 40  # Q33: set 39 to lock L39 100% bit-exact Base (26/32 long-tail + 15 syntax experts!)
     freeze_embed_tokens: bool = True
     freeze_lm_head: bool = True
     freeze_engram_ple: bool = True
@@ -312,19 +313,26 @@ class LoadedQwen4SurgicalBundle:
         k_active = int(active_specialists_override or self.freeze_cfg.active_specialists_per_layer)
         r_idx = max(0, int(subspace_round))
         for li, bank in enumerate(self.moe_banks):
+            if li >= self.freeze_cfg.freeze_layers_above:
+                bank.freeze_all_experts()
+                selected[li] = []
+                continue
             if li < self.freeze_cfg.freeze_layers_below:
                 # Special Phase-B "Escape Native RLHF" surgical unlock:
                 # Under `anti_sycophancy`, ONLY unfreeze the 4-8 `pure_servility_retrain` switches in L05..L11
                 # (e.g. L06.E212 15.2x knee-jerk apology trigger) while keeping 97% of L05..L11
-                # (all universal hubs, confident twin L06.E018, STEM/Coding/RTL experts) 100% bit-exact frozen!
+                # (all universal hubs, confident twin L06.E018, long-tail engrams, syntax & STEM/Coding/RTL experts) 100% bit-exact frozen!
                 if directed_rsi_profile == "anti_sycophancy" and li >= 5 and f"L{li}" in routing_per_layer:
                     rl_early = routing_per_layer[f"L{li}"]
                     u_early = set(int(e) for e in rl_early.get("universal_backbone_hubs_freeze", []))
                     c_early = set(int(e) for e in rl_early.get("confident_empathy_wit_protected", []))
+                    lt_early = set(int(e) for e in rl_early.get("protected_long_tail_engrams", []))
+                    op_early = set(int(e) for e in rl_early.get("operational_syntax_protected", []))
+                    ban_early = u_early | c_early | lt_early | op_early
                     s_early = [
                         int(e) % bank.num_experts
                         for e in rl_early.get("pure_servility_retrain", [])
-                        if int(e) not in u_early and int(e) not in c_early
+                        if int(e) not in ban_early
                     ]
                     if s_early:
                         eids_early = sorted(set(s_early))
@@ -337,9 +345,15 @@ class LoadedQwen4SurgicalBundle:
             if per_layer_specialists is not None and li in per_layer_specialists:
                 eids = sorted({int(e) for e in per_layer_specialists[li]})[:k_active]
             elif f"L{li}" in routing_per_layer:
-                # Q29 Directed-RSI Routing Table mode: hard-protect ALL universal hubs & affective experts!
+                # Q29 + Q33 Triaged Directed-RSI Routing Table mode:
+                # Hard-protect universal hubs, Q33 502 long-tail engrams, Q33 41 Operational-Syntax experts, & affective experts!
                 rl = routing_per_layer[f"L{li}"]
                 univ_freeze = set(int(e) for e in rl.get("universal_backbone_hubs_freeze", []))
+                long_tail_prot = set(int(e) for e in rl.get("protected_long_tail_engrams", []))
+                op_syntax_prot = set(int(e) for e in rl.get("operational_syntax_protected", []))
+                verilog_anchors = set(int(e) for e in rl.get("causal_verilog_rtl_anchors", []))
+                q33_global_lock = univ_freeze | long_tail_prot | op_syntax_prot
+
                 aff_prot = set(int(e) for e in rl.get("affect_voice_protected", []))
                 conf_wit_prot = set(int(e) for e in rl.get("confident_empathy_wit_protected", []))
                 servility_p = [int(e) for e in rl.get("pure_servility_retrain", [])]
@@ -348,37 +362,53 @@ class LoadedQwen4SurgicalBundle:
                 rtl_p = [int(e) for e in rl.get("silicon_rtl_eda_top16", [])]
                 plan_p = [int(e) for e in rl.get("planning_comm_top16", [])]
                 aff_p = [int(e) for e in rl.get("affect_voice_protected", [])]
-                dark_p = [int(e) for e in rl.get("dormant_dark_matter_pool", [])]
+                # Prefer Q33 triaged `recruitable_shadow_twins_pool` (777 safe slots) over legacy untriaged dark pool!
+                dark_p = [
+                    int(e)
+                    for e in (
+                        rl.get("recruitable_shadow_twins_pool")
+                        if "recruitable_shadow_twins_pool" in rl
+                        else rl.get("dormant_dark_matter_pool", [])
+                    )
+                ]
+                ranked_twins = rl.get("shadow_twins_ranked_by_domain") or {}
+                twin_stem = [int(e) for e in ranked_twins.get("stem", [])] + dark_p
+                twin_code = [int(e) for e in ranked_twins.get("coding_rtl", [])] + dark_p
+                twin_plan = [int(e) for e in ranked_twins.get("planning_comm", [])] + dark_p
+                twin_voice = [int(e) for e in ranked_twins.get("voice_affect", [])] + dark_p
 
-                # Disjoint dark-matter slices per domain so awakening never causes cross-domain collision
-                dark_a = dark_p[0::3] + dark_p[1::3] + dark_p[2::3]
-                dark_b = dark_p[1::3] + dark_p[2::3] + dark_p[0::3]
-                dark_c = dark_p[2::3] + dark_p[0::3] + dark_p[1::3]
+                # Disjoint dark-matter slices per domain when domain-ranked shadow twins are absent
+                dark_a = twin_stem if ranked_twins.get("stem") else (dark_p[0::3] + dark_p[1::3] + dark_p[2::3])
+                dark_b = twin_code if ranked_twins.get("coding_rtl") else (dark_p[1::3] + dark_p[2::3] + dark_p[0::3])
+                dark_c = twin_plan if ranked_twins.get("planning_comm") else (dark_p[2::3] + dark_p[0::3] + dark_p[1::3])
+                dark_v = twin_voice if ranked_twins.get("voice_affect") else dark_c
+
+                eng_core_lock = set(stem_p) | set(code_p) | set(rtl_p) | verilog_anchors
 
                 if directed_rsi_profile == "voice_affect":
-                    protect = univ_freeze
-                    pools = [(aff_p, 12), (plan_p, 12), (dark_c, max(8, k_active - 24))]
+                    protect = q33_global_lock | verilog_anchors
+                    pools = [(aff_p, 12), (plan_p, 12), (dark_v, max(8, k_active - 24))]
                 elif directed_rsi_profile == "anti_sycophancy":
-                    # Surgically retrain pure RLHF servility reflexes + boundary stance while shielding warm empathy/wit!
-                    protect = univ_freeze | conf_wit_prot
-                    pools = [(servility_p, 12), (aff_p, 10), (plan_p, 10), (dark_c, max(0, k_active - 32))]
+                    # Surgically retrain pure RLHF servility reflexes + boundary stance while shielding warm empathy/wit & ALL STEM/Code/RTL!
+                    protect = q33_global_lock | conf_wit_prot | eng_core_lock
+                    pools = [(servility_p, 12), (aff_p, 10), (plan_p, 10), (dark_v, max(0, k_active - 32))]
                 elif directed_rsi_profile == "stem_deep":
-                    protect = univ_freeze | aff_prot
+                    protect = q33_global_lock | aff_prot | verilog_anchors
                     pools = [(stem_p, min(20, k_active // 2)), (dark_a, k_active)]
                 elif directed_rsi_profile == "coding_rtl":
-                    protect = univ_freeze | aff_prot
+                    protect = q33_global_lock | aff_prot
                     q_rtl = max(8, k_active // 3)
                     q_code = max(8, k_active // 3)
                     pools = [(rtl_p, q_rtl), (code_p, q_code), (dark_b, k_active)]
                 elif directed_rsi_profile == "planning_comm":
-                    protect = univ_freeze | aff_prot
+                    protect = q33_global_lock | aff_prot | verilog_anchors
                     pools = [(plan_p, min(20, k_active // 2)), (dark_c, k_active)]
                 elif directed_rsi_profile == "dark_matter_only":
-                    protect = univ_freeze | aff_prot
+                    protect = q33_global_lock | aff_prot | verilog_anchors
                     pools = [(dark_p, k_active)]
                 else:
-                    # Default `omni_balanced`: exact Q29 table recommendation rotated cleanly by `r_idx`
-                    protect = univ_freeze | aff_prot
+                    # Default `omni_balanced`: exact Q29 + Q33 triaged recommendation rotated cleanly by `r_idx`
+                    protect = q33_global_lock | aff_prot
                     dark_rot = dark_p[r_idx * 8 :] + dark_p[: r_idx * 8] if dark_p else []
                     pools = [(stem_p, 18), (code_p, 12), (rtl_p, 12), (plan_p, 8), (dark_rot, k_active)]
 
@@ -489,20 +519,29 @@ class LoadedQwen4SurgicalBundle:
             fired_snap = tuple(bank.pass_fired_experts)
             bank._last_routed_indices = None
 
+            def _run_layer_body(h_arg: torch.Tensor) -> torch.Tensor:
+                # Q33.1 vLLM-Aligned Zero-KV-Mutation SB8: micro-loop re-entry runs ONLY stateless MoE (0 GDN/QSA drift!)
+                if ctrl is not None and ctrl.cfg.vllm_aligned_mode and pass_idx >= 2:
+                    h_in_m, hyper_in, inj_w = lyr.mlp_hyper_connection(h_arg)
+                    mlp_o = lyr.mlp(h_in_m)
+                    inj = mlp_o.unsqueeze(-2) * inj_w.unsqueeze(-1)
+                    return hyper_in + inj.flatten(-2)
+                return _run_decoder_layer_with_segment_isolation(
+                    lyr,
+                    h_arg,
+                    position_embeddings=pos_emb,
+                    attention_mask=cmask,
+                    ple_input_ids=ids,
+                    batch_spans=batch_spans,
+                )
+
             def _inner_with_thal(h_arg: torch.Tensor, z_arg: torch.Tensor) -> torch.Tensor:
                 bank.active_pass_router_adapter = adapter
                 bank.active_thalamic_state = z_arg
                 bank.active_thalamic_bus = thal_bus
                 bank.active_fired_snapshot = fired_snap
                 try:
-                    return _run_decoder_layer_with_segment_isolation(
-                        lyr,
-                        h_arg,
-                        position_embeddings=pos_emb,
-                        attention_mask=cmask,
-                        ple_input_ids=ids,
-                        batch_spans=batch_spans,
-                    )
+                    return _run_layer_body(h_arg)
                 finally:
                     bank.active_pass_router_adapter = None
                     bank.active_thalamic_state = None
@@ -515,14 +554,7 @@ class LoadedQwen4SurgicalBundle:
                 bank.active_thalamic_bus = None
                 bank.active_fired_snapshot = fired_snap
                 try:
-                    return _run_decoder_layer_with_segment_isolation(
-                        lyr,
-                        h_arg,
-                        position_embeddings=pos_emb,
-                        attention_mask=cmask,
-                        ple_input_ids=ids,
-                        batch_spans=batch_spans,
-                    )
+                    return _run_layer_body(h_arg)
                 finally:
                     bank.active_pass_router_adapter = None
                     bank.active_fired_snapshot = None
@@ -1081,7 +1113,7 @@ def load_surgical_qwen4_nvfp4(
         leaf_name = parts[-1]
         orig_lin = getattr(parent, leaf_name)
         layer_idx = int(parts[1]) if len(parts) >= 2 and parts[0] == "layers" and parts[1].isdigit() else -1
-        is_trainable = layer_idx >= fcfg.freeze_layers_below
+        is_trainable = fcfg.freeze_layers_below <= layer_idx < fcfg.freeze_layers_above
         wrapped = Qwen4MXFP8Linear(
             orig_lin.weight.detach(),
             bias=orig_lin.bias.detach() if getattr(orig_lin, "bias", None) is not None else None,
@@ -1097,15 +1129,15 @@ def load_surgical_qwen4_nvfp4(
             p.requires_grad_(not fcfg.freeze_embed_tokens)
         elif name.startswith("layers."):
             li = int(name.split(".")[1])
-            if li < fcfg.freeze_layers_below:
+            if li < fcfg.freeze_layers_below or li >= fcfg.freeze_layers_above:
                 p.requires_grad_(False)
             elif ".ple." in name and fcfg.freeze_engram_ple:
                 p.requires_grad_(False)
             else:
                 p.requires_grad_(True)
         else:
-            # Final hyper_connection_mixer is trainable
-            p.requires_grad_(True)
+            # Final hyper_connection_mixer is frozen when L39 readout is locked (`freeze_layers_above <= 39`)
+            p.requires_grad_(fcfg.freeze_layers_above > 39)
 
     # Install `Qwen4SurgicalMoEBank` across all 40 layers with on-demand or RTX 5070 Ti pinned NVFP4 banks
     def _load_one_packed_expert(layer_idx: int, eid: int) -> PackedNVFP4Expert:

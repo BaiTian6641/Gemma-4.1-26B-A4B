@@ -1133,3 +1133,105 @@ def test_gate15_q32_bicortical_v2_acc_verifier_vllm_runtime_and_gguf(tmp_path: P
     )
     assert gguf_out.is_file() and gguf_out.read_bytes()[:4] == b"GGUF" and "tensors=" in res.stdout
 
+
+def test_gate16_q33_four_layer_protection_vllm_aligned_and_depth_scoped_routing() -> None:
+    """Gate 16 (`Q33.1`): Verify zero leaks across 502 long-tail + 41 Operational-Syntax + 6 Verilog anchors + L39 freeze,
+    vLLM-aligned single-pass + MoE-only SB8 backward, and L00..L24 depth-scoped Tonic LC-NE routing!"""
+    import json
+    from types import SimpleNamespace
+    from gemma41.qwen4_engine.qwen4_loader import LoadedQwen4SurgicalBundle, Qwen4SurgicalFreezeConfig
+    from gemma41.qwen4_engine.vllm_bicortical_plugin import Qwen4BiCorticalEngineRuntime, Qwen4BiCorticalRuntimeConfig
+
+    repo_root = Path(__file__).resolve().parents[1]
+    tbl_path = repo_root / "configs" / "qwen4_35b_directed_rsi_expert_table_v2_triaged.json"
+    assert tbl_path.is_file()
+    tbl = json.loads(tbl_path.read_text(encoding="utf-8"))
+    per_layer = tbl["per_layer"]
+    assert tbl["q33_hard_protection_summary"]["operational_syntax_protected"] == 41
+    assert tbl["q33_hard_protection_summary"]["protected_long_tail_engrams"] == 502
+
+    class _StubBank:
+        def __init__(self) -> None:
+            self.num_experts = 256
+            self.trainable_specialist_ids: set[int] = set()
+        def freeze_all_experts(self) -> None:
+            self.trainable_specialist_ids = set()
+        def configure_trainable_specialists(self, eids: list[int], optimizer: object = None) -> None:
+            self.trainable_specialist_ids = set(eids)
+
+    stub = SimpleNamespace(
+        moe_banks=[_StubBank() for _ in range(40)],
+        freeze_cfg=Qwen4SurgicalFreezeConfig(freeze_layers_below=12, freeze_layers_above=39, active_specialists_per_layer=48),
+        expert_optimizer=None,
+    )
+    for prof in ("omni_balanced", "stem_deep", "coding_rtl", "planning_comm", "voice_affect", "anti_sycophancy", "dark_matter_only"):
+        sel = LoadedQwen4SurgicalBundle.configure_domain_specialists(
+            stub, routing_table_path=tbl_path, directed_rsi_profile=prof, active_specialists_override=48
+        )
+        assert sel[39] == [], f"L39 MUST be 100% frozen under freeze_layers_above=39 ({prof})!"
+        for li in range(40):
+            rl = per_layer[f"L{li}"]
+            picked = set(sel[li])
+            assert not (picked & set(rl["universal_backbone_hubs_freeze"])), f"Univ hub leak {prof} L{li}"
+            assert not (picked & set(rl.get("protected_long_tail_engrams", []))), f"Long-tail engram leak {prof} L{li}"
+            assert not (picked & set(rl.get("operational_syntax_protected", []))), f"Operational-Syntax leak {prof} L{li}"
+            if prof in ("planning_comm", "stem_deep", "voice_affect", "anti_sycophancy", "dark_matter_only"):
+                assert not (picked & set(rl.get("causal_verilog_rtl_anchors", []))), f"Verilog anchor leak {prof} L{li}"
+            if prof == "anti_sycophancy":
+                assert not (picked & set(rl.get("confident_empathy_wit_protected", []))), f"Confident twin leak L{li}"
+                assert not (picked & set(rl.get("silicon_rtl_eda_top16", []))), f"RTL leak in anti_sycophancy L{li}"
+                assert not (picked & set(rl.get("coding_swe_top16", []))), f"Coding leak in anti_sycophancy L{li}"
+
+    # Verify vllm_aligned_mode runs ONLY Pass-1 + Pass-3 SB8 (0 Pass-2 calls!) and backpropagates cleanly
+    d_h = 16
+    cfg_va = Qwen4Loop64Config(
+        num_physical_layers=40, loop_start=12, loop_end=35, hidden_size=d_h, hc_count=4, num_experts=16,
+        router_adapter_rank=4, spec_rank=8, vertical_attn_rank=16, vertical_num_heads=4,
+        vertical_v2_compartment_split=True, vertical_use_ohc_so4=True, vertical_bpc_aux_weight=0.05,
+        always_on_bottom_up_vertical=True, vllm_aligned_mode=True, bac_rank=8, thalamic_dim=8,
+    )
+    ctrl_va = Qwen4MiddleLoop64Controller(cfg_va)
+    layers = nn.ModuleList([nn.Identity() for _ in range(40)])
+    pass_counts: dict[int, int] = {}
+    def _layer_fn(li: int, _lyr: nn.Module, h_in: torch.Tensor, pass_idx: int) -> torch.Tensor:
+        pass_counts[pass_idx] = pass_counts.get(pass_idx, 0) + 1
+        return h_in + 0.01 * torch.tanh(h_in)
+
+    x_in = torch.randn(1, 6, d_h * 4, requires_grad=True)
+    y_out, tel = ctrl_va.forward_layers(layers, x_in, _layer_fn, mp_micro_iters=2)
+    assert pass_counts.get(1, 0) == 40 and pass_counts.get(2, 0) == 0 and pass_counts.get(3, 0) == 8
+    loss = y_out.pow(2).mean()
+    if (tel.get("aux_losses") or {}).get("bpc_pred_loss") is not None:
+        loss = loss + tel["aux_losses"]["bpc_pred_loss"]
+    loss.backward()
+    assert ctrl_va.cortical_vertical_mhc.hub_alpha_gates.grad is not None
+    assert torch.isfinite(ctrl_va.cortical_vertical_mhc.hub_alpha_gates.grad).all()
+
+    # Verify Depth-Scoped Tonic LC-NE modulates L24 and leaves L25..L39 bit-exact untouched
+    class _GateWrap(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(d_h, 16, bias=False)
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.gate(x)
+    class _LyrWrap(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = _GateWrap()
+    lyrs_g = nn.ModuleList([_LyrWrap() for _ in range(40)])
+    rt_ds = Qwen4BiCorticalEngineRuntime(
+        None, Qwen4BiCorticalRuntimeConfig(mode="lcne_only", tonic_lcne_tau=1.10, tonic_lcne_max_layer=24), start_layer=0, end_layer=40
+    )
+    x_g = torch.randn(4, d_h)
+    ref24 = lyrs_g[24].mlp.gate(x_g).detach().clone()
+    ref25 = lyrs_g[25].mlp.gate(x_g).detach().clone()
+    ref39 = lyrs_g[39].mlp.gate(x_g).detach().clone()
+    rt_ds.attach_gate_hooks(lyrs_g)
+    out24 = lyrs_g[24].mlp.gate(x_g)
+    out25 = lyrs_g[25].mlp.gate(x_g)
+    out39 = lyrs_g[39].mlp.gate(x_g)
+    assert torch.allclose(out24, ref24 / 1.10, atol=1e-5), "L24 MUST receive Tonic LC-NE broadening!"
+    assert torch.equal(out25, ref25), "L25 Basal CPU MUST remain bit-exact tau=1.00!"
+    assert torch.equal(out39, ref39), "L39 Syntax Readout MUST remain bit-exact tau=1.00!"
+
+

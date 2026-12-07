@@ -75,6 +75,7 @@ class Qwen4Loop64Config:
     vertical_bpc_aux_weight: float = 0.0
     always_on_bottom_up_vertical: bool = False
     enable_latent_verifier: bool = False
+    vllm_aligned_mode: bool = False  # Q33.1: 100% bit-exact train-to-vLLM graph (single Pass-1 + L23/L35/L39 vertical + MoE-only SB8!)
     enable_bac_gating: bool = True
     bac_rank: int = 64
     enable_thalamic_bus: bool = True
@@ -1135,7 +1136,12 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             h_prev_it = h
             h_in = bridge.prepare_reentry(anchor, h, bac_trunk=self.bac_trunk)
             if self.cortical_vertical_mhc is not None and h_top_prior is not None:
-                h_in = self.cortical_vertical_mhc.forward_top_down(h_in, h_top_prior, hub_idx=td_hub_idx)
+                h_in = self.cortical_vertical_mhc.forward_top_down(
+                    h_in,
+                    h_top_prior,
+                    hub_idx=td_hub_idx,
+                    record_bpc_loss=bool(self.cfg.vertical_bpc_aux_weight > 0.0 and self.training),
+                )
             if it_idx < self.mp_iter_phase_emb.shape[0]:
                 h_in = h_in + self.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_in.dtype)
 
@@ -1254,8 +1260,102 @@ class Qwen4MiddleLoop64Controller(nn.Module):
             # Initialize compact 64-dim Thalamic Context Bus & FP8 E4M3 Landmark Bank
             if self.thalamic_bus is not None:
                 self.current_thalamic_state = self.thalamic_bus.init_state(h_entry)
-            if self.cortical_vertical_mhc is not None:
+            if self.cortical_vertical_mhc is not None and not cfg.vllm_aligned_mode:
                 landmark_slots[11] = _quantize_landmark_fp8(h_entry)
+
+            # Q33.1 vLLM-Aligned Fast Path: 100% identical to live `vllm_bicortical_plugin.py`
+            # (Single clean L00..L35 Pass-1 + Pulse-Aligned landmarks {5,14,19,24,27,31,34} + L23/L35/L39 Bottom-Up
+            #  BiCorticalVerticalMHC v2 + Zero-KV-Mutation MoE-only SB8 [L32..L35] + L36..L39 Coda — ZERO GDN/QSA double-run!)
+            if cfg.vllm_aligned_mode:
+                h_mp_entry_p1: torch.Tensor | None = None
+                h_l14_ref: torch.Tensor = h_entry
+                for li in range(cfg.loop_start, cfg.loop_end + 1):
+                    if cfg.math_physics_subloop is not None and li == cfg.math_physics_subloop[0]:
+                        h_mp_entry_p1 = h
+                    h = layer_call_fn(li, layers[li], h, 1)
+                    if li == 23 and self.cortical_vertical_mhc is not None and landmark_slots:
+                        h = self.cortical_vertical_mhc.forward_bottom_up(
+                            h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=0
+                        )
+                    if li in (14, 19, 24, 27, 31, 34):
+                        if self.cortical_vertical_mhc is not None:
+                            landmark_slots[li] = _quantize_landmark_fp8(h)
+                        if li == 14:
+                            h_l14_ref = h
+                        if li == 19 and self.thalamic_bus is not None:
+                            self.current_thalamic_state = self.thalamic_bus.init_state(h)
+                        elif self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                            self.current_thalamic_state = self.thalamic_bus.update_state(h, self.current_thalamic_state)
+                    if li == 23:
+                        telemetry["taps"]["L23_p1"] = h.detach()
+
+                if self.cortical_vertical_mhc is not None and landmark_slots:
+                    h = self.cortical_vertical_mhc.forward_bottom_up(
+                        h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=1
+                    )
+                h_pass1 = h
+                telemetry["taps"]["L11"] = h_l14_ref.detach()
+                telemetry["taps"]["L35_p1"] = h_pass1.detach()
+                if self.cortical_vertical_mhc is not None:
+                    landmark_slots[35] = _quantize_landmark_fp8(h_pass1)
+                if self.thalamic_bus is not None and self.current_thalamic_state is not None:
+                    self.current_thalamic_state = self.thalamic_bus.update_state(h_pass1, self.current_thalamic_state)
+
+                if enable_mp_subloop and cfg.math_physics_subloop is not None and self.bridge_mp is not None:
+                    mp_s, mp_e = cfg.math_physics_subloop
+                    if force_mp_mask is not None:
+                        mp_mask = force_mp_mask
+                    else:
+                        with torch.no_grad():
+                            _, _, s_mp_v = self.speculator(h_l14_ref.detach(), h_pass1.detach())
+                        mp_mask = s_mp_v >= cfg.mp_trigger_threshold
+                    telemetry["mp_trigger_ratio"] = float(mp_mask.float().mean().item())
+                    run_mp = bool(mp_mask.any()) if force_mp_mask is not None else (self.training or bool(mp_mask.any()))
+                    if run_mp:
+                        mp_anchor = h_mp_entry_p1 if h_mp_entry_p1 is not None else h_entry
+                        eff_mask = torch.ones_like(mp_mask) if (self.training and force_mp_mask is None) else mp_mask
+                        h, iters_ran, oloss_v, mp_rel_deltas, sub_v = self._run_adaptive_micro_loop(
+                            h=h,
+                            anchor=mp_anchor,
+                            bridge=self.bridge_mp,
+                            layers=layers,
+                            layer_call_fn=layer_call_fn,
+                            start_l=mp_s,
+                            end_l=mp_e,
+                            pass_idx=3,
+                            n_iters=n_mp_iters,
+                            token_mask=eff_mask,
+                            h_top_prior=h_pass1,
+                            td_hub_idx=8,
+                            include_ce_subsamples=True,
+                        )
+                        telemetry["mp_micro_iters_run"] = iters_ran
+                        telemetry["mp_rel_deltas"] = mp_rel_deltas
+                        telemetry["taps"]["L35_mp_anchor_delta"] = (h - mp_anchor).detach()
+                        if oloss_v is not None:
+                            ouro_losses.append(oloss_v)
+                        if sub_v is not None:
+                            telemetry["ouro_subsamples"].append(sub_v)
+                telemetry["taps"]["L35_p2_delta"] = (h - h_pass1).detach()
+
+                for li in range(cfg.loop_end + 1, cfg.num_physical_layers):
+                    h = layer_call_fn(li, layers[li], h, 1)
+                if self.cortical_vertical_mhc is not None and landmark_slots:
+                    h = self.cortical_vertical_mhc.forward_bottom_up(
+                        h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=2
+                    )
+                telemetry["taps"]["L39"] = h.detach()
+                telemetry["effective_main_layers"] = cfg.num_physical_layers
+                telemetry["acc_conflict_mean"] = float(
+                    compute_acc_apical_basal_conflict(h.detach(), hc_count=cfg.hc_count, eps=cfg.eps).mean().item()
+                )
+                if self.cortical_vertical_mhc is not None:
+                    bpc_loss = self.cortical_vertical_mhc.pop_bpc_aux_loss()
+                    if bpc_loss is not None and cfg.vertical_bpc_aux_weight > 0.0:
+                        telemetry["aux_losses"]["bpc_pred_loss"] = float(cfg.vertical_bpc_aux_weight) * bpc_loss
+                if ouro_losses:
+                    telemetry["aux_losses"]["ouro_halt_loss"] = sum(ouro_losses) / len(ouro_losses)
+                return h, telemetry
 
             # 2. Core Pass-1 L12..L35 (24L) + Peak-1 SB3 (1..4 iters) + Peak-2 SB5-6 (Plan) + Bottom-Up MHAR at L23 & L35
             h_mp_entry_p1: torch.Tensor | None = None

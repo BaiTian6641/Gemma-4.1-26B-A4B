@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "purpose": "Machine-readable 10,240-expert Directed-RSI routing & protection table for Qwen4-35B-A3B",
   "domains_probed": [
     "math_pure",
@@ -361,7 +361,9 @@
           169,
           37
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L1": {
       "layer": 1,
@@ -735,7 +737,9 @@
           80,
           137
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L2": {
       "layer": 2,
@@ -1107,7 +1111,9 @@
           182,
           138
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L3": {
       "layer": 3,
@@ -1484,7 +1490,9 @@
           14,
           148
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L4": {
       "layer": 4,
@@ -1841,7 +1849,9 @@
           111,
           69
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L5": {
       "layer": 5,
@@ -2200,7 +2210,9 @@
           97,
           30
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L6": {
       "layer": 6,
@@ -2575,7 +2587,9 @@
           16,
           201
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L7": {
       "layer": 7,
@@ -2948,7 +2962,9 @@
           251,
           172
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L8": {
       "layer": 8,
@@ -3346,7 +3362,9 @@
           37,
           178
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L9": {
       "layer": 9,
@@ -3751,7 +3769,9 @@
           18,
           44
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L10": {
       "layer": 10,
@@ -4155,7 +4175,9 @@
           182,
           161
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L11": {
       "layer": 11,
@@ -4566,7 +4588,9 @@
           44,
           113
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L12": {
       "layer": 12,
@@ -4952,7 +4976,9 @@
           220,
           228
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L13": {
       "layer": 13,
@@ -5347,7 +5373,9 @@
           124,
           95
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L14": {
       "layer": 14,
@@ -5684,7 +5712,9 @@
           182,
           80
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L15": {
       "layer": 15,
@@ -6069,7 +6099,9 @@
           94,
           245
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L16": {
       "layer": 16,
@@ -6456,7 +6488,11 @@
           32,
           164
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": [
+        212
+      ]
     },
     "L17": {
       "layer": 17,
@@ -6851,7 +6887,9 @@
           207,
           210
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L18": {
       "layer": 18,
@@ -7206,7 +7244,9 @@
           75,
           248
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L19": {
       "layer": 19,
@@ -7585,7 +7625,9 @@
           9,
           174
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L20": {
       "layer": 20,
@@ -7968,7 +8010,9 @@
           190,
           169
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L21": {
       "layer": 21,
@@ -8341,7 +8385,9 @@
           91,
           12
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L22": {
       "layer": 22,
@@ -8739,7 +8785,9 @@
           228,
           236
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L23": {
       "layer": 23,
@@ -9126,7 +9174,9 @@
           43,
           93
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L24": {
       "layer": 24,
@@ -9365,7 +9415,6 @@
       "recruitable_shadow_twins_pool": [
         7,
         25,
-        46,
         57,
         58,
         62,
@@ -9513,7 +9562,14 @@
           163,
           236
         ]
-      }
+      },
+      "operational_syntax_protected": [
+        46,
+        79
+      ],
+      "causal_verilog_rtl_anchors": [
+        50
+      ]
     },
     "L25": {
       "layer": 25,
@@ -9874,7 +9930,9 @@
           10,
           26
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L26": {
       "layer": 26,
@@ -10214,7 +10272,9 @@
           31,
           217
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L27": {
       "layer": 27,
@@ -10557,7 +10617,9 @@
           100,
           86
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L28": {
       "layer": 28,
@@ -10886,7 +10948,11 @@
           0,
           212
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": [
+        64
+      ]
     },
     "L29": {
       "layer": 29,
@@ -11233,7 +11299,11 @@
           209,
           228
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": [
+        77
+      ]
     },
     "L30": {
       "layer": 30,
@@ -11571,7 +11641,9 @@
           43,
           39
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L31": {
       "layer": 31,
@@ -11921,7 +11993,9 @@
           14,
           136
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L32": {
       "layer": 32,
@@ -12269,7 +12343,9 @@
           233,
           240
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L33": {
       "layer": 33,
@@ -12615,7 +12691,11 @@
           172,
           145
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": [
+        89
+      ]
     },
     "L34": {
       "layer": 34,
@@ -12969,7 +13049,11 @@
           197,
           215
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": [
+        237
+      ]
     },
     "L35": {
       "layer": 35,
@@ -13275,7 +13359,9 @@
           63,
           181
         ]
-      }
+      },
+      "operational_syntax_protected": [],
+      "causal_verilog_rtl_anchors": []
     },
     "L36": {
       "layer": 36,
@@ -13646,7 +13732,11 @@
           44,
           2
         ]
-      }
+      },
+      "operational_syntax_protected": [
+        240
+      ],
+      "causal_verilog_rtl_anchors": []
     },
     "L37": {
       "layer": 37,
@@ -14012,7 +14102,20 @@
           151,
           52
         ]
-      }
+      },
+      "operational_syntax_protected": [
+        31,
+        50,
+        69,
+        129,
+        136,
+        163,
+        165,
+        179,
+        231,
+        241
+      ],
+      "causal_verilog_rtl_anchors": []
     },
     "L38": {
       "layer": 38,
@@ -14360,7 +14463,23 @@
           122,
           70
         ]
-      }
+      },
+      "operational_syntax_protected": [
+        18,
+        37,
+        48,
+        52,
+        66,
+        94,
+        127,
+        135,
+        138,
+        199,
+        209,
+        215,
+        253
+      ],
+      "causal_verilog_rtl_anchors": []
     },
     "L39": {
       "layer": 39,
@@ -14651,7 +14770,25 @@
           206,
           104
         ]
-      }
+      },
+      "operational_syntax_protected": [
+        2,
+        16,
+        53,
+        81,
+        103,
+        108,
+        113,
+        116,
+        119,
+        130,
+        151,
+        157,
+        172,
+        230,
+        237
+      ],
+      "causal_verilog_rtl_anchors": []
     }
   },
   "hf_repo": "TassP0lar/Qwen4-35B-A3B-Omni-RSI-NVFP4",
@@ -14888,5 +15025,13 @@
     "recruitable_shadow_twins": 778,
     "long_tail_fire_thresh": 0.012,
     "probed_at": "2026-12-06T20:58:25"
+  },
+  "q33_hard_protection_summary": {
+    "protected_long_tail_engrams": 502,
+    "recruitable_shadow_twins": 777,
+    "operational_syntax_protected": 41,
+    "causal_verilog_rtl_anchors": 6,
+    "l01_engram_ple_frozen": true,
+    "l39_full_layer_freeze_recommended": true
   }
 }

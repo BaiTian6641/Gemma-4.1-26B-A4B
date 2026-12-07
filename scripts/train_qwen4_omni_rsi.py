@@ -284,6 +284,8 @@ def main() -> None:
     ap.add_argument("--enable-plan-peak", action="store_true", help="Enable Q28 Peak-2 SB5-6 [20..27] Language/Planning/Architecture peak")
     ap.add_argument("--pack-sequences", action="store_true", help="Q31: Enable block-diagonal `doc_ids` sequence packing in Stage-1 (4x-6x data throughput!)")
     ap.add_argument("--freeze-backbone-experts-only", action="store_true", help="Q31: Freeze 100% of shared lm backbone (0.00% drift across isolated expert cartridges!)")
+    ap.add_argument("--freeze-layers-above", type=int, default=40, help="Q33: Freeze all layers >= N (e.g. 39 locks L39 syntax/long-tail readout 100% Base!)")
+    ap.add_argument("--vllm-aligned-bicortical", action="store_true", help="Q33.1: Train BiCorticalVerticalMHC v2 + oHC SO(4) + Zero-KV-Mutation MoE-only SB8 100% aligned to vLLM!")
     ap.add_argument("--unfreeze-basal-layers", type=str, default="", help="Q31: Comma-separated layers (e.g. 24,25,26,27,28,29,30,31) whose o_proj/shared_expert remain trainable when backbone frozen")
     ap.add_argument("--anneal-dark-matter-bias", type=float, default=0.0, help="Q31: Initial cosine-annealed logit boost (e.g. 0.5) on dormant dark-matter experts during first 40% of Stage-1")
     ap.add_argument("--think-close-boost", type=float, default=2.0, help="Q31: Extra CE weight on `</think>` closure token during Stage-2 (prevents unclosed <think>!)")
@@ -303,11 +305,13 @@ def main() -> None:
         torch.set_num_threads(min(8, max(2, torch.get_num_threads())))
     except Exception:
         pass
+    from gemma41.qwen4_engine.qwen4_loader import Qwen4SurgicalFreezeConfig
     sec_dev = args.secondary_device if (torch.cuda.device_count() > 1 and args.secondary_device) else None
     bundle = load_surgical_qwen4_nvfp4(
         args.model_dir,
         device=args.device,
         secondary_device=sec_dev,
+        freeze_cfg=Qwen4SurgicalFreezeConfig(freeze_layers_above=int(args.freeze_layers_above)),
         preload_core_experts_to_secondary=args.preload_core_to_cuda1,
     )
     bundle.configure_domain_specialists(
@@ -317,8 +321,22 @@ def main() -> None:
         subspace_round=args.subspace_round,
         active_specialists_override=args.active_specialists_per_layer,
     )
+    loop_cfg = (
+        Qwen4Loop64Config(
+            math_physics_subloop=(32, 35),
+            mp_formulation_subloop=(12, 15),
+            vertical_v2_compartment_split=True,
+            vertical_use_ohc_so4=True,
+            vertical_bpc_aux_weight=0.05,
+            always_on_bottom_up_vertical=True,
+            enable_latent_verifier=False,
+            vllm_aligned_mode=True,
+        )
+        if args.vllm_aligned_bicortical
+        else Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15))
+    )
     ctrl = bundle.attach_loop64_controller(
-        Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15)),
+        loop_cfg,
         enable=True,
     )
     if args.resume_ckpt is not None and args.resume_ckpt.exists():
@@ -344,18 +362,6 @@ def main() -> None:
         cur_tr = len(bundle.moe_banks[20].trainable_specialist_ids) if len(bundle.moe_banks) > 20 else 0
         print(f"[Train] Resumed surgical checkpoint from {args.resume_ckpt} (step={meta.get('step', 0)}, subspace_round={args.subspace_round}, cumulative_specialists={total_cum}/256, active_trainable={cur_tr}/256)", flush=True)
 
-    if args.stage == "export_vllm":
-        res = bundle.export_modelopt_mixed_vllm_checkpoint(args.export_dir)
-        atomic_write_json(args.report_out, {"stage": "export_vllm", **res})
-        print(f"[Export] vLLM modelopt_mixed export complete: {res}", flush=True)
-        return
-
-    tok = bundle.tokenizer
-    bundle.lm.train()
-    ctrl.train()
-    for b in bundle.moe_banks:
-        b.train()
-
     if args.freeze_backbone_experts_only:
         unfreeze_set = {int(x.strip()) for x in str(args.unfreeze_basal_layers or "").split(",") if x.strip().isdigit()}
         kept_bb = 0
@@ -374,21 +380,38 @@ def main() -> None:
                 p.requires_grad_(False)
                 frozen_bb += 1
         print(f"[Train-Q31] Backbone-Frozen Cartridge Mode: frozen={frozen_bb}, selective_unfrozen={kept_bb} (layers={sorted(unfreeze_set)})", flush=True)
+        if args.stage == "stage2_voice_v3":
+            for p in ctrl.parameters():
+                p.requires_grad_(False)
+            print("[Train-Q33] Froze BiCortical/SB8 controller during fast-path Stage-2 ORPO!", flush=True)
 
-    opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64, loop_lr_mult=args.loop_lr_mult)
-    base_group_lrs = [float(pg["lr"]) for pg in opt.param_groups]
+    if args.stage == "export_vllm":
+        res = bundle.export_modelopt_mixed_vllm_checkpoint(args.export_dir)
+        atomic_write_json(args.report_out, {"stage": "export_vllm", **res})
+        print(f"[Export] vLLM modelopt_mixed export complete: {res}", flush=True)
+        return
+
+    tok = bundle.tokenizer
+    bundle.lm.train()
+    ctrl.train()
+    for b in bundle.moe_banks:
+        b.train()
+
     trainable_params = [p for p in list(bundle.lm.parameters()) + list(ctrl.parameters()) if p.requires_grad]
+    opt = bundle.build_apollo_optimizer(lr=args.lr, apollo_rank=64, loop_lr_mult=args.loop_lr_mult) if trainable_params else None
+    base_group_lrs = [float(pg["lr"]) for pg in opt.param_groups] if opt is not None else []
 
     dark_ids_by_layer: dict[int, list[int]] = {}
     if args.anneal_dark_matter_bias > 0.0 and args.routing_table_json is not None and args.routing_table_json.exists():
         rt_pl = json.loads(args.routing_table_json.read_text(encoding="utf-8")).get("per_layer", {})
-        for li in range(12, len(bundle.moe_banks)):
+        for li in range(12, min(int(args.freeze_layers_above), len(bundle.moe_banks))):
             rl = rt_pl.get(f"L{li}", {})
             tr_set = bundle.moe_banks[li].trainable_specialist_ids
-            d_ids = [int(e) for e in rl.get("dormant_dark_matter_pool", []) if int(e) in tr_set]
+            pool_src = rl.get("recruitable_shadow_twins_pool") if "recruitable_shadow_twins_pool" in rl else rl.get("dormant_dark_matter_pool", [])
+            d_ids = [int(e) for e in pool_src if int(e) in tr_set]
             if d_ids:
                 dark_ids_by_layer[li] = d_ids
-        print(f"[Train-Q31] Armed annealed dark-matter awakening (+{args.anneal_dark_matter_bias:.2f} -> 0.0 over 40% steps) across {len(dark_ids_by_layer)} layers", flush=True)
+        print(f"[Train-Q33] Armed annealed shadow-twin awakening (+{args.anneal_dark_matter_bias:.2f} -> 0.0 over 40% steps) across {len(dark_ids_by_layer)} layers", flush=True)
 
     if args.stage == "stage1":
         # Calibrate L31(QSA) Orthogonal Voice-Subspace Protector BEFORE Stage-1 updates (skip if L31 is frozen)!
@@ -424,9 +447,10 @@ def main() -> None:
             st0 = time.perf_counter()
             cur_lr = _cosine_lr(args.lr, step, args.steps, args.warmup_steps)
             cur_exp_lr = _cosine_lr(args.expert_lr, step, args.steps, args.warmup_steps)
-            for pg, base_glr in zip(opt.param_groups, base_group_lrs):
-                pg["lr"] = _cosine_lr(base_glr, step, args.steps, args.warmup_steps)
-            opt.zero_grad(set_to_none=True)
+            if opt is not None:
+                for pg, base_glr in zip(opt.param_groups, base_group_lrs):
+                    pg["lr"] = _cosine_lr(base_glr, step, args.steps, args.warmup_steps)
+                opt.zero_grad(set_to_none=True)
             bundle.zero_all_expert_grads()
             step_loss_sum = 0.0
             spec_aux_sum = 0.0
@@ -611,6 +635,8 @@ def main() -> None:
                             aux_loss = aux_loss + 0.02 * tel["aux_losses"]["ouro_halt_loss"].to(device=ce_loss.device, dtype=torch.float32)
                     elif (tel.get("aux_losses") or {}).get("ouro_halt_loss") is not None:
                         aux_loss = aux_loss + 0.02 * tel["aux_losses"]["ouro_halt_loss"].to(device=ce_loss.device, dtype=torch.float32)
+                    if (tel.get("aux_losses") or {}).get("bpc_pred_loss") is not None:
+                        aux_loss = aux_loss + tel["aux_losses"]["bpc_pred_loss"].to(device=ce_loss.device, dtype=torch.float32)
                     spec_aux_sum += float(aux_loss.item())
 
                 ((ce_loss + aux_loss) / args.grad_accum).backward()
@@ -623,7 +649,7 @@ def main() -> None:
             proj_stat = voice_proj.project_domain_gradients_(l31_named) if voice_proj is not None else {"mean_removed_voice_conflict_ratio": 0.0}
             bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
             exp_stat = bundle.step_all_experts(lr=cur_exp_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
-            if trainable_params:
+            if opt is not None and trainable_params:
                 torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
                 opt.step()
             bundle.update_cls_router_biases(eta=0.002, max_abs=1.5)
@@ -707,7 +733,11 @@ def main() -> None:
     step_logs_v3: list[dict[str, Any]] = []
     for step in range(1, args.steps + 1):
         st0 = time.perf_counter()
-        opt.zero_grad(set_to_none=True)
+        cur_exp_lr_s2 = _cosine_lr(args.expert_lr, step, args.steps, args.warmup_steps)
+        if opt is not None:
+            for pg, base_glr in zip(opt.param_groups, base_group_lrs):
+                pg["lr"] = _cosine_lr(base_glr, step, args.steps, args.warmup_steps)
+            opt.zero_grad(set_to_none=True)
         bundle.zero_all_expert_grads()
         loss_sum = 0.0
         orpo_acc_sum = 0.0
@@ -783,8 +813,8 @@ def main() -> None:
             del ch_h, rj_h, total_loss
 
         bb_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in trainable_params if p.grad is not None)
-        exp_stat = bundle.step_all_experts(lr=args.expert_lr, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
-        if trainable_params:
+        exp_stat = bundle.step_all_experts(lr=cur_exp_lr_s2, max_grad_norm=1.0, backbone_grad_sq_norm=bb_sq, grad_scale=1.0)
+        if opt is not None and trainable_params:
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
             opt.step()
         if step % 32 == 0:
