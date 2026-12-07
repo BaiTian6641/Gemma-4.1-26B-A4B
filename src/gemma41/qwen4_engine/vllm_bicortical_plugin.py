@@ -63,6 +63,7 @@ class Qwen4BiCorticalRuntimeConfig:
     lcne_gain: float = 0.0  # Optional phasic entropy-adaptive gain (0.0 = off)
     lcne_entropy_floor: float = 0.88
     wide_basis_top_k: int = 0  # If >0 (e.g. 10 or 12), expands MoE Top-K via Q33 orthogonal wide-basis factoring!
+    skip_l39_hub: bool = True  # Q33.2: Protect L39 Operational-Syntax readout & MTP-3 from shallow L05 prompt-echo loops!
     log_every: int = 500
 
     @classmethod
@@ -88,6 +89,7 @@ class Qwen4BiCorticalRuntimeConfig:
             lcne_gain=max(0.0, min(0.65, float(os.environ.get("QWEN4_LCNE_GAIN", "0.0")))),
             lcne_entropy_floor=max(0.5, min(0.98, float(os.environ.get("QWEN4_LCNE_ENTROPY_FLOOR", "0.88")))),
             wide_basis_top_k=max(0, min(16, int(os.environ.get("QWEN4_WIDE_BASIS_TOP_K", "0")))),
+            skip_l39_hub=os.environ.get("QWEN4_BICORTICAL_SKIP_L39", "1").strip() not in ("0", "false", "False"),
             log_every=max(0, int(os.environ.get("QWEN4_BICORTICAL_LOG_EVERY", "500"))),
         )
 
@@ -704,7 +706,7 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
             block_output = None
             injection = None
-        if landmarks_fp8:
+        if landmarks_fp8 and not rt.rt_cfg.skip_l39_hub:
             hidden_states = rt.apply_bottom_up_vertical(hidden_states, landmarks_fp8, hub_idx=2)
 
         if rt.calls == 1:
