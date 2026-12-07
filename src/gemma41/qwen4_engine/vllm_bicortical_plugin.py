@@ -527,26 +527,9 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         rt._fired_by_layer.clear()
         rt._active_thal_flat = None
         rt.calls += 1
-        _dbg = rt.calls == 1
-        if _dbg:
-            import faulthandler, sys
-            faulthandler.dump_traceback_later(20, file=sys.stderr)
-            print(
-                f"[Qwen4-BiCortical][DBG] enter forward layers=[{self.start_layer}..{self.end_layer}) "
-                f"pos={tuple(positions.shape)} it_keys={list(intermediate_tensors.tensors.keys()) if intermediate_tensors is not None else None}",
-                flush=True,
-            )
-        try:
-            out_res = _patched_forward_body(
-                self, rt, _dbg, input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
-            )
-            if _dbg:
-                faulthandler.cancel_dump_traceback_later()
-            return out_res
-        except Exception:
-            import traceback
-            print(f"[Qwen4-BiCortical][ERROR] Exception in layers=[{self.start_layer}..{self.end_layer}):\n{traceback.format_exc()}", flush=True)
-            raise
+        return _patched_forward_body(
+            self, rt, False, input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
+        )
 
     def _patched_forward_body(
         self: Any,
@@ -585,10 +568,11 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             if intermediate_tensors is None:
                 raise ValueError("pipeline stage requires intermediate tensors")
             hidden_states = intermediate_tensors["hidden_states"]
+            it_dict = intermediate_tensors.tensors
             raw_lms = {}
             for li_k, t_name in _PP_ALL_LANDMARKS:
-                if li_k < self.start_layer and t_name in intermediate_tensors:
-                    raw_lms[li_k] = intermediate_tensors[t_name]
+                if li_k < self.start_layer and t_name in it_dict:
+                    raw_lms[li_k] = it_dict[t_name]
 
         landmarks_fp8: dict[int, tuple[torch.Tensor, torch.Tensor]] = {
             k: _quantize_landmark_fp8(v.unsqueeze(0)) for k, v in raw_lms.items()
@@ -620,8 +604,6 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         mp_start = rt.ctrl.cfg.math_physics_subloop[0] if rt.ctrl.cfg.math_physics_subloop else 32
 
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
-            if _dbg and self.start_layer > 0:
-                print(f"[Qwen4-BiCortical][DBG] PP1 start layer {layer_idx} dev={hidden_states.device}", flush=True)
             last_layer = layer
             if layer_idx == mp_start:
                 if block_output is not None:
