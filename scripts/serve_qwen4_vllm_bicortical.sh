@@ -6,22 +6,22 @@
 set -euo pipefail
 
 MODEL_DIR="${1:-work/export_qwen4_omni_rsi_nvfp4}"
-MODE="${2:-adaptive_tripeak}"
+MODE="${2:-vertical_only}"
 PORT="${3:-8000}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-# Activate live BiCortical Vertical Column + Zero-KV-Mutation SB8 Loop across ALL PP=2 vLLM workers!
+# Activate live Champion Bio-Cortical Stack (BiCorticalVerticalMHC + Q33 Orthogonal Wide-Basis K=10 + Tonic LC-NE tau=1.08 + CUDA Graphs + MTP-3)!
 export VLLM_QWEN4_BICORTICAL_PLUGIN=1
 export QWEN4_BICORTICAL_MODE="$MODE"
 export QWEN4_BICORTICAL_SB8_MAX_ITERS="${QWEN4_BICORTICAL_SB8_MAX_ITERS:-2}"
-export QWEN4_BICORTICAL_ACC_THRESH="${QWEN4_BICORTICAL_ACC_THRESH:-0.42}"
+export QWEN4_BICORTICAL_ACC_THRESH="${QWEN4_BICORTICAL_ACC_THRESH:-0.56}"
 export QWEN4_BICORTICAL_MP_THRESH="${QWEN4_BICORTICAL_MP_THRESH:-0.55}"
-export QWEN4_TONIC_LCNE_TAU="${QWEN4_TONIC_LCNE_TAU:-1.0}"
+export QWEN4_TONIC_LCNE_TAU="${QWEN4_TONIC_LCNE_TAU:-1.08}"
 export QWEN4_LCNE_GAIN="${QWEN4_LCNE_GAIN:-0.0}"
 export QWEN4_LCNE_ENTROPY_FLOOR="${QWEN4_LCNE_ENTROPY_FLOOR:-0.88}"
-export QWEN4_WIDE_BASIS_TOP_K="${QWEN4_WIDE_BASIS_TOP_K:-0}"
+export QWEN4_WIDE_BASIS_TOP_K="${QWEN4_WIDE_BASIS_TOP_K:-10}"
 export PYTHONPATH="${REPO_ROOT}/src/gemma41/qwen4_engine/vllm_plugin_bootstrap:${REPO_ROOT}/src:${PYTHONPATH:-}"
 
 # Asymmetric PP=2 (29L on RTX PRO 4000 24GB + 11L L29..L39 on RTX 5070 Ti 16GB -> ALL SB8 [L32..L35] 100% on RTX 5070 Ti, 0 PCIe!)

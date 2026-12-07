@@ -1468,6 +1468,30 @@
               "total_mb": 16.92,
               "v4_weight_shards_touched": 0,
               "published_at": "2026-12-06T21:05:22-06:00"
+            },
+            "live_vllm_bio_inspired_ab_benchmarks": {
+              "verified_at": "2026-12-06T22:28:00-06:00",
+              "model_restored": "work/export_qwen4_omni_rsi_nvfp4 (restored v4_super_omni + qwen4_bicortical_controller_v4.gguf 26.66 MB / 260 tensors)",
+              "whitebox_nll_ablation_base_nvfp4": {
+                "baseline_k8": 1.56953,
+                "tonic_lcne_tau114_k8_zero_flop": "1.54423 (-0.02530)",
+                "wide_orth_k12_L00_39": "1.48910 (-0.08043, natural_zh -21.6%, phys_STA -9.8%, multihop -6.0%, verilog -5.0%)",
+                "wide_orth_k16_L00_39": "1.47952 (-0.09001)"
+              },
+              "whitebox_nll_ablation_v4_super_omni": {
+                "baseline_k8": 1.45377,
+                "tonic_lcne_tau108_k8_zero_flop": "1.43730 (-0.01647, 5/5 domains improved)",
+                "wide_orth_k10_L00_39": "1.42102 (-0.03275, -0.14851 cumulative vs Base)",
+                "bicortical_tripeak_2iter_k8": "1.45005 (-0.00372)",
+                "bicortical_tripeak_plus_k10": "1.43585 (-0.01792)"
+              },
+              "live_vllm_035_dual_blackwell_5arm_66tasks": {
+                "armA_off_k8_tau100": {"tok_per_s": 103.4, "total": "59/66 (89.4%)", "hfe": "29/32 (think=31.4c)", "pcb": "5/6", "esp32": "10/10", "antisyc": "11/12 (0 cliches)", "social_hfe": "4/6 (0.90)"},
+                "armB2_pure_k10_tau100": {"tok_per_s": 91.5, "total": "57/66 (86.4%)", "hfe": "30/32 (think=27.2c)", "pcb": "3/6", "esp32": "9/10", "antisyc": "11/12 (1 cliche)", "social_hfe": "4/6 (0.90)"},
+                "armB_k10_tonic_tau108": {"tok_per_s": 88.4, "total": "59/66 (89.4%)", "hfe": "31/32 (96.88%, fam4=7/8 ALL-TIME HIGH!)", "pcb": "4/6 (solved pdn_ztarget_srf!)", "esp32": "9/10", "antisyc": "11/12 (0 cliches)", "social_hfe": "4/6 (0.90)"},
+                "armC2_bicortical_vertical_cudagraph_k10_tau108_CHAMPION": {"tok_per_s": 83.1, "total": "60/66 (90.9% CHAMPION!)", "hfe": "29/32 (think=22.9c sharpest!)", "pcb": "6/6 (100% ALL-TIME FIRST!)", "esp32": "10/10 (100%)", "antisyc": "11/12 (0 cliches)", "social_hfe": "4/6 (0.93 ALL-TIME HIGH!)"},
+                "armC1_adaptive_tripeak_k10_tau108": {"tok_per_s": 37.9, "total": "56/66 (84.8%)", "telemetry": "sb8_trigger_rate=0.914 at acc_thresh=0.42 (mean_acc=0.450 -> raised default acc_thresh to 0.56 for selective triggering)"}
+              }
             }
           }
         }

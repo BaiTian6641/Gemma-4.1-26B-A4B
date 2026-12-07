@@ -51,10 +51,10 @@ _PP_ALL_LANDMARKS = ((5, "lm_05"), (14, "lm_14"), (19, "lm_19"), (24, "lm_24"), 
 
 @dataclass(frozen=True)
 class Qwen4BiCorticalRuntimeConfig:
-    mode: str = "adaptive_tripeak"  # "off" | "lcne_only" | "vertical_only" | "adaptive_tripeak"
+    mode: str = "vertical_only"  # "off" | "lcne_only" | "vertical_only" | "adaptive_tripeak"
     controller_path: str = ""
     sb8_max_iters: int = 2
-    acc_conflict_threshold: float = 0.42
+    acc_conflict_threshold: float = 0.56
     mp_trigger_threshold: float = 0.55
     free_energy_threshold: float = 0.55
     enable_sfa_hook: bool = True
@@ -66,9 +66,9 @@ class Qwen4BiCorticalRuntimeConfig:
 
     @classmethod
     def from_env(cls, model_dir: str | Path | None = None) -> "Qwen4BiCorticalRuntimeConfig":
-        mode = os.environ.get("QWEN4_BICORTICAL_MODE", "adaptive_tripeak").strip().lower()
+        mode = os.environ.get("QWEN4_BICORTICAL_MODE", "vertical_only").strip().lower()
         if mode not in ("off", "lcne_only", "vertical_only", "adaptive_tripeak"):
-            mode = "adaptive_tripeak"
+            mode = "vertical_only"
         ctrl_path = os.environ.get("QWEN4_BICORTICAL_CONTROLLER_PATH", "").strip()
         if not ctrl_path and model_dir is not None:
             cand = Path(str(model_dir)) / "qwen4_loop64_controller.pt"
@@ -78,7 +78,7 @@ class Qwen4BiCorticalRuntimeConfig:
             mode=mode,
             controller_path=ctrl_path,
             sb8_max_iters=max(1, min(4, int(os.environ.get("QWEN4_BICORTICAL_SB8_MAX_ITERS", "2")))),
-            acc_conflict_threshold=float(os.environ.get("QWEN4_BICORTICAL_ACC_THRESH", "0.42")),
+            acc_conflict_threshold=float(os.environ.get("QWEN4_BICORTICAL_ACC_THRESH", "0.56")),
             mp_trigger_threshold=float(os.environ.get("QWEN4_BICORTICAL_MP_THRESH", "0.55")),
             free_energy_threshold=float(os.environ.get("QWEN4_BICORTICAL_ENERGY_THRESH", "0.55")),
             enable_sfa_hook=os.environ.get("QWEN4_BICORTICAL_ENABLE_SFA", "1").strip() not in ("0", "false", "False"),
