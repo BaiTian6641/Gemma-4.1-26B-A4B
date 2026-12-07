@@ -64,6 +64,7 @@ class Qwen4BiCorticalRuntimeConfig:
     lcne_entropy_floor: float = 0.88
     wide_basis_top_k: int = 0  # If >0 (e.g. 10 or 12), expands MoE Top-K via Q33 orthogonal wide-basis factoring!
     skip_l39_hub: bool = True  # Q33.2: Protect L39 Operational-Syntax readout & MTP-3 from shallow L05 prompt-echo loops!
+    basal_output_scale: float = 1.0  # Q33.2: Scale total vertical output on Basal [s0,s1] (0.0 = strict Layer-1 Apical-only, 0.000000 Basal perturbation!)
     log_every: int = 500
 
     @classmethod
@@ -90,6 +91,7 @@ class Qwen4BiCorticalRuntimeConfig:
             lcne_entropy_floor=max(0.5, min(0.98, float(os.environ.get("QWEN4_LCNE_ENTROPY_FLOOR", "0.88")))),
             wide_basis_top_k=max(0, min(16, int(os.environ.get("QWEN4_WIDE_BASIS_TOP_K", "0")))),
             skip_l39_hub=os.environ.get("QWEN4_BICORTICAL_SKIP_L39", "1").strip() not in ("0", "false", "False"),
+            basal_output_scale=max(0.0, min(1.0, float(os.environ.get("QWEN4_BICORTICAL_BASAL_SCALE", "1.0")))),
             log_every=max(0, int(os.environ.get("QWEN4_BICORTICAL_LOG_EVERY", "500"))),
         )
 
@@ -490,6 +492,8 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         # Determine rank device from local layers or embed_tokens
         dev = next((p.device for p in self.parameters()), torch.device("cuda", torch.cuda.current_device()))
         ctrl = load_loop64_controller_from_sidecar(rt_cfg.controller_path, device=dev, dtype=torch.bfloat16)
+        if ctrl.cortical_vertical_mhc is not None and abs(rt_cfg.basal_output_scale - 1.0) > 1e-6:
+            ctrl.cortical_vertical_mhc.set_basal_output_scale(rt_cfg.basal_output_scale)
         rt = Qwen4BiCorticalEngineRuntime(
             ctrl,
             rt_cfg,
@@ -506,7 +510,7 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 self.config.hidden_size * self.config.hc_count,
             )
         print(
-            f"[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode={rt_cfg.mode} | layers=[{self.start_layer}..{self.end_layer}) | gate_hooks={n_hooks} | tonic_tau={rt_cfg.tonic_lcne_tau:.3f} | wide_k={rt_cfg.wide_basis_top_k} | sidecar={rt_cfg.controller_path}",
+            f"[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode={rt_cfg.mode} | layers=[{self.start_layer}..{self.end_layer}) | gate_hooks={n_hooks} | tonic_tau={rt_cfg.tonic_lcne_tau:.3f} | wide_k={rt_cfg.wide_basis_top_k} | basal_scale={rt_cfg.basal_output_scale:.2f} | sidecar={rt_cfg.controller_path}",
             flush=True,
         )
 

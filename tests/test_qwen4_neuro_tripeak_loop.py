@@ -1202,6 +1202,12 @@ def test_gate16_q33_four_layer_protection_vllm_aligned_and_depth_scoped_routing(
         h_vert_test = ctrl_va.cortical_vertical_mhc.forward_bottom_up(h_test, lm_test, hub_idx=0)
         assert torch.allclose(h_vert_test[..., : d_h * 2], h_test[..., : d_h * 2], atol=1e-5), "Basal [s0,s1] MUST receive 0 direct vertical pull!"
         assert not torch.allclose(h_vert_test[..., d_h * 2 :], h_test[..., d_h * 2 :], atol=1e-4), "Apical [s2,s3] MUST receive vertical recall!"
+        # Also prove strict Basal output scale = 0.0 zeroes BOTH direct_diff AND non-zero dend_out on Basal [s0,s1]!
+        ctrl_va.cortical_vertical_mhc.dend_out.weight.fill_(0.1)
+        ctrl_va.cortical_vertical_mhc.set_basal_output_scale(0.0)
+        h_strict = ctrl_va.cortical_vertical_mhc.forward_bottom_up(h_test, lm_test, hub_idx=0)
+        assert torch.allclose(h_strict[..., : d_h * 2], h_test[..., : d_h * 2], atol=1e-6), "set_basal_output_scale(0.0) MUST zero ALL Basal perturbation!"
+        assert not torch.allclose(h_strict[..., d_h * 2 :], h_test[..., d_h * 2 :], atol=1e-4), "Apical [s2,s3] MUST stay active under basal_scale=0.0!"
     ctrl_va = Qwen4MiddleLoop64Controller(cfg_va)
     layers = nn.ModuleList([nn.Identity() for _ in range(40)])
     pass_counts: dict[int, int] = {}

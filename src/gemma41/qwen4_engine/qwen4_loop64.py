@@ -532,6 +532,11 @@ class BiCorticalVerticalMHC(nn.Module):
             torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32).view(1, 1, 4, 1),
             persistent=False,
         )
+        self.register_buffer(
+            "_output_stream_mask",
+            torch.ones(1, 1, self.hc_count, 1, dtype=torch.float32),
+            persistent=False,
+        )
         # Live per-token prediction error telemetry & optional explicit local bPC self-supervised losses
         self.last_bpc_error_norm: torch.Tensor | None = None
         self._collected_bpc_losses: list[torch.Tensor] = []
@@ -540,6 +545,13 @@ class BiCorticalVerticalMHC(nn.Module):
     def vert_alpha_gate(self) -> nn.Parameter:
         """Backward-compatible accessor returning per-hub vertical exit gates."""
         return self.hub_alpha_gates
+
+    def set_basal_output_scale(self, basal_scale: float) -> None:
+        """Scale total vertical output delta (`direct_diff + dend_delta`) on Basal `[s0, s1]` in-place (CUDA-graph safe)."""
+        if self.hc_count == 4:
+            with torch.no_grad():
+                self._output_stream_mask[:, :, :2, :].fill_(float(basal_scale))
+                self._output_stream_mask[:, :, 2:, :].fill_(1.0)
 
     def _apply_bpc_update(
         self,
@@ -586,7 +598,8 @@ class BiCorticalVerticalMHC(nn.Module):
             direct_diff = direct_diff * self._apical_pull_mask
         raw_update = direct_diff.reshape(bsz, seq, -1) * 0.25 + dend_delta
         gate = torch.tanh(self.hub_alpha_gates[hi]).view(1, 1, -1)
-        out = h_cur.float() + gate * raw_update
+        delta = (gate * raw_update).view(bsz, seq, self.hc_count, self.hidden_size) * self._output_stream_mask
+        out = h_cur.float() + delta.reshape(bsz, seq, -1)
         return out.to(dtype=orig_dtype)
 
     def _forward_bottom_up_impl(
