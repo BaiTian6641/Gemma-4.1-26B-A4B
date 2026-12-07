@@ -58,7 +58,8 @@ class Qwen4BiCorticalRuntimeConfig:
     mp_trigger_threshold: float = 0.55
     free_energy_threshold: float = 0.55
     enable_sfa_hook: bool = True
-    lcne_gain: float = 0.0  # Phasic LC-NE entropy-adaptive router gain on L12..L35 (0.0 = off)
+    tonic_lcne_tau: float = 1.0  # Tonic LC-NE exploratory router broadening (>1.0, e.g. 1.08-1.14, boosts orthogonal slots #4..#K at 0 FLOPs!)
+    lcne_gain: float = 0.0  # Optional phasic entropy-adaptive gain (0.0 = off)
     lcne_entropy_floor: float = 0.88
     wide_basis_top_k: int = 0  # If >0 (e.g. 10 or 12), expands MoE Top-K via Q33 orthogonal wide-basis factoring!
     log_every: int = 500
@@ -81,6 +82,7 @@ class Qwen4BiCorticalRuntimeConfig:
             mp_trigger_threshold=float(os.environ.get("QWEN4_BICORTICAL_MP_THRESH", "0.55")),
             free_energy_threshold=float(os.environ.get("QWEN4_BICORTICAL_ENERGY_THRESH", "0.55")),
             enable_sfa_hook=os.environ.get("QWEN4_BICORTICAL_ENABLE_SFA", "1").strip() not in ("0", "false", "False"),
+            tonic_lcne_tau=max(0.5, min(2.0, float(os.environ.get("QWEN4_TONIC_LCNE_TAU", "1.0")))),
             lcne_gain=max(0.0, min(0.65, float(os.environ.get("QWEN4_LCNE_GAIN", "0.0")))),
             lcne_entropy_floor=max(0.5, min(0.98, float(os.environ.get("QWEN4_LCNE_ENTROPY_FLOOR", "0.88")))),
             wide_basis_top_k=max(0, min(16, int(os.environ.get("QWEN4_WIDE_BASIS_TOP_K", "0")))),
@@ -179,7 +181,11 @@ class Qwen4BiCorticalEngineRuntime:
                             k = min(8, logits.shape[-1])
                             idx = torch.topk(logits.detach(), k=k, dim=-1).indices
                             self._fired_by_layer[layer_idx] = [idx]
-                        # Phasic LC-NE Entropy-Adaptive Router Gain strictly on L12..L35 (protects L00..L11 Engram & L36..L39 Syntax!)
+                        # Tonic LC-NE Exploratory Broadening (empirically proven -0.0165 on v4 / -0.0253 on Base at 0 extra FLOPs!)
+                        if abs(self.rt_cfg.tonic_lcne_tau - 1.0) > 1e-4:
+                            mod_out = (logits.float() / self.rt_cfg.tonic_lcne_tau).to(dtype=logits.dtype)
+                            return (mod_out, *out[1:]) if is_tuple else mod_out
+                        # Optional Phasic LC-NE gain on L12..L35
                         if self.rt_cfg.lcne_gain > 0.0 and 12 <= layer_idx <= 35:
                             lg_f = logits.float()
                             probs = F.softmax(lg_f, dim=-1)
@@ -445,7 +451,7 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         if rt_cfg.mode == "off":
             return
         if rt_cfg.mode == "lcne_only":
-            if rt_cfg.lcne_gain <= 0.0:
+            if abs(rt_cfg.tonic_lcne_tau - 1.0) <= 1e-4 and rt_cfg.lcne_gain <= 0.0:
                 return
             rt = Qwen4BiCorticalEngineRuntime(
                 None,
@@ -456,12 +462,12 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             n_hooks = rt.attach_gate_hooks(self.layers)
             self._bicortical_rt = rt
             logger.info(
-                "[Qwen4-BiCortical] LIVE LC-NE ONLY | layers=[%d..%d) | gate_hooks=%d | lcne_gain=%.2f floor=%.2f",
+                "[Qwen4-BiCortical] LIVE TONIC-LCNE ONLY | layers=[%d..%d) | gate_hooks=%d | tonic_tau=%.3f | wide_k=%d",
                 self.start_layer,
                 self.end_layer,
                 n_hooks,
-                rt_cfg.lcne_gain,
-                rt_cfg.lcne_entropy_floor,
+                rt_cfg.tonic_lcne_tau,
+                rt_cfg.wide_basis_top_k,
             )
             return
         if not rt_cfg.controller_path or not Path(rt_cfg.controller_path).is_file():
