@@ -1183,13 +1183,25 @@ def test_gate16_q33_four_layer_protection_vllm_aligned_and_depth_scoped_routing(
                 assert not (picked & set(rl.get("coding_swe_top16", []))), f"Coding leak in anti_sycophancy L{li}"
 
     # Verify vllm_aligned_mode runs ONLY Pass-1 + Pass-3 SB8 (0 Pass-2 calls!) and backpropagates cleanly
+    # Also verify Q33.2 Apical-Only Direct Pull + Exclude L05 + Skip L39 protection!
     d_h = 16
     cfg_va = Qwen4Loop64Config(
         num_physical_layers=40, loop_start=12, loop_end=35, hidden_size=d_h, hc_count=4, num_experts=16,
         router_adapter_rank=4, spec_rank=8, vertical_attn_rank=16, vertical_num_heads=4,
         vertical_v2_compartment_split=True, vertical_use_ohc_so4=True, vertical_bpc_aux_weight=0.05,
-        always_on_bottom_up_vertical=True, vllm_aligned_mode=True, bac_rank=8, thalamic_dim=8,
+        always_on_bottom_up_vertical=True, vllm_aligned_mode=True, exclude_shallow_l05=True,
+        apical_only_direct_pull=True, skip_l39_vertical_hub=True, bac_rank=8, thalamic_dim=8,
     )
+    ctrl_va = Qwen4MiddleLoop64Controller(cfg_va)
+    # Prove Basal [s0,s1] direct pull is strictly 0.0 when dend_out=0 (100% Apical-Tuft protection!)
+    with torch.no_grad():
+        ctrl_va.cortical_vertical_mhc.hub_alpha_gates.fill_(0.5)
+        ctrl_va.cortical_vertical_mhc.dend_out.weight.zero_()
+        h_test = torch.randn(1, 4, d_h * 4)
+        lm_test = [torch.randn(1, 4, d_h * 4)]
+        h_vert_test = ctrl_va.cortical_vertical_mhc.forward_bottom_up(h_test, lm_test, hub_idx=0)
+        assert torch.allclose(h_vert_test[..., : d_h * 2], h_test[..., : d_h * 2], atol=1e-5), "Basal [s0,s1] MUST receive 0 direct vertical pull!"
+        assert not torch.allclose(h_vert_test[..., d_h * 2 :], h_test[..., d_h * 2 :], atol=1e-4), "Apical [s2,s3] MUST receive vertical recall!"
     ctrl_va = Qwen4MiddleLoop64Controller(cfg_va)
     layers = nn.ModuleList([nn.Identity() for _ in range(40)])
     pass_counts: dict[int, int] = {}

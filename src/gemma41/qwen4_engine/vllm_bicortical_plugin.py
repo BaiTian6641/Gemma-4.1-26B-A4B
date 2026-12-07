@@ -580,7 +580,10 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             hidden_states = intermediate_tensors["hidden_states"]
             it_dict = intermediate_tensors.tensors
             raw_lms = {}
+            skip_l05 = bool(getattr(rt.ctrl.cfg, "exclude_shallow_l05", False))
             for li_k, t_name in _PP_ALL_LANDMARKS:
+                if skip_l05 and li_k == 5:
+                    continue
                 if li_k < self.start_layer and t_name in it_dict:
                     raw_lms[li_k] = it_dict[t_name]
 
@@ -610,7 +613,8 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 ngram_context,
             )
 
-        pulse_capture = {5, 14, 19, 24, 27, 31, 34}
+        skip_l05 = bool(getattr(rt.ctrl.cfg, "exclude_shallow_l05", False))
+        pulse_capture = {14, 19, 24, 27, 31, 34} if skip_l05 else {5, 14, 19, 24, 27, 31, 34}
         mp_start = rt.ctrl.cfg.math_physics_subloop[0] if rt.ctrl.cfg.math_physics_subloop else 32
 
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
@@ -706,7 +710,8 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
             block_output = None
             injection = None
-        if landmarks_fp8 and not rt.rt_cfg.skip_l39_hub:
+        skip_l39 = bool(rt.rt_cfg.skip_l39_hub or getattr(rt.ctrl.cfg, "skip_l39_vertical_hub", False))
+        if landmarks_fp8 and not skip_l39:
             hidden_states = rt.apply_bottom_up_vertical(hidden_states, landmarks_fp8, hub_idx=2)
 
         if rt.calls == 1:

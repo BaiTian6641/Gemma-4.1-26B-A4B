@@ -75,7 +75,10 @@ class Qwen4Loop64Config:
     vertical_bpc_aux_weight: float = 0.0
     always_on_bottom_up_vertical: bool = False
     enable_latent_verifier: bool = False
-    vllm_aligned_mode: bool = False  # Q33.1: 100% bit-exact train-to-vLLM graph (single Pass-1 + L23/L35/L39 vertical + MoE-only SB8!)
+    vllm_aligned_mode: bool = False  # Q33.1: 100% bit-exact train-to-vLLM graph (single Pass-1 + L23/L35 vertical + MoE-only SB8!)
+    exclude_shallow_l05: bool = False  # Q33.2: Drop shallow L05 raw prompt-echo landmark; use strictly post-L11 {14,19,24,27,31,34}!
+    apical_only_direct_pull: bool = False  # Q33.2: Route direct vertical attraction STRICTLY to Apical [s2,s3] (0.0 on Basal [s0,s1] RTL/syntax trunk!)
+    skip_l39_vertical_hub: bool = False  # Q33.2: Keep L39 Operational-Syntax & MTP-3 100% pure in both training & vLLM!
     enable_bac_gating: bool = True
     bac_rank: int = 64
     enable_thalamic_bus: bool = True
@@ -458,6 +461,7 @@ class BiCorticalVerticalMHC(nn.Module):
         eps: float = 1e-6,
         use_compartment_split: bool = False,
         use_ohc_so4: bool = False,
+        apical_only_direct_pull: bool = False,
     ) -> None:
         super().__init__()
         assert hidden_size % num_heads == 0, f"hidden_size={hidden_size} must be divisible by num_heads={num_heads}"
@@ -472,6 +476,7 @@ class BiCorticalVerticalMHC(nn.Module):
         self.eps = float(eps)
         self.use_compartment_split = bool(use_compartment_split and self.hc_count == 4)
         self.use_ohc_so4 = bool(use_ohc_so4 and self.hc_count == 4)
+        self.apical_only_direct_pull = bool(apical_only_direct_pull and self.hc_count == 4)
         stream_dim = self.hidden_size * self.hc_count
         half_dim = self.hidden_size * 2
 
@@ -569,7 +574,12 @@ class BiCorticalVerticalMHC(nn.Module):
 
         # Scale-matched direct context attraction + heterogeneous dendritic predictive update under zero-init gate
         ctx_matched = ctx_norm * rms_h4
-        raw_update = (ctx_matched - h4).reshape(bsz, seq, -1) * 0.25 + dend_delta
+        direct_diff = ctx_matched - h4
+        if self.apical_only_direct_pull:
+            # Biological Layer-1 Apical Tuft rule: NEVER directly pull Basal [s0,s1] strict RTL/syntax highway!
+            apical_mask = h_cur.new_tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32).view(1, 1, 4, 1)
+            direct_diff = direct_diff * apical_mask
+        raw_update = direct_diff.reshape(bsz, seq, -1) * 0.25 + dend_delta
         gate = torch.tanh(self.hub_alpha_gates[hi]).view(1, 1, -1)
         out = h_cur.float() + gate * raw_update
         return out.to(dtype=orig_dtype)
@@ -986,6 +996,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
                 eps=self.cfg.eps,
                 use_compartment_split=self.cfg.vertical_v2_compartment_split,
                 use_ohc_so4=self.cfg.vertical_use_ohc_so4,
+                apical_only_direct_pull=self.cfg.apical_only_direct_pull,
             )
         self.latent_verifier: CerebellarLatentVerifier | None = (
             CerebellarLatentVerifier(
@@ -1249,10 +1260,10 @@ class Qwen4MiddleLoop64Controller(nn.Module):
         try:
             h = hidden_states
             landmark_slots: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-            # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1; capture Q29 Pulse-Aligned L05 early Eureka anchor!)
+            # 1. Prelude L0..L11 (12L, frozen syntax + Engram PLE at L1; skip L05 when exclude_shallow_l05=True!)
             for li in range(0, cfg.loop_start):
                 h = layer_call_fn(li, layers[li], h, 1)
-                if li == 5 and self.cortical_vertical_mhc is not None:
+                if li == 5 and self.cortical_vertical_mhc is not None and not cfg.exclude_shallow_l05:
                     landmark_slots[5] = _quantize_landmark_fp8(h)
             h_entry = h
             telemetry["taps"]["L11"] = h_entry.detach()
@@ -1340,7 +1351,7 @@ class Qwen4MiddleLoop64Controller(nn.Module):
 
                 for li in range(cfg.loop_end + 1, cfg.num_physical_layers):
                     h = layer_call_fn(li, layers[li], h, 1)
-                if self.cortical_vertical_mhc is not None and landmark_slots:
+                if self.cortical_vertical_mhc is not None and landmark_slots and not cfg.skip_l39_vertical_hub:
                     h = self.cortical_vertical_mhc.forward_bottom_up(
                         h, [landmark_slots[k] for k in sorted(landmark_slots)], hub_idx=2
                     )

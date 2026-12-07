@@ -284,8 +284,11 @@ def main() -> None:
     ap.add_argument("--enable-plan-peak", action="store_true", help="Enable Q28 Peak-2 SB5-6 [20..27] Language/Planning/Architecture peak")
     ap.add_argument("--pack-sequences", action="store_true", help="Q31: Enable block-diagonal `doc_ids` sequence packing in Stage-1 (4x-6x data throughput!)")
     ap.add_argument("--freeze-backbone-experts-only", action="store_true", help="Q31: Freeze 100% of shared lm backbone (0.00% drift across isolated expert cartridges!)")
+    ap.add_argument("--train-controller-only", action="store_true", help="Q33.2: Freeze 100% of backbone AND 100% of 10,240 experts; train ONLY BiCortical v2.1 + MoE-SB8 sidecar!")
+    ap.add_argument("--save-controller-out", type=Path, default=None, help="Q33.2: Direct output path for qwen4_loop64_controller.pt when --train-controller-only is set")
+    ap.add_argument("--extra-shards-dirs", type=str, default="", help="Optional comma-separated extra shard dirs mixed uniformly into Stage-1 pool")
     ap.add_argument("--freeze-layers-above", type=int, default=40, help="Q33: Freeze all layers >= N (e.g. 39 locks L39 syntax/long-tail readout 100% Base!)")
-    ap.add_argument("--vllm-aligned-bicortical", action="store_true", help="Q33.1: Train BiCorticalVerticalMHC v2 + oHC SO(4) + Zero-KV-Mutation MoE-only SB8 100% aligned to vLLM!")
+    ap.add_argument("--vllm-aligned-bicortical", action="store_true", help="Q33.1: Train BiCorticalVerticalMHC v2.1 (Apical-Only, No-L05, Skip-L39) + oHC SO(4) + MoE-only SB8 100% aligned to vLLM!")
     ap.add_argument("--unfreeze-basal-layers", type=str, default="", help="Q31: Comma-separated layers (e.g. 24,25,26,27,28,29,30,31) whose o_proj/shared_expert remain trainable when backbone frozen")
     ap.add_argument("--anneal-dark-matter-bias", type=float, default=0.0, help="Q31: Initial cosine-annealed logit boost (e.g. 0.5) on dormant dark-matter experts during first 40% of Stage-1")
     ap.add_argument("--think-close-boost", type=float, default=2.0, help="Q31: Extra CE weight on `</think>` closure token during Stage-2 (prevents unclosed <think>!)")
@@ -331,6 +334,9 @@ def main() -> None:
             always_on_bottom_up_vertical=True,
             enable_latent_verifier=False,
             vllm_aligned_mode=True,
+            exclude_shallow_l05=True,
+            apical_only_direct_pull=True,
+            skip_l39_vertical_hub=True,
         )
         if args.vllm_aligned_bicortical
         else Qwen4Loop64Config(math_physics_subloop=(32, 35), mp_formulation_subloop=(12, 15))
@@ -362,7 +368,13 @@ def main() -> None:
         cur_tr = len(bundle.moe_banks[20].trainable_specialist_ids) if len(bundle.moe_banks) > 20 else 0
         print(f"[Train] Resumed surgical checkpoint from {args.resume_ckpt} (step={meta.get('step', 0)}, subspace_round={args.subspace_round}, cumulative_specialists={total_cum}/256, active_trainable={cur_tr}/256)", flush=True)
 
-    if args.freeze_backbone_experts_only:
+    if args.train_controller_only:
+        for p in bundle.lm.parameters():
+            p.requires_grad_(False)
+        for b in bundle.moe_banks:
+            b.freeze_all_experts()
+        print("[Train-Q33.2] Controller-Only Sidecar Mode: 100% backbone + 100% 10,240 experts FROZEN (0.00% model weight drift!)", flush=True)
+    elif args.freeze_backbone_experts_only:
         unfreeze_set = {int(x.strip()) for x in str(args.unfreeze_basal_layers or "").split(",") if x.strip().isdigit()}
         kept_bb = 0
         frozen_bb = 0
@@ -420,8 +432,16 @@ def main() -> None:
             ("layers.31.self_attn.v_proj.weight", bundle.lm.layers[31].self_attn.v_proj.weight),
         ]
         voice_proj = _calibrate_l31_voice_projector(bundle, rank=16) if any(p.requires_grad for _, p in l31_named) else None
-        shard_files = sorted(args.shards_dir.glob("shard_*.jsonl"))
-        assert shard_files, f"No shards found in {args.shards_dir}"
+        shard_dirs = [args.shards_dir]
+        if str(args.extra_shards_dirs or "").strip():
+            for d_str in str(args.extra_shards_dirs).split(","):
+                dp = Path(d_str.strip())
+                if dp.exists():
+                    shard_dirs.append(dp)
+        shard_files: list[Path] = []
+        for sd in shard_dirs:
+            shard_files.extend(sorted(sd.glob("shard_*.jsonl")))
+        assert shard_files, f"No shards found in {shard_dirs}"
         records_pool: list[dict[str, Any]] = []
         for sp in shard_files:
             with sp.open("r", encoding="utf-8") as f:
@@ -533,7 +553,7 @@ def main() -> None:
                     is_plan = bool(plan_mask.any().item())
                     is_fast_path = not any_loop_eligible
                     is_hard_stem = any_hard_stem
-                    run_asym_loop = any_loop_eligible and (rng.random() < args.loop64_prob)
+                    run_asym_loop = True if args.train_controller_only else (any_loop_eligible and (rng.random() < args.loop64_prob))
                     step_packed_docs += doc_idx
                 else:
                     rec = _next_rec()
@@ -639,7 +659,9 @@ def main() -> None:
                         aux_loss = aux_loss + tel["aux_losses"]["bpc_pred_loss"].to(device=ce_loss.device, dtype=torch.float32)
                     spec_aux_sum += float(aux_loss.item())
 
-                ((ce_loss + aux_loss) / args.grad_accum).backward()
+                loss_step_t = (ce_loss + aux_loss) / args.grad_accum
+                if loss_step_t.requires_grad:
+                    loss_step_t.backward()
                 step_loss_sum += float(ce_loss.item())
                 total_tokens += int(ids.numel())
                 valid_mbs += 1
@@ -694,11 +716,19 @@ def main() -> None:
                     metadata={"stage": "stage1_mid", "loss": row["loss"], "subspace_round": int(args.subspace_round)},
                 )
 
-        ckpt_meta = bundle.save_surgical_checkpoint(
-            args.save_ckpt,
-            step=args.steps,
-            metadata={"stage": "stage1", "subspace_round": int(args.subspace_round)},
-        )
+        if args.train_controller_only and args.save_controller_out is not None:
+            args.save_controller_out.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {"cfg": ctrl.cfg.__dict__, "state_dict": ctrl.state_dict()},
+                args.save_controller_out,
+            )
+            ckpt_meta = {"step": args.steps, "controller_out": str(args.save_controller_out), "total_bytes": args.save_controller_out.stat().st_size}
+        else:
+            ckpt_meta = bundle.save_surgical_checkpoint(
+                args.save_ckpt,
+                step=args.steps,
+                metadata={"stage": "stage1", "subspace_round": int(args.subspace_round)},
+            )
         report = {
             "stage": "stage1",
             "status": "COMPLETED",
