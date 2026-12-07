@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import islice
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -50,19 +51,21 @@ _PP_ALL_LANDMARKS = ((5, "lm_05"), (14, "lm_14"), (19, "lm_19"), (24, "lm_24"), 
 
 @dataclass(frozen=True)
 class Qwen4BiCorticalRuntimeConfig:
-    mode: str = "adaptive_tripeak"  # "off" | "vertical_only" | "adaptive_tripeak"
+    mode: str = "adaptive_tripeak"  # "off" | "lcne_only" | "vertical_only" | "adaptive_tripeak"
     controller_path: str = ""
     sb8_max_iters: int = 2
     acc_conflict_threshold: float = 0.42
     mp_trigger_threshold: float = 0.55
     free_energy_threshold: float = 0.55
     enable_sfa_hook: bool = True
+    lcne_gain: float = 0.0  # Phasic LC-NE entropy-adaptive router sharpening on L12..L35 (0.0 = off, 0.25..0.45 active)
+    lcne_entropy_floor: float = 0.88  # Normalized entropy H/ln(256) above which LC-NE arousal sharpens routing
     log_every: int = 500
 
     @classmethod
     def from_env(cls, model_dir: str | Path | None = None) -> "Qwen4BiCorticalRuntimeConfig":
         mode = os.environ.get("QWEN4_BICORTICAL_MODE", "adaptive_tripeak").strip().lower()
-        if mode not in ("off", "vertical_only", "adaptive_tripeak"):
+        if mode not in ("off", "lcne_only", "vertical_only", "adaptive_tripeak"):
             mode = "adaptive_tripeak"
         ctrl_path = os.environ.get("QWEN4_BICORTICAL_CONTROLLER_PATH", "").strip()
         if not ctrl_path and model_dir is not None:
@@ -77,6 +80,8 @@ class Qwen4BiCorticalRuntimeConfig:
             mp_trigger_threshold=float(os.environ.get("QWEN4_BICORTICAL_MP_THRESH", "0.55")),
             free_energy_threshold=float(os.environ.get("QWEN4_BICORTICAL_ENERGY_THRESH", "0.55")),
             enable_sfa_hook=os.environ.get("QWEN4_BICORTICAL_ENABLE_SFA", "1").strip() not in ("0", "false", "False"),
+            lcne_gain=max(0.0, min(0.65, float(os.environ.get("QWEN4_LCNE_GAIN", "0.0")))),
+            lcne_entropy_floor=max(0.5, min(0.98, float(os.environ.get("QWEN4_LCNE_ENTROPY_FLOOR", "0.88")))),
             log_every=max(0, int(os.environ.get("QWEN4_BICORTICAL_LOG_EVERY", "500"))),
         )
 
@@ -121,7 +126,7 @@ class Qwen4BiCorticalEngineRuntime:
 
     def __init__(
         self,
-        controller: Qwen4MiddleLoop64Controller,
+        controller: Qwen4MiddleLoop64Controller | None,
         rt_cfg: Qwen4BiCorticalRuntimeConfig,
         *,
         start_layer: int,
@@ -170,12 +175,25 @@ class Qwen4BiCorticalEngineRuntime:
                         return out
                     pass_idx = self._active_pass_idx
                     if pass_idx == 1:
-                        # Zero modification on Pass-1; capture Top-8 fired expert IDs for SFA anti-redundancy!
-                        k = min(8, logits.shape[-1])
-                        idx = torch.topk(logits.detach(), k=k, dim=-1).indices
-                        self._fired_by_layer[layer_idx] = [idx]
+                        # Capture Pass-1 Top-8 fired experts for SFA anti-redundancy (when controller loops are active)
+                        if self.ctrl is not None and self.rt_cfg.mode == "adaptive_tripeak":
+                            k = min(8, logits.shape[-1])
+                            idx = torch.topk(logits.detach(), k=k, dim=-1).indices
+                            self._fired_by_layer[layer_idx] = [idx]
+                        # Phasic LC-NE Entropy-Adaptive Router Gain strictly on L12..L35 (protects L00..L11 Engram & L36..L39 Syntax!)
+                        if self.rt_cfg.lcne_gain > 0.0 and 12 <= layer_idx <= 35:
+                            lg_f = logits.float()
+                            probs = F.softmax(lg_f, dim=-1)
+                            h_norm = -(probs * torch.log(probs.clamp_min(1e-10))).sum(dim=-1, keepdim=True) / math.log(max(2, logits.shape[-1]))
+                            floor = self.rt_cfg.lcne_entropy_floor
+                            arousal = ((h_norm - floor) / max(1e-4, 1.0 - floor)).clamp(0.0, 1.0)
+                            inv_tau = 1.0 / (1.0 - self.rt_cfg.lcne_gain * arousal).clamp_min(0.45)
+                            mod_out = (lg_f * inv_tau).to(dtype=logits.dtype)
+                            return (mod_out, *out[1:]) if is_tuple else mod_out
                         return out
 
+                    if self.ctrl is None:
+                        return out
                     adapter = self.ctrl.get_router_adapter(layer_idx, pass_idx)
                     if adapter is None:
                         return out
@@ -414,10 +432,32 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         model_path = getattr(vllm_config.model_config, "model", None)
         rt_cfg = Qwen4BiCorticalRuntimeConfig.from_env(model_path)
         self._bicortical_rt: Qwen4BiCorticalEngineRuntime | None = None
-        if rt_cfg.mode == "off" or not rt_cfg.controller_path or not Path(rt_cfg.controller_path).is_file():
+        if rt_cfg.mode == "off":
+            return
+        if rt_cfg.mode == "lcne_only":
+            if rt_cfg.lcne_gain <= 0.0:
+                return
+            rt = Qwen4BiCorticalEngineRuntime(
+                None,
+                rt_cfg,
+                start_layer=self.start_layer,
+                end_layer=self.end_layer,
+            )
+            n_hooks = rt.attach_gate_hooks(self.layers)
+            self._bicortical_rt = rt
+            logger.info(
+                "[Qwen4-BiCortical] LIVE LC-NE ONLY | layers=[%d..%d) | gate_hooks=%d | lcne_gain=%.2f floor=%.2f",
+                self.start_layer,
+                self.end_layer,
+                n_hooks,
+                rt_cfg.lcne_gain,
+                rt_cfg.lcne_entropy_floor,
+            )
+            return
+        if not rt_cfg.controller_path or not Path(rt_cfg.controller_path).is_file():
             return
         # Determine rank device from local layers or embed_tokens
-        dev = next(self.parameters()).device
+        dev = next((p.device for p in self.parameters()), torch.device("cuda", torch.cuda.current_device()))
         ctrl = load_loop64_controller_from_sidecar(rt_cfg.controller_path, device=dev, dtype=torch.bfloat16)
         rt = Qwen4BiCorticalEngineRuntime(
             ctrl,
@@ -435,11 +475,12 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 self.config.hidden_size * self.config.hc_count,
             )
         logger.info(
-            "[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode=%s | layers=[%d..%d) | gate_hooks=%d | sidecar=%s",
+            "[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode=%s | layers=[%d..%d) | gate_hooks=%d | lcne=%.2f | sidecar=%s",
             rt_cfg.mode,
             self.start_layer,
             self.end_layer,
             n_hooks,
+            rt_cfg.lcne_gain,
             rt_cfg.controller_path,
         )
 
@@ -454,7 +495,7 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         deepstack_input_embeds: Any | None = None,
     ) -> Any:
         rt: Qwen4BiCorticalEngineRuntime | None = getattr(self, "_bicortical_rt", None)
-        if rt is None or rt.rt_cfg.mode == "off":
+        if rt is None or rt.rt_cfg.mode in ("off", "lcne_only"):
             return orig_forward(
                 self,
                 input_ids=input_ids,
