@@ -119,52 +119,41 @@ def _eval_with_bicortical_controller(
     *,
     run_sb8_loop: bool = True,
     sb8_iters: int = 2,
-    lcne_gain: float = 0.0,
+    router_tau: float = 1.0,
     wide_k: int = 8,
-    wide_layers: tuple[int, int] = (19, 35),
+    wide_layers: tuple[int, int] = (0, 39),
 ) -> dict[str, Any]:
-    """Exact Dual-Blackwell forward with trained `BiCorticalVerticalMHC` + `SB8` SFA micro-loop + optional `LC-NE` / `Wide-K`."""
-    from gemma41.qwen4_engine.qwen4_loop64 import _quantize_landmark_fp8, compute_acc_apical_basal_conflict
-    from gemma41.qwen4_engine.qwen4_loader import _run_decoder_layer_with_segment_isolation
-
+    """Exact Dual-Blackwell forward via `bundle.forward_logits` with co-trained `BiCorticalVerticalMHC` + `SB8` SFA + `Wide-K`."""
     lm = bundle.lm
-    lm_head = bundle.lm_head
-    dev = bundle.device
-    hc_count = int(getattr(lm.config, "hc_count", 4))
     n_layers = len(lm.layers)
-    vert = getattr(ctrl, "cortical_vertical_mhc", None)
-    bridge_mp = getattr(ctrl, "bridge_mp", None)
-    thal = getattr(ctrl, "thalamic_bus", None)
-    pulse_capture = {5, 14, 19, 24, 27, 31, 34}
+    old_ctrl = bundle.loop_controller
+    old_en = bundle.loop_enabled
+    bundle.loop_controller = ctrl
+    bundle.loop_enabled = True
 
     hooks = []
-    for li in range(n_layers):
-        gate = lm.layers[li].mlp.gate
+    if wide_k != 8 or router_tau != 1.0:
+        for li in range(n_layers):
+            gate = lm.layers[li].mlp.gate
 
-        def _make_hk(idx: int):
-            def _hk(_m: Any, _inp: Any, out: Any) -> Any:
-                if not isinstance(out, tuple) or len(out) < 3:
-                    return out
-                logits, scores, top_idx = out[0], out[1], out[2]
-                mod_lg = logits.float()
-                changed = False
-                if lcne_gain > 0.0 and 12 <= idx <= 35:
-                    probs = F.softmax(mod_lg, dim=-1)
-                    h_norm = -(probs * torch.log(probs.clamp_min(1e-10))).sum(dim=-1, keepdim=True) / math.log(mod_lg.shape[-1])
-                    arousal = ((h_norm - 0.88) / 0.12).clamp(0.0, 1.0)
-                    inv_tau = 1.0 / (1.0 - lcne_gain * arousal).clamp_min(0.45)
-                    mod_lg = mod_lg * inv_tau
-                    changed = True
-                target_k = wide_k if (wide_layers[0] <= idx <= wide_layers[1]) else top_idx.shape[-1]
-                if changed or target_k != top_idx.shape[-1]:
+            def _make_hk(idx: int):
+                def _hk(_m: Any, _inp: Any, out: Any) -> Any:
+                    if not isinstance(out, tuple) or len(out) < 3:
+                        return out
+                    logits, scores, top_idx = out[0], out[1], out[2]
+                    in_span = wide_layers[0] <= idx <= wide_layers[1]
+                    target_k = wide_k if in_span else top_idx.shape[-1]
+                    tau_eff = router_tau if in_span else 1.0
+                    if target_k == top_idx.shape[-1] and tau_eff == 1.0:
+                        return out
+                    mod_lg = logits.float() / tau_eff
                     p_new = F.softmax(mod_lg, dim=-1)
                     sc_new, idx_new = torch.topk(p_new, k=target_k, dim=-1)
                     sc_new = sc_new / sc_new.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                     return (mod_lg.to(logits.dtype), sc_new.to(scores.dtype), idx_new)
-                return out
-            return _hk
+                return _hk
 
-        hooks.append(gate.register_forward_hook(_make_hk(li)))
+            hooks.append(gate.register_forward_hook(_make_hk(li)))
 
     by_dom: dict[str, list[float]] = collections.defaultdict(list)
     tot_nll = 0.0
@@ -172,67 +161,14 @@ def _eval_with_bicortical_controller(
     try:
         with torch.no_grad():
             for dom, ids in tok_ids_list:
-                bsz, seq = ids.shape
-                emb = lm.embed_tokens(ids)
-                h = emb.repeat(1, 1, hc_count)
-                pos_ids = torch.arange(seq, device=dev).unsqueeze(0)
-                pos_emb = lm.rotary_emb(emb, pos_ids)
-                # Causal mask for QSA layers
-                causal_mask = torch.ones((bsz, 1, seq, seq), dtype=torch.bool, device=dev).tril()
-
-                lms: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-                z_thal = thal.init_state(h) if thal is not None else None
-                h_sb8_anc = h
-
-                for li in range(n_layers):
-                    if li == 32:
-                        h_sb8_anc = h
-                    h = _run_decoder_layer_with_segment_isolation(
-                        lm.layers[li],
-                        h,
-                        position_embeddings=pos_emb,
-                        attention_mask=causal_mask,
-                        ple_input_ids=ids if li == 1 else None,
-                        batch_spans=None,
-                    )
-                    if li == 23 and vert is not None and lms:
-                        h = vert.forward_bottom_up(h, [lms[k] for k in sorted(lms)], hub_idx=0)
-                    if li in pulse_capture:
-                        lms[li] = _quantize_landmark_fp8(h)
-                        if thal is not None and z_thal is not None:
-                            z_thal = thal.update_state(h, z_thal)
-                    if li == 35:
-                        if vert is not None and lms:
-                            h = vert.forward_bottom_up(h, [lms[k] for k in sorted(lms)], hub_idx=1)
-                        lms[35] = _quantize_landmark_fp8(h)
-                        if run_sb8_loop and bridge_mp is not None:
-                            top_ctx = h.clone()
-                            for it_i in range(sb8_iters):
-                                h_in = bridge_mp.prepare_reentry(h_sb8_anc, h, bac_trunk=getattr(ctrl, "bac_trunk", None))
-                                if vert is not None:
-                                    h_in = vert.forward_top_down(h_in, top_ctx, hub_idx=8)
-                                if it_i < ctrl.mp_iter_phase_emb.shape[0]:
-                                    h_in = h_in + ctrl.mp_iter_phase_emb[it_i].view(1, 1, -1).to(dtype=h_in.dtype)
-                                h_run = h_in
-                                for ml in range(32, 36):
-                                    h_run = _run_decoder_layer_with_segment_isolation(
-                                        lm.layers[ml],
-                                        h_run,
-                                        position_embeddings=pos_emb,
-                                        attention_mask=causal_mask,
-                                        ple_input_ids=None,
-                                        batch_spans=None,
-                                    )
-                                h = bridge_mp.merge_output(h, h_run)
-                                if thal is not None and z_thal is not None:
-                                    z_thal = thal.update_state(h, z_thal)
-
-                if vert is not None and lms:
-                    h = vert.forward_bottom_up(h, [lms[k] for k in sorted(lms)], hub_idx=2)
-                # Final 4-stream mixer + RMSNorm -> lm_head
-                h_final = lm.hyper_connection_mixer(h)
-                h_final = lm.norm(h_final)
-                lg = lm_head(h_final)
+                lg, _ = bundle.forward_logits(
+                    ids,
+                    use_loop64=True,
+                    enable_mp_subloop=run_sb8_loop,
+                    enable_mp_formulation=run_sb8_loop,
+                    enable_plan_peak=False,
+                    mp_micro_iters=sb8_iters if run_sb8_loop else 0,
+                )
                 shift_lg = lg[:, :-1, :].float()
                 shift_y = ids[:, 1:].long()
                 loss = F.cross_entropy(shift_lg.reshape(-1, shift_lg.shape[-1]), shift_y.reshape(-1), reduction="sum")
@@ -240,9 +176,12 @@ def _eval_with_bicortical_controller(
                 by_dom[dom].append(float(loss.item()) / max(1, n_t))
                 tot_nll += float(loss.item())
                 tot_tok += n_t
+                del lg, shift_lg
     finally:
         for hk in hooks:
             hk.remove()
+        bundle.loop_controller = old_ctrl
+        bundle.loop_enabled = old_en
 
     mean_nll = tot_nll / max(1, tot_tok)
     return {
@@ -303,52 +242,48 @@ def main() -> None:
     # 1. Vanilla Baseline (40L, K=8)
     _run_hooked("baseline_40l_k8", lambda li: (lambda _m, _i, out: out))
 
-    # 2. Phasic LC-NE Entropy-Adaptive Router Sharpening on L12..L35 (0 extra FLOPs!)
-    for gain in (0.15, 0.30, 0.45):
-        def _mk_lcne(g: float):
+    # 2. Tonic LC-NE Exploratory Broadening (tau > 1.0: gives orthogonal partners in slots #4..#K slightly higher voice, 0 extra FLOPs!)
+    for tau in (1.08, 1.15, 1.25):
+        def _mk_tonic(t_val: float):
             def _fac(idx: int):
                 def _hk(_m: Any, _i: Any, out: Any) -> Any:
-                    if not (12 <= idx <= 35) or not isinstance(out, tuple) or len(out) < 3:
+                    if not isinstance(out, tuple) or len(out) < 3:
                         return out
                     lg, sc, ti = out[0], out[1], out[2]
-                    lg_f = lg.float()
-                    pr = F.softmax(lg_f, dim=-1)
-                    h_norm = -(pr * torch.log(pr.clamp_min(1e-10))).sum(dim=-1, keepdim=True) / math.log(lg_f.shape[-1])
-                    arousal = ((h_norm - 0.88) / 0.12).clamp(0.0, 1.0)
-                    inv_tau = 1.0 / (1.0 - g * arousal).clamp_min(0.45)
-                    mod_lg = lg_f * inv_tau
+                    mod_lg = lg.float() / t_val
                     p_new = F.softmax(mod_lg, dim=-1)
                     sc_new, ti_new = torch.topk(p_new, k=ti.shape[-1], dim=-1)
                     sc_new = sc_new / sc_new.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                     return (mod_lg.to(lg.dtype), sc_new.to(sc.dtype), ti_new)
                 return _hk
             return _fac
-        _run_hooked(f"lcne_sharpen_L12_35_g{int(gain*100):02d}", _mk_lcne(gain))
+        _run_hooked(f"tonic_lcne_broaden_tau{int(tau*100):03d}_k8", _mk_tonic(tau))
 
-    # 3. Orthogonal Wide-Basis Top-K Expansion (L19..L24 bottleneck & L19..L35 core!)
-    for label, lo, hi, k_val in (
-        ("wide_orth_k10_L19_24", 19, 24, 10),
-        ("wide_orth_k12_L19_24", 19, 24, 12),
-        ("wide_orth_k10_L19_35", 19, 35, 10),
-        ("wide_orth_k12_L19_35", 19, 35, 12),
-        ("wide_orth_k10_L00_39", 0, 39, 10),
+    # 3. Orthogonal Wide-Basis Top-K Sweet-Spot Sweep (L00..L39 K=10/12/14/16 + Tonic Broadening!)
+    for label, lo, hi, k_val, tau_v in (
+        ("wide_orth_k10_L00_39", 0, 39, 10, 1.0),
+        ("wide_orth_k12_L00_39", 0, 39, 12, 1.0),
+        ("wide_orth_k14_L00_39", 0, 39, 14, 1.0),
+        ("wide_orth_k16_L00_39", 0, 39, 16, 1.0),
+        ("wide_orth_k12_L00_39_tau115", 0, 39, 12, 1.15),
+        ("wide_orth_k12_L12_39", 12, 39, 12, 1.0),
     ):
-        def _mk_wk(l0: int, l1: int, kv: int):
+        def _mk_wk(l0: int, l1: int, kv: int, tv: float):
             def _fac(idx: int):
                 def _hk(_m: Any, _i: Any, out: Any) -> Any:
                     if not (l0 <= idx <= l1) or not isinstance(out, tuple) or len(out) < 3:
                         return out
                     lg, sc, _ = out[0], out[1], out[2]
-                    pr = F.softmax(lg.float(), dim=-1)
+                    pr = F.softmax(lg.float() / tv, dim=-1)
                     sc_n, ti_n = torch.topk(pr, k=kv, dim=-1)
                     sc_n = sc_n / sc_n.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                     return (lg, sc_n.to(sc.dtype), ti_n)
                 return _hk
             return _fac
-        _run_hooked(label, _mk_wk(lo, hi, k_val))
+        _run_hooked(label, _mk_wk(lo, hi, k_val, tau_v))
 
-    # 4. Bio-Mimetic Phasic LC-NE Adaptive Top-K (K=8 on calm tokens, K=12 ONLY on high-entropy tokens!)
-    def _mk_adaptive_k(l0: int, l1: int, ent_thresh: float, k_burst: int, g_sharp: float):
+    # 4. Bio-Mimetic Phasic LC-NE Adaptive Top-K (K=8 on calm tokens, K=12 ONLY on high-entropy tokens across L00..L39!)
+    def _mk_adaptive_k(l0: int, l1: int, ent_thresh: float, k_burst: int):
         def _fac(idx: int):
             def _hk(_m: Any, _i: Any, out: Any) -> Any:
                 if not (l0 <= idx <= l1) or not isinstance(out, tuple) or len(out) < 3:
@@ -357,13 +292,8 @@ def main() -> None:
                 lg_f = lg.float()
                 pr = F.softmax(lg_f, dim=-1)
                 h_norm = -(pr * torch.log(pr.clamp_min(1e-10))).sum(dim=-1, keepdim=True) / math.log(lg_f.shape[-1])
-                if g_sharp > 0.0:
-                    arousal = ((h_norm - 0.88) / 0.12).clamp(0.0, 1.0)
-                    lg_f = lg_f / (1.0 - g_sharp * arousal).clamp_min(0.45)
-                    pr = F.softmax(lg_f, dim=-1)
                 sc_n, ti_n = torch.topk(pr, k=k_burst, dim=-1)
-                # Zero out slots 8..k_burst-1 for calm tokens (h_norm < ent_thresh) -> exact K=8 on calm, K=12 on burst!
-                calm = (h_norm < ent_thresh)  # [T, 1]
+                calm = (h_norm < ent_thresh)
                 k_base = ti.shape[-1]
                 slot_mask = torch.ones((1, k_burst), dtype=torch.bool, device=sc_n.device)
                 slot_mask[:, k_base:] = False
@@ -374,20 +304,21 @@ def main() -> None:
             return _hk
         return _fac
 
-    _run_hooked("lcne_adaptive_k8_to_12_L19_35", _mk_adaptive_k(19, 35, 0.955, 12, 0.0))
-    _run_hooked("lcne_adaptive_k12_plus_g30_L19_35", _mk_adaptive_k(19, 35, 0.955, 12, 0.30))
+    _run_hooked("lcne_adaptive_k8_to_12_L00_39", _mk_adaptive_k(0, 39, 0.955, 12))
 
-    # 5. Trained BiCorticalVerticalMHC + SB8 Loop (if sidecar exists)
+    # 5. Trained BiCorticalVerticalMHC + TriPeak Loop (alone AND stacked with Wide-Basis Orthogonal Top-K!)
     if args.controller_pt.exists():
         ctrl = load_loop64_controller_from_sidecar(args.controller_pt, device=bundle.device, dtype=torch.bfloat16)
-        for cname, run_sb8, l_g, wk in (
-            ("bicortical_vertical_only", False, 0.0, 8),
-            ("bicortical_vertical_plus_sb8_2iter", True, 0.0, 8),
-            ("bicortical_sb8_plus_lcne30_k12", True, 0.30, 12),
+        for cname, run_sb8, tau_v, wk in (
+            ("bicortical_loop64_base_k8", False, 1.0, 8),
+            ("bicortical_tripeak_2iter_k8", True, 1.0, 8),
+            ("bicortical_tripeak_plus_k10", True, 1.0, 10),
+            ("bicortical_tripeak_plus_k12", True, 1.0, 12),
+            ("bicortical_tripeak_k12_tau115", True, 1.15, 12),
         ):
             ts = time.perf_counter()
             res = _eval_with_bicortical_controller(
-                bundle, ctrl, tok_ids_list, run_sb8_loop=run_sb8, sb8_iters=2, lcne_gain=l_g, wide_k=wk
+                bundle, ctrl, tok_ids_list, run_sb8_loop=run_sb8, sb8_iters=2, router_tau=tau_v, wide_k=wk
             )
             res["elapsed_s"] = round(time.perf_counter() - ts, 2)
             results[cname] = res
