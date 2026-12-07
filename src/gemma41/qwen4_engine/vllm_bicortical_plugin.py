@@ -58,8 +58,9 @@ class Qwen4BiCorticalRuntimeConfig:
     mp_trigger_threshold: float = 0.55
     free_energy_threshold: float = 0.55
     enable_sfa_hook: bool = True
-    lcne_gain: float = 0.0  # Phasic LC-NE entropy-adaptive router sharpening on L12..L35 (0.0 = off, 0.25..0.45 active)
-    lcne_entropy_floor: float = 0.88  # Normalized entropy H/ln(256) above which LC-NE arousal sharpens routing
+    lcne_gain: float = 0.0  # Phasic LC-NE entropy-adaptive router gain on L12..L35 (0.0 = off)
+    lcne_entropy_floor: float = 0.88
+    wide_basis_top_k: int = 0  # If >0 (e.g. 10 or 12), expands MoE Top-K via Q33 orthogonal wide-basis factoring!
     log_every: int = 500
 
     @classmethod
@@ -82,6 +83,7 @@ class Qwen4BiCorticalRuntimeConfig:
             enable_sfa_hook=os.environ.get("QWEN4_BICORTICAL_ENABLE_SFA", "1").strip() not in ("0", "false", "False"),
             lcne_gain=max(0.0, min(0.65, float(os.environ.get("QWEN4_LCNE_GAIN", "0.0")))),
             lcne_entropy_floor=max(0.5, min(0.98, float(os.environ.get("QWEN4_LCNE_ENTROPY_FLOOR", "0.88")))),
+            wide_basis_top_k=max(0, min(16, int(os.environ.get("QWEN4_WIDE_BASIS_TOP_K", "0")))),
             log_every=max(0, int(os.environ.get("QWEN4_BICORTICAL_LOG_EVERY", "500"))),
         )
 
@@ -107,11 +109,8 @@ def load_loop64_controller_from_sidecar(
     cur_sd = ctrl.state_dict()
     compat_sd = {k: v for k, v in raw_sd.items() if k in cur_sd and tuple(v.shape) == tuple(cur_sd[k].shape)}
     ctrl.load_state_dict(compat_sd, strict=False)
-    ctrl = ctrl.to(device=device)
-    # Keep linear weights in model dtype (BF16) for fast SM120 GEMM while keeping FP32 control scalars exact!
-    for m in ctrl.modules():
-        if isinstance(m, (nn.Linear, nn.GRUCell)):
-            m.to(dtype=dtype)
+    # Keep the tiny (~55 MB) controller in exact FP32 so Speculator/Bridge/VerticalMHC FP32 math has zero dtype mismatch!
+    ctrl = ctrl.to(device=device, dtype=torch.float32)
     ctrl.eval()
     for p in ctrl.parameters():
         p.requires_grad_(False)
@@ -428,9 +427,20 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
     orig_forward = q4_mod.Qwen4ExpModel.forward
 
     def _patched_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
-        orig_init(self, vllm_config=vllm_config, prefix=prefix)
         model_path = getattr(vllm_config.model_config, "model", None)
         rt_cfg = Qwen4BiCorticalRuntimeConfig.from_env(model_path)
+        if rt_cfg.wide_basis_top_k > 0:
+            hf_tc = getattr(vllm_config.model_config, "hf_text_config", None)
+            if hf_tc is not None and hasattr(hf_tc, "num_experts_per_tok"):
+                old_k = int(hf_tc.num_experts_per_tok)
+                if old_k != rt_cfg.wide_basis_top_k:
+                    hf_tc.num_experts_per_tok = int(rt_cfg.wide_basis_top_k)
+                    logger.info(
+                        "[Qwen4-BiCortical] Orthogonal Wide-Basis Top-K override: %d -> %d",
+                        old_k,
+                        rt_cfg.wide_basis_top_k,
+                    )
+        orig_init(self, vllm_config=vllm_config, prefix=prefix)
         self._bicortical_rt: Qwen4BiCorticalEngineRuntime | None = None
         if rt_cfg.mode == "off":
             return
