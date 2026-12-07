@@ -410,7 +410,8 @@ def run_tb41_single_task(
         built_agent = True
 
         # 2. Launch isolated agent container (0 access to tests/ or solution/)
-        mem_limit = f"{max(2048, min(16384, int(task['memory_mb'])))}m"
+        # Cap container RAM at 6144m so vLLM (CPU Engram + CUDA host) + container NEVER trips systemd-oomd on 62 GiB host!
+        mem_limit = f"{max(2048, min(6144, int(task['memory_mb'])))}m"
         r_ag = subprocess.run(
             _podman_cmd(
                 "run", "-d", "--name", agent_cid,

@@ -33,6 +33,10 @@ if [ "$MODE" = "adaptive_tripeak" ]; then
   # Sparse-active dynamic SB8 mask uses eager execution for exact per-token branching
   EXTRA_FLAGS+=(--enforce-eager)
 fi
+KV_OFFLOAD_GB="${VLLM_KV_OFFLOAD_GB:-12}"
+if [ "${KV_OFFLOAD_GB}" -gt 0 ]; then
+  EXTRA_FLAGS+=(--kv-offloading-size "${KV_OFFLOAD_GB}" --kv-offloading-backend native)
+fi
 
 echo "[serve_qwen4_vllm_bicortical] model=${MODEL_DIR} mode=${MODE} port=${PORT} PP=${VLLM_PP_LAYER_PARTITION:-29,11}"
 exec env -u PYTORCH_CUDA_ALLOC_CONF \
@@ -55,8 +59,6 @@ exec env -u PYTORCH_CUDA_ALLOC_CONF \
     --disable-flashinfer-autotune \
     --kv-cache-dtype fp8 \
     --attention-config.indexer_kv_dtype fp8 \
-    --kv-offloading-size 12 \
-    --kv-offloading-backend native \
     --limit-mm-per-prompt '{"image": 1, "video": 0}' \
     --engram-config '{"cpu_offload": true}' \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "index_share_for_mtp_iteration": true}' \
