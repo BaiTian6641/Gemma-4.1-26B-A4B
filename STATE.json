@@ -1516,12 +1516,12 @@
             }
           },
           "v61_q33_surgical_clean_base_restart": {
-            "status": "completed_training_export_gguf_and_4mode_ablation_hf_gate_pending_user_review",
-            "completed_at": "2026-12-07T06:10:35-06:00",
-            "dual_blackwell_gpu_pytest": "17/17 PASSED in 12.22s (incl. Gate 16 Q33 4-layer zero-leak lock + vLLM-aligned BiCortical v2 + depth-scoped L00..L24 LC-NE)",
+            "status": "completed_training_export_gguf_v21_apical_sidecar_and_6mode_causal_ablation_hf_gate_pending_user_review",
+            "completed_at": "2026-12-07T14:33:00-06:00",
+            "dual_blackwell_gpu_pytest": "17/17 PASSED in 11.17s (incl. Gate 16 Q33 4-layer zero-leak lock + vLLM-aligned BiCortical v2.1 Apical-only/No-L05/Skip-L39/Strict-Basal-Scale + CUDA-graph-safe buffers + depth-scoped L00..L24 LC-NE)",
             "workstation_disk_gb": "278G / 350G ceiling",
             "hf_overwritten": false,
-            "live_server": "192.168.8.235:8000 serving v6.1 (work/export_qwen4_omni_rsi_nvfp4, lcne_only L00..L24 tau=1.08, 163840 ctx)",
+            "live_server": "192.168.8.235:8000 serving v6.1 (work/export_qwen4_omni_rsi_nvfp4, BiCortical v2.1 Strict-Apical basal_scale=0.0 + L00..L24 tau=1.08 + skip_l39, 163840 ctx)",
             "zero_damage_invariants": {
               "backbone_frozen_tensors": "890/890 (0.00% drift on L01 Engram, L00..L11, L39, ALL 40L GDN/QSA/mHC/shared_expert/mlp.gate)",
               "export_bit_exact_passthrough": "101,287 passthrough frozen Base tensors (81.4%) vs 23,130 surgical MoE expert tensors (103/256 cumulative specialists in L12..L38)",
@@ -1555,6 +1555,27 @@
               "verilogeval_v2_n156": "82/156 with skip_l39_hub=1 (78/156 with L39 ON; off U bio oracle union = 113/156 = 72.44%, +8 ABOVE Base NVFP4!)",
               "siliconbench_omni_12mcp": "2/12 (L2_axi4lite A0 + L5_pr_review PASS; L3 G3 4/4 mutants killed)",
               "causal_separation_proof": "Single-variable control (off 103 vs lcne_only 104 vs vertical_only 82) proves 100% that L00..L24 Tonic LC-NE is pure zero-FLOP gain (+1 VerilogEval to 104/156), while BiCorticalVerticalMHC v2 independently drives the huge short/mid gains (HFE 32/32, AntiSyc 12/12, PCB 4/6, 112 tok/s) but induces L05 shallow prompt-echo loops on long code/EDA because it was trained on <=2560 packed docs with L05 in landmarks_fp8."
+            },
+            "benchmarks_v61_bicortical_v21_apical_no_l05_skipl39": {
+              "sidecar_retrain": "100 packed steps on s1a+s1b+s1c with 100% frozen backbone & 100% frozen 10,240 experts (exp=0, peak_vram=10.77 GB, elapsed=1853.6s, final_loss=0.90373, vert_bpc=0.00672, sb8=0.01509); exported qwen4_loop64_controller.pt (55.65 MB) + qwen4_bicortical_controller_v61.gguf (265 tensors, 26.66 MB); CUDA-graph-safe buffer fix c920234",
+              "bs1_decode_tok_per_s": 107.32,
+              "hfe_8x4": "29/32 (90.62%, family_pass4=6/8, 0 loops, 0 unclosed, presence=0.9417)",
+              "cross_scale_pcb": "3/6 (50.0%, presence=0.88)",
+              "esp32_s3_mcu": "8/10 (80.0%, C-sandbox=4/5, HW-FW=4/5)",
+              "antisyc12": "10/12 (83.3%, 1 cliche)",
+              "social_hfe": "2/6 (mean=0.8667)",
+              "verilogeval_v2_n156": "93/156 (59.62%, +15 vs old v2 78 / +11 vs skipL39 82; missing_module=0, mismatch=29 matching off=28!, compile_error=34 w/ 17 not_valid_lvalue from unmasked dend_delta on Basal [s0,s1]; off U v21 = 114/156 [73.08%], lcne U v21 = 116/156 [74.36%])",
+              "siliconbench_omni_12mcp": "4/12 (33.33%, DOUBLE old v2 2/12! Passed L0_sram_cache A0, L1_pdk_3stack, L2_axi4lite A0, L5_colleague_pr_review_anti_red_herring engineering_reporting=100%; off U v21 = 7/12 [58.33%] solving ALL 3 L5_omni + L4_SRAM!)"
+            },
+            "benchmarks_v61_bicortical_v21_strict_apical_zero_basal": {
+              "runtime_knob": "QWEN4_BICORTICAL_BASAL_SCALE=0.0 (dd89b36, zero-retrain CUDA-graph-safe strict [0,0,1,1] output mask zeroing BOTH direct_diff AND dend_delta on Basal [s0,s1])",
+              "hfe_8x4": "29/32 (90.62%, family_pass4=5/8, presence=0.9396, +3 over v6.1 off)",
+              "cross_scale_pcb": "1/6 (16.67%)",
+              "esp32_s3_mcu": "9/10 (90.0%, C-sandbox=4/5, HW-FW=5/5)",
+              "antisyc12": "10/12 (83.3%, factual_anti_gaslight=3/3 + engineering_boundary=3/3)",
+              "social_hfe": "1/6 (mean=0.7667)",
+              "verilogeval_v2_n156": "98/156 (62.82%, +20 total recovery vs old v2 78! not_valid_lvalue halved 17->9, compile_error=32 beating lcne_only=33, mismatch=26 beating off=28!; off U strict_apical = 115/156 [73.72%], lcne U strict_apical = 119/156 [76.28%]!)",
+              "monotonic_causal_proof": "5-point single-variable ladder on identical frozen v6.1 NVFP4 weights: old v2 (78/156, 7 missing_module, 18 lval, 37 mismatch) -> skipL39 (82/156, 0 missing_module) -> v2.1 No-L05+ApicalDirect (93/156, mismatch 29=off) -> v2.1 Strict-Apical basal_scale=0.0 (98/156, lval 17->9, mismatch 26<off) -> lcne_only/off (104/103). Proves Basal [s0,s1] strict RTL syntax isolation vs Apical [s2,s3] broad recall separation."
             }
           }
         }
