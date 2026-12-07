@@ -442,7 +442,7 @@ def _loocv_multiclass_acc(class_tensors: dict[str, torch.Tensor]) -> float:
 
 
 def preload_all_40_experts_to_single_gpu(bundle: Any) -> float:
-    """On 96-102 GB RTX PRO 6000 Blackwell, move ALL 40 NVFP4 3D expert banks directly onto `cuda:0` (~25 GB VRAM!)."""
+    """On 80-102 GB single GPU (A100/H100/RTX PRO 6000), move ALL 40 NVFP4 3D expert banks directly onto `cuda:0` (~25 GB VRAM!)."""
     dev = bundle.device
     for bank in bundle.moe_banks:
         if bank._packed_3d is None:
@@ -452,6 +452,25 @@ def preload_all_40_experts_to_single_gpu(bundle: Any) -> float:
         bank._packed_3d = tuple(t.to(dev, non_blocking=True) for t in bank._packed_3d)
     torch.cuda.synchronize(dev)
     return round(torch.cuda.memory_allocated(dev) / 1e9, 2)
+
+
+def preload_all_40_experts_dual_gpu(bundle: Any, split_layer: int = 16) -> tuple[float, float]:
+    """On Dual-Blackwell (24 GB `cuda:0` + 16 GB `cuda:1`), keep ALL 40 NVFP4 banks in GDDR7 (zero CPU streaming!)."""
+    dev0 = bundle.device
+    dev1 = torch.device("cuda:1")
+    for li, bank in enumerate(bundle.moe_banks):
+        target = dev0 if li < split_layer else dev1
+        if bank._packed_3d is None:
+            bank.compile_packed_3d_cache(release_dict=True)
+        bank.residency_device = target
+        bank.compute_device_override = target
+        bank._packed_3d = tuple(t.to(target, non_blocking=True) for t in bank._packed_3d)
+    torch.cuda.synchronize(dev0)
+    torch.cuda.synchronize(dev1)
+    return (
+        round(torch.cuda.memory_allocated(dev0) / 1e9, 2),
+        round(torch.cuda.memory_allocated(dev1) / 1e9, 2),
+    )
 
 
 @torch.no_grad()

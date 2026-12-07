@@ -31,7 +31,10 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from gemma41.common import atomic_write_json
 from gemma41.qwen4_engine import load_surgical_qwen4_nvfp4
-from gemma41.qwen4_engine.qwen4_social_hfe_probe import preload_all_40_experts_to_single_gpu
+from gemma41.qwen4_engine.qwen4_social_hfe_probe import (
+    preload_all_40_experts_dual_gpu,
+    preload_all_40_experts_to_single_gpu,
+)
 
 
 LONG_TAIL_PROBES: dict[str, list[str]] = {
@@ -85,6 +88,11 @@ def main() -> None:
     if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / 1e9) >= 38.0:
         vram_res = preload_all_40_experts_to_single_gpu(bundle)
         print(f"[DarkMatterTriage] Single-GPU Full-Resident Mode: ALL 40 layers on cuda:0 ({vram_res:.2f} GB)!", flush=True)
+    elif torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+        tot_gb = sum(torch.cuda.get_device_properties(i).total_memory / 1e9 for i in range(2))
+        if tot_gb >= 36.0:
+            v0, v1 = preload_all_40_experts_dual_gpu(bundle, split_layer=16)
+            print(f"[DarkMatterTriage] Dual-Blackwell Full-Resident Mode: L00..L15 on cuda:0 ({v0:.2f} GB) + L16..L39 on cuda:1 ({v1:.2f} GB)!", flush=True)
     lm = bundle.lm
     tok = bundle.tokenizer
     lm.eval()
