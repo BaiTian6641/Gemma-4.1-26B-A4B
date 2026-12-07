@@ -342,69 +342,75 @@ class Qwen4BiCorticalEngineRuntime:
         if trig_count == 0:
             return h_pass1_2d, {"triggered_ratio": 0.0, "iters": 0.0, "acc_mean": acc_mean, "bpc_err": bpc_mean}
 
-        # 2. Sparse-active SB8 micro-loop strictly on triggered tokens (0 compute wasted on calm tokens!)
-        active_idx = torch.nonzero(trigger_mask, as_tuple=False).squeeze(-1)
-        h_act = h_pass1_2d.index_select(0, active_idx)  # [M, 8192]
-        anc_act = h_sb8_anchor_2d.index_select(0, active_idx)
-        top_act = h_act.clone()
-        z_act = z_thal_3d.squeeze(0).index_select(0, active_idx) if z_thal_3d is not None else None
-
-        # Narrow Pass-1 SFA indices to triggered subset so scatter_add matches [M, 256]
+        # 2. Sparse-active SB8 micro-loop strictly on triggered tokens (chunked at 512 tokens to bound prefill/profile VRAM!)
+        active_idx_all = torch.nonzero(trigger_mask, as_tuple=False).squeeze(-1)
+        h_out = h_pass1_2d.clone()
         saved_fired = self._fired_by_layer
-        sub_fired: dict[int, list[torch.Tensor]] = {}
-        for li in range(mp_s, mp_e + 1):
-            if li in saved_fired and saved_fired[li]:
-                sub_fired[li] = [t.index_select(0, active_idx) for t in saved_fired[li] if t.shape[0] == n_tok]
-        self._fired_by_layer = sub_fired
-
-        surv = torch.ones((active_idx.shape[0],), dtype=torch.float32, device=h_act.device)
-        alive = torch.ones((active_idx.shape[0],), dtype=torch.bool, device=h_act.device)
-        iters_ran = 0
+        iters_ran_max = 0
         q_thresh = float(cfg.mp_halt_threshold)
+        chunk_tok = 512
 
         try:
             self._active_pass_idx = 3
-            for it_idx in range(self.rt_cfg.sb8_max_iters):
-                if not bool(alive.any()):
-                    break
-                h_prev = h_act
-                self._active_thal_flat = z_act
-                h_in_3d = ctrl.bridge_mp.prepare_reentry(anc_act.unsqueeze(0), h_act.unsqueeze(0), bac_trunk=ctrl.bac_trunk)
-                if ctrl.cortical_vertical_mhc is not None:
-                    h_in_3d = ctrl.cortical_vertical_mhc.forward_top_down(h_in_3d, top_act.unsqueeze(0), hub_idx=8)
-                if it_idx < ctrl.mp_iter_phase_emb.shape[0]:
-                    h_in_3d = h_in_3d + ctrl.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_in_3d.dtype)
-                h_run = h_in_3d.squeeze(0)
+            for c0 in range(0, int(active_idx_all.shape[0]), chunk_tok):
+                active_idx = active_idx_all[c0 : c0 + chunk_tok]
+                h_act = h_pass1_2d.index_select(0, active_idx)  # [M, 8192]
+                anc_act = h_sb8_anchor_2d.index_select(0, active_idx)
+                top_act = h_act.clone()
+                z_act = z_thal_3d.squeeze(0).index_select(0, active_idx) if z_thal_3d is not None else None
+
+                sub_fired: dict[int, list[torch.Tensor]] = {}
                 for li in range(mp_s, mp_e + 1):
-                    h_run = self._run_stateless_moe_layer(layers[li], h_run)
-                h_merged = ctrl.bridge_mp.merge_output(h_act.unsqueeze(0), h_run.unsqueeze(0)).squeeze(0)
-                h_act = torch.where(alive.unsqueeze(-1), h_merged, h_act)
-                iters_ran += 1
+                    if li in saved_fired and saved_fired[li]:
+                        sub_fired[li] = [t.index_select(0, active_idx) for t in saved_fired[li] if t.shape[0] == n_tok]
+                self._fired_by_layer = sub_fired
 
-                if ctrl.thalamic_bus is not None and z_act is not None:
-                    z_act = ctrl.thalamic_bus.update_state(h_act.unsqueeze(0), z_act.unsqueeze(0)).squeeze(0)
+                surv = torch.ones((active_idx.shape[0],), dtype=torch.float32, device=h_act.device)
+                alive = torch.ones((active_idx.shape[0],), dtype=torch.bool, device=h_act.device)
+                iters_ran = 0
 
-                if it_idx + 1 < self.rt_cfg.sb8_max_iters:
-                    rel_t = (h_act - h_prev).float().norm(dim=-1) / h_prev.float().norm(dim=-1).clamp_min(1e-6)
-                    log_rho = torch.log(rel_t + 1e-6).view(1, -1, 1)
-                    lam_t = ctrl.ouro_qexit.hazard(
-                        (h_act - anc_act).unsqueeze(0),
-                        z_act.unsqueeze(0) if z_act is not None else None,
-                        log_rho,
-                    ).squeeze(0)
-                    surv = surv * (1.0 - lam_t)
-                    alive = alive & ((1.0 - surv) < q_thresh)
+                for it_idx in range(self.rt_cfg.sb8_max_iters):
+                    if not bool(alive.any()):
+                        break
+                    h_prev = h_act
+                    self._active_thal_flat = z_act
+                    h_in_3d = ctrl.bridge_mp.prepare_reentry(anc_act.unsqueeze(0), h_act.unsqueeze(0), bac_trunk=ctrl.bac_trunk)
+                    if ctrl.cortical_vertical_mhc is not None:
+                        h_in_3d = ctrl.cortical_vertical_mhc.forward_top_down(h_in_3d, top_act.unsqueeze(0), hub_idx=8)
+                    if it_idx < ctrl.mp_iter_phase_emb.shape[0]:
+                        h_in_3d = h_in_3d + ctrl.mp_iter_phase_emb[it_idx].view(1, 1, -1).to(dtype=h_in_3d.dtype)
+                    h_run = h_in_3d.squeeze(0)
+                    for li in range(mp_s, mp_e + 1):
+                        h_run = self._run_stateless_moe_layer(layers[li], h_run)
+                    h_merged = ctrl.bridge_mp.merge_output(h_act.unsqueeze(0), h_run.unsqueeze(0)).squeeze(0)
+                    h_act = torch.where(alive.unsqueeze(-1), h_merged, h_act)
+                    iters_ran += 1
+
+                    if ctrl.thalamic_bus is not None and z_act is not None:
+                        z_act = ctrl.thalamic_bus.update_state(h_act.unsqueeze(0), z_act.unsqueeze(0)).squeeze(0)
+
+                    if it_idx + 1 < self.rt_cfg.sb8_max_iters:
+                        rel_t = (h_act - h_prev).float().norm(dim=-1) / h_prev.float().norm(dim=-1).clamp_min(1e-6)
+                        log_rho = torch.log(rel_t + 1e-6).view(1, -1, 1)
+                        lam_t = ctrl.ouro_qexit.hazard(
+                            (h_act - anc_act).unsqueeze(0),
+                            z_act.unsqueeze(0) if z_act is not None else None,
+                            log_rho,
+                        ).squeeze(0)
+                        surv = surv * (1.0 - lam_t)
+                        alive = alive & ((1.0 - surv) < q_thresh)
+
+                iters_ran_max = max(iters_ran_max, iters_ran)
+                h_out.index_copy_(0, active_idx, h_act)
         finally:
             self._active_pass_idx = 1
             self._active_thal_flat = None
             self._fired_by_layer = saved_fired
 
-        self.sb8_total_iters += iters_ran
-        h_out = h_pass1_2d.clone()
-        h_out.index_copy_(0, active_idx, h_act)
+        self.sb8_total_iters += iters_ran_max
         return h_out, {
             "triggered_ratio": trig_count / max(1, n_tok),
-            "iters": float(iters_ran),
+            "iters": float(iters_ran_max),
             "acc_mean": acc_mean,
             "bpc_err": bpc_mean,
         }

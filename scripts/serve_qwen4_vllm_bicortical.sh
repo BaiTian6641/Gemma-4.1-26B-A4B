@@ -45,7 +45,7 @@ exec env -u PYTORCH_CUDA_ALLOC_CONF \
     --trust-remote-code \
     --enable-prefix-caching \
     --pipeline-parallel-size 2 \
-    --max-model-len 262144 \
+    --max-model-len "${VLLM_MAX_MODEL_LEN:-163840}" \
     --max-num-seqs 8 \
     --max-num-batched-tokens 4096 \
     --gpu-memory-utilization 0.92 \
