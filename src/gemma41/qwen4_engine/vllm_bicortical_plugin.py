@@ -529,15 +529,20 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         rt.calls += 1
         _dbg = rt.calls == 1
         if _dbg:
+            import faulthandler, sys
+            faulthandler.dump_traceback_later(20, file=sys.stderr)
             print(
                 f"[Qwen4-BiCortical][DBG] enter forward layers=[{self.start_layer}..{self.end_layer}) "
                 f"pos={tuple(positions.shape)} it_keys={list(intermediate_tensors.tensors.keys()) if intermediate_tensors is not None else None}",
                 flush=True,
             )
         try:
-            return _patched_forward_body(
+            out_res = _patched_forward_body(
                 self, rt, _dbg, input_ids, positions, intermediate_tensors, inputs_embeds, query_start_loc, ngram_context, deepstack_input_embeds
             )
+            if _dbg:
+                faulthandler.cancel_dump_traceback_later()
+            return out_res
         except Exception:
             import traceback
             print(f"[Qwen4-BiCortical][ERROR] Exception in layers=[{self.start_layer}..{self.end_layer}):\n{traceback.format_exc()}", flush=True)
@@ -615,6 +620,8 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         mp_start = rt.ctrl.cfg.math_physics_subloop[0] if rt.ctrl.cfg.math_physics_subloop else 32
 
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
+            if _dbg and self.start_layer > 0:
+                print(f"[Qwen4-BiCortical][DBG] PP1 start layer {layer_idx} dev={hidden_states.device}", flush=True)
             last_layer = layer
             if layer_idx == mp_start:
                 if block_output is not None:
