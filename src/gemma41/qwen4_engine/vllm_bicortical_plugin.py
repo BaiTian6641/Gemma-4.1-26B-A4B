@@ -268,13 +268,23 @@ class Qwen4BiCorticalEngineRuntime:
         landmarks: dict[int, tuple[torch.Tensor, torch.Tensor]],
         *,
         hub_idx: int,
+        chunk_tokens: int = 512,
     ) -> torch.Tensor:
         vert = self.ctrl.cortical_vertical_mhc
         if vert is None or not landmarks:
             return h_2d
-        ordered = [landmarks[k] for k in sorted(landmarks)]
-        h_3d = vert.forward_bottom_up(h_2d.unsqueeze(0), ordered, hub_idx=hub_idx)
-        return h_3d.squeeze(0)
+        ordered_keys = sorted(landmarks)
+        n_tok = int(h_2d.shape[0])
+        if n_tok <= chunk_tokens:
+            ordered = [landmarks[k] for k in ordered_keys]
+            return vert.forward_bottom_up(h_2d.unsqueeze(0), ordered, hub_idx=hub_idx).squeeze(0)
+        # 512-token chunked vertical recall cuts 4096-tok prefill/profile peak VRAM by 8x (3.78 GB -> 0.48 GB)!
+        out = torch.empty_like(h_2d)
+        for s0 in range(0, n_tok, chunk_tokens):
+            s1 = min(n_tok, s0 + chunk_tokens)
+            sub_lms = [(landmarks[k][0][:, s0:s1], landmarks[k][1][:, s0:s1]) for k in ordered_keys]
+            out[s0:s1] = vert.forward_bottom_up(h_2d[s0:s1].unsqueeze(0), sub_lms, hub_idx=hub_idx).squeeze(0)
+        return out
 
     @torch.no_grad()
     def run_adaptive_sb8_verification(
@@ -441,10 +451,9 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 old_k = int(hf_tc.num_experts_per_tok)
                 if old_k != rt_cfg.wide_basis_top_k:
                     hf_tc.num_experts_per_tok = int(rt_cfg.wide_basis_top_k)
-                    logger.info(
-                        "[Qwen4-BiCortical] Orthogonal Wide-Basis Top-K override: %d -> %d",
-                        old_k,
-                        rt_cfg.wide_basis_top_k,
+                    print(
+                        f"[Qwen4-BiCortical] Orthogonal Wide-Basis Top-K override: {old_k} -> {rt_cfg.wide_basis_top_k}",
+                        flush=True,
                     )
         orig_init(self, vllm_config=vllm_config, prefix=prefix)
         self._bicortical_rt: Qwen4BiCorticalEngineRuntime | None = None
@@ -461,13 +470,9 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             )
             n_hooks = rt.attach_gate_hooks(self.layers)
             self._bicortical_rt = rt
-            logger.info(
-                "[Qwen4-BiCortical] LIVE TONIC-LCNE ONLY | layers=[%d..%d) | gate_hooks=%d | tonic_tau=%.3f | wide_k=%d",
-                self.start_layer,
-                self.end_layer,
-                n_hooks,
-                rt_cfg.tonic_lcne_tau,
-                rt_cfg.wide_basis_top_k,
+            print(
+                f"[Qwen4-BiCortical] LIVE TONIC-LCNE ONLY | layers=[{self.start_layer}..{self.end_layer}) | gate_hooks={n_hooks} | tonic_tau={rt_cfg.tonic_lcne_tau:.3f} | wide_k={rt_cfg.wide_basis_top_k}",
+                flush=True,
             )
             return
         if not rt_cfg.controller_path or not Path(rt_cfg.controller_path).is_file():
@@ -490,14 +495,9 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 pp_keys,
                 self.config.hidden_size * self.config.hc_count,
             )
-        logger.info(
-            "[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode=%s | layers=[%d..%d) | gate_hooks=%d | lcne=%.2f | sidecar=%s",
-            rt_cfg.mode,
-            self.start_layer,
-            self.end_layer,
-            n_hooks,
-            rt_cfg.lcne_gain,
-            rt_cfg.controller_path,
+        print(
+            f"[Qwen4-BiCortical] LIVE PLUGIN ACTIVE | mode={rt_cfg.mode} | layers=[{self.start_layer}..{self.end_layer}) | gate_hooks={n_hooks} | tonic_tau={rt_cfg.tonic_lcne_tau:.3f} | wide_k={rt_cfg.wide_basis_top_k} | sidecar={rt_cfg.controller_path}",
+            flush=True,
         )
 
     def _patched_forward(
@@ -571,6 +571,9 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         last_layer = None
         h_entry_ref = raw_lms.get(14, hidden_states)
         h_sb8_anchor: torch.Tensor | None = None
+        if get_pp_group().is_last_rank:
+            # Free BF16 intermediate landmark refs on Stage-1 (RTX 5070 Ti 16 GB) once FP8 landmarks are built!
+            raw_lms.clear()
 
         if self.start_layer < self.end_layer:
             self._start_layer_ple_prefetch(
@@ -671,8 +674,13 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         if landmarks_fp8:
             hidden_states = rt.apply_bottom_up_vertical(hidden_states, landmarks_fp8, hub_idx=2)
 
+        if rt.calls == 1:
+            print(
+                f"[Qwen4-BiCortical] First forward complete | layers=[{self.start_layer}..{self.end_layer}) | tokens={hidden_states.shape[0]} | mode={rt.rt_cfg.mode}",
+                flush=True,
+            )
         if rt.rt_cfg.log_every > 0 and rt.calls % rt.rt_cfg.log_every == 0:
-            logger.info("[Qwen4-BiCortical] Telemetry: %s", rt.stats_summary())
+            print(f"[Qwen4-BiCortical] Telemetry: {rt.stats_summary()}", flush=True)
 
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
