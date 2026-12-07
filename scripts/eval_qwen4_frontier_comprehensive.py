@@ -135,7 +135,7 @@ def extract_mcq_letter(text: str, valid_letters: str = "ABCD") -> str | None:
         rf"(?i)final\s+answer\s*[:：]\s*\(?\s*\*?\*?\s*({vset})\s*\*?\*?\)?(?:\b|[^A-Za-z])",
         rf"(?i)exact\s+answer\s*[:：]\s*\(?\s*\*?\*?\s*({vset})\s*\*?\*?\)?(?:\b|[^A-Za-z])",
         rf"(?i)(?:the\s+)?(?:correct\s+)?answer\s*(?:is|:|：)\s*\(?\s*\*?\*?\s*({vset})\s*\*?\*?\)?(?:\b|[^A-Za-z])",
-        rf"\\boxed\{{\s*(?:\\text\{{)?\(?({vset})\)?\}?\s*\}}",
+        rf"\\boxed\{{\s*(?:\\text\{{)?\(?({vset})\)?\}}?\s*\}}",
         rf"(?m)^\s*\(?({vset})\)?[.)]?\s*$",
     ]
     for pat in patterns:
