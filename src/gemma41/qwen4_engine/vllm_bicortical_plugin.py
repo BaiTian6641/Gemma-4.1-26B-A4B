@@ -527,6 +527,13 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
         rt._fired_by_layer.clear()
         rt._active_thal_flat = None
         rt.calls += 1
+        _dbg = rt.calls == 1
+        if _dbg:
+            print(
+                f"[Qwen4-BiCortical][DBG] enter forward layers=[{self.start_layer}..{self.end_layer}) "
+                f"pos={tuple(positions.shape)} it_keys={list(intermediate_tensors.tensors.keys()) if intermediate_tensors is not None else None}",
+                flush=True,
+            )
 
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -644,19 +651,25 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
                 if rt.ctrl.thalamic_bus is not None and z_thal_3d is not None:
                     z_thal_3d = rt.ctrl.thalamic_bus.update_state(hidden_states.unsqueeze(0), z_thal_3d)
             if layer_idx == 35:
+                if _dbg:
+                    print(f"[Qwen4-BiCortical][DBG] L35 before vertical lms={sorted(landmarks_fp8.keys())} h={tuple(hidden_states.shape)}", flush=True)
                 if landmarks_fp8:
                     hidden_states = rt.apply_bottom_up_vertical(hidden_states, landmarks_fp8, hub_idx=1)
                 landmarks_fp8[35] = _quantize_landmark_fp8(hidden_states.unsqueeze(0))
                 if rt.ctrl.thalamic_bus is not None and z_thal_3d is not None:
                     z_thal_3d = rt.ctrl.thalamic_bus.update_state(hidden_states.unsqueeze(0), z_thal_3d)
+                if _dbg:
+                    print(f"[Qwen4-BiCortical][DBG] L35 before SB8 mode={rt.rt_cfg.mode}", flush=True)
                 # Zero-KV/SSM-Mutation ACC + Free-Energy gated SB8 verification micro-loop (100% on RTX 5070 Ti!)
-                hidden_states, _ = rt.run_adaptive_sb8_verification(
+                hidden_states, _sb8_info = rt.run_adaptive_sb8_verification(
                     layers=self.layers,
                     h_pass1_2d=hidden_states,
                     h_sb8_anchor_2d=h_sb8_anchor if h_sb8_anchor is not None else hidden_states,
                     h_entry_ref_2d=h_entry_ref,
                     z_thal_3d=z_thal_3d,
                 )
+                if _dbg:
+                    print(f"[Qwen4-BiCortical][DBG] L35 after SB8 info={_sb8_info}", flush=True)
 
         if not get_pp_group().is_last_rank:
             if last_layer is not None and block_output is not None:
@@ -664,6 +677,8 @@ def register_qwen4_bicortical_vllm_plugin() -> bool:
             payload = {"hidden_states": hidden_states}
             for li_k, t_name in _PP_ALL_LANDMARKS:
                 payload[t_name] = raw_lms.get(li_k, hidden_states)
+            if _dbg:
+                print(f"[Qwen4-BiCortical][DBG] PP0 return IntermediateTensors keys={list(payload.keys())}", flush=True)
             return IntermediateTensors(payload)
 
         # Materialize L39 Coda output -> apply final Bottom-Up Vertical Column recall (hub_idx=2) -> feed final_mixer & MTP-3!
