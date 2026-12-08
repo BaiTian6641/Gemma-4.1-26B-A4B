@@ -766,7 +766,15 @@ def run_tb41_single_task(
 
         mem_limit = f"{max(2048, min(6144, int(task['memory_mb'])))}m"
         r_ag = subprocess.run(
-            _podman_cmd("run", "-d", "--name", agent_cid, f"--memory={mem_limit}", agent_img, "sleep", "7200"),
+            _podman_cmd(
+                "run", "-d", "--name", agent_cid, f"--memory={mem_limit}",
+                "-e", "PIP_NO_CACHE_DIR=1",
+                "-e", "TMPDIR=/var/tmp",
+                "-e", "OMP_NUM_THREADS=2",
+                "-e", "OPENBLAS_NUM_THREADS=2",
+                "-e", "MKL_NUM_THREADS=2",
+                agent_img, "sleep", "7200",
+            ),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -853,6 +861,10 @@ def run_tb41_single_task(
                 _podman_cmd(
                     "run", "-d", "--name", ver_cid,
                     f"--memory={mem_limit}",
+                    "-e", "PIP_NO_CACHE_DIR=1",
+                    "-e", "TMPDIR=/var/tmp",
+                    "-e", "OMP_NUM_THREADS=2",
+                    "-e", "OPENBLAS_NUM_THREADS=2",
                     "-v", f"{log_dir}:/logs/verifier:Z",
                     target_ver_img, "sleep", "1800",
                 ),
