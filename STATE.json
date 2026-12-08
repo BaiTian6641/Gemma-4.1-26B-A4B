@@ -1521,7 +1521,7 @@
             "dual_blackwell_gpu_pytest": "17/17 PASSED in 11.17s (incl. Gate 16 Q33 4-layer zero-leak lock + vLLM-aligned BiCortical v2.1 Apical-only/No-L05/Skip-L39/Strict-Basal-Scale + CUDA-graph-safe buffers + depth-scoped L00..L24 LC-NE)",
             "workstation_disk_gb": "278G / 350G ceiling",
             "hf_overwritten": false,
-            "live_server": "192.168.8.235:8000 serving v6.1 off (work/export_qwen4_omni_rsi_nvfp4, VLLM_KV_OFFLOAD_GB=0, 65536 ctx, MTP-3)",
+            "live_server": "192.168.8.235:8000 serving v6.1 off (work/export_qwen4_omni_rsi_nvfp4, VLLM_KV_OFFLOAD_GB=0, 98304 ctx, MTP-3)",
             "zero_damage_invariants": {
               "backbone_frozen_tensors": "890/890 (0.00% drift on L01 Engram, L00..L11, L39, ALL 40L GDN/QSA/mHC/shared_expert/mlp.gate)",
               "export_bit_exact_passthrough": "101,287 passthrough frozen Base tensors (81.4%) vs 23,130 surgical MoE expert tensors (103/256 cumulative specialists in L12..L38)",
@@ -1614,6 +1614,23 @@
                   "base": "2/20 (10.0%, patch_applied=5, passed flasks-5014 & sklearn-15100; 13 empty_patch + 2 matplotlib image pull errs)",
                   "v61_off": "1/20 (5.0%, patch_applied=4, passed sklearn-15100; 14 empty_patch + 2 matplotlib image pull errs)",
                   "diagnosed_bottleneck": "Legacy Gemma text-prompt SWE harness caused 13-14/20 empty_patch on both models; upgrading to native multi-turn OpenAI tool_calls will unlock real SWE-bench ceiling"
+                }
+              },
+              "frontier_32k_minimal_friction_native4tool_v61_off": {
+                "completed_at": "2026-12-08T17:40:00-06:00",
+                "commits": ["ae1fa96", "74ecb70"],
+                "harness_upgrades": "32K (32768) reasoning cap across all Tier A & Tier B suites; native 4-tool multi-turn OpenAI tool_calls (run_bash, view_file, str_replace_edit, finish); 96K ctx dynamic guard; TMPDIR=/var/tmp PIP_NO_CACHE_DIR=1 eliminating Fedora tmpfs oomd",
+                "reports_dir": "work/reports/frontier_32k/",
+                "tier_a_32k_v61_off": {
+                  "gpqa_diamond_n198": "83.84% (166/198, +8.59% / +17 vs 8K; 17 trunc, 6487 tok, 91.7% on completed!)",
+                  "aime_2025_n30": "90.00% (27/30, +26.67% / +8 vs 12K; 3 trunc, 10405 tok, 27/27=100.0% ZERO WRONG on completed!)",
+                  "aime_2026_n30": "76.67% (23/30, +3.34% / +1 vs 12K; 5 trunc, 9777 tok, 23/25=92.0% on completed!)",
+                  "livecodebench_v6_2025_n175": "58.86% (103/175, +17.72% / +31 vs 8K; Easy 40/43=93.0%, Med 38/52=73.1%, Hard 25/80=31.3% [3.6x jump!]; 53 trunc, 103/122=84.4% on completed)",
+                  "4suite_reasoning_macro": "77.34% (+14.08% vs 63.26% at 8K/12K)"
+                },
+                "tier_b_32k_native4tool_v61_off": {
+                  "swebench_verified_n20_40turns": "10/20 (50.0% overall, 10/18=55.6% on runnable containers — 10x jump vs 1/20 old text harness!; patch_applied=15/18=83.3%; solved across 9 repos: astropy-13453, django-14559, seaborn-3069, flask-5014, xarray-3305, pylint-4661, sklearn-15100, sympy-24066, xarray-3677, pytest-10081; 2 matplotlib rootless subuid pull errs)",
+                  "terminal_bench_4_1_60turns_13of14": "0/13 strict reward (stopped before task 14/14 per user request; 0 OOM after TMPDIR=/var/tmp fix; 0 premature turn 2-3 exits; strong partial passes: mvcc-lsm-compaction 11/15, vpp-loss-divergence 4/5, takens-embedding-lean 5/9)"
                 }
               }
             }
