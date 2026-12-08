@@ -101,3 +101,21 @@ def test_tb41_reward_parser(tmp_path: Path) -> None:
         {"source": "/usr/local/lib/pkg", "exclude": ["./skip.py", "__pycache__"]},
     ])
     assert len(norm) == 2 and norm[0]["source"] == "/app/out.json" and norm[1]["exclude"] == ["./skip.py", "__pycache__"]
+
+    # Verify SWE-bench Docker Hub fallback image naming (fixes matplotlib GHCR pull failures)
+    cands = tb.swebench_candidate_images("matplotlib__matplotlib-25479")
+    assert cands[0] == "ghcr.io/epoch-research/swe-bench.eval.x86_64.matplotlib__matplotlib-25479:latest"
+    assert cands[1] == "docker.io/swebench/sweb.eval.x86_64.matplotlib_1776_matplotlib-25479:latest"
+
+    # Verify 32K dynamic context guard preserves full 32768 budget on short histories and compacts safely on huge histories
+    short_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "solve"}]
+    _, cap_short = tb.prepare_context_and_max_tokens(short_msgs, max_tokens_per_turn=32768, max_model_len=98304)
+    assert cap_short == 32768
+
+    huge_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+    for i in range(40):
+        huge_msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "x" * 6000})
+    comp_msgs, cap_huge = tb.prepare_context_and_max_tokens(huge_msgs, max_tokens_per_turn=32768, max_model_len=98304)
+    assert 2048 <= cap_huge <= 32768
+    assert tb._estimate_messages_tokens(comp_msgs) + cap_huge <= 98304
+    assert {t["function"]["name"] for t in tb.AGENT_TOOLS} == {"run_bash", "view_file", "str_replace_edit", "finish"}

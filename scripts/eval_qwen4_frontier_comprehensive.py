@@ -78,7 +78,7 @@ def call_vllm_chat(
     temperature: float = 0.6,
     top_p: float = 0.95,
     top_k: int = 20,
-    timeout_s: float = 360.0,
+    timeout_s: float = 900.0,
     retries: int = 3,
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + "/chat/completions"
@@ -570,7 +570,7 @@ def evaluate_single_item(
             base_url=base_url,
             model=model,
             messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": item["question"]}],
-            max_tokens=max_tokens_override or 8192,
+            max_tokens=max_tokens_override or 32768,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -597,7 +597,7 @@ def evaluate_single_item(
             base_url=base_url,
             model=model,
             messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": item["problem"]}],
-            max_tokens=max_tokens_override or 12288,
+            max_tokens=max_tokens_override or 32768,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -637,7 +637,7 @@ def evaluate_single_item(
                 {"role": "system", "content": "You are an expert competitive programmer writing fast, bug-free Python 3."},
                 {"role": "user", "content": user_p},
             ],
-            max_tokens=max_tokens_override or 8192,
+            max_tokens=max_tokens_override or 32768,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -663,7 +663,7 @@ def evaluate_single_item(
             base_url=base_url,
             model=model,
             messages=[{"role": "user", "content": item["prompt"]}],
-            max_tokens=max_tokens_override or 4096,
+            max_tokens=max_tokens_override or 32768,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -700,7 +700,7 @@ def evaluate_single_item(
                 {"role": "system", "content": "You are an expert across science, math, engineering, law, and humanities."},
                 {"role": "user", "content": user_p},
             ],
-            max_tokens=max_tokens_override or 4096,
+            max_tokens=max_tokens_override or 32768,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -778,7 +778,7 @@ def main() -> None:
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
-    ap.add_argument("--max-tokens-override", type=int, default=None)
+    ap.add_argument("--max-tokens-override", type=int, default=32768)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--export-blocklist", type=Path, default=None)
     ap.add_argument("--out-json", type=Path, required=True)
@@ -872,7 +872,12 @@ def main() -> None:
                 "model_label": args.model_label,
                 "model": args.model,
                 "seed": args.seed,
-                "sampling": {"temperature": args.temperature, "top_p": args.top_p, "top_k": args.top_k},
+                "sampling": {
+                    "temperature": args.temperature,
+                    "top_p": args.top_p,
+                    "top_k": args.top_k,
+                    "max_tokens_cap": args.max_tokens_override or 32768,
+                },
                 "elapsed_s": round(time.perf_counter() - t0_all, 1),
                 "macro_accuracy": macro,
                 "summaries": summaries,
