@@ -1521,7 +1521,7 @@
             "dual_blackwell_gpu_pytest": "17/17 PASSED in 11.17s (incl. Gate 16 Q33 4-layer zero-leak lock + vLLM-aligned BiCortical v2.1 Apical-only/No-L05/Skip-L39/Strict-Basal-Scale + CUDA-graph-safe buffers + depth-scoped L00..L24 LC-NE)",
             "workstation_disk_gb": "278G / 350G ceiling",
             "hf_overwritten": false,
-            "live_server": "192.168.8.235:8000 serving v6.1 (work/export_qwen4_omni_rsi_nvfp4, BiCortical v2.1 Strict-Apical basal_scale=0.0 + L00..L24 tau=1.08 + skip_l39, 163840 ctx)",
+            "live_server": "192.168.8.235:8000 serving v6.1 off (work/export_qwen4_omni_rsi_nvfp4, VLLM_KV_OFFLOAD_GB=0, 65536 ctx, MTP-3)",
             "zero_damage_invariants": {
               "backbone_frozen_tensors": "890/890 (0.00% drift on L01 Engram, L00..L11, L39, ALL 40L GDN/QSA/mHC/shared_expert/mlp.gate)",
               "export_bit_exact_passthrough": "101,287 passthrough frozen Base tensors (81.4%) vs 23,130 surgical MoE expert tensors (103/256 cumulative specialists in L12..L38)",
@@ -1576,6 +1576,46 @@
               "social_hfe": "1/6 (mean=0.7667)",
               "verilogeval_v2_n156": "98/156 (62.82%, +20 total recovery vs old v2 78! not_valid_lvalue halved 17->9, compile_error=32 beating lcne_only=33, mismatch=26 beating off=28!; off U strict_apical = 115/156 [73.72%], lcne U strict_apical = 119/156 [76.28%]!)",
               "monotonic_causal_proof": "5-point single-variable ladder on identical frozen v6.1 NVFP4 weights: old v2 (78/156, 7 missing_module, 18 lval, 37 mismatch) -> skipL39 (82/156, 0 missing_module) -> v2.1 No-L05+ApicalDirect (93/156, mismatch 29=off) -> v2.1 Strict-Apical basal_scale=0.0 (98/156, lval 17->9, mismatch 26<off) -> lcne_only/off (104/103). Proves Basal [s0,s1] strict RTL syntax isolation vs Apical [s2,s3] broad recall separation."
+            },
+            "frontier_comprehensive_8suite_benchmarks_base_vs_v61": {
+              "completed_at": "2026-12-07T22:04:00-06:00",
+              "harnesses": [
+                "src/gemma41/ifeval_verifiers.py (25 deterministic Google IFEval rules)",
+                "scripts/eval_qwen4_frontier_comprehensive.py (Tier A: GPQA Diamond, AIME 25/26, LiveCodeBench v6, IFEval, MMLU-Pro)",
+                "scripts/eval_terminal_bench_41_openai.py (Tier B: Terminal-Bench 4.1 v4.1.0 2-container RewardKit + SWE-bench Verified Podman)",
+                "tests/test_frontier_comprehensive_benchmarks.py (3/3 passed)"
+              ],
+              "zero_contamination_blocklists": [
+                "work/contamination_blocklists/frontier_tier_a_blocklist.json (1,254 SHA256 hashes + prefixes)",
+                "work/contamination_blocklists/terminal_bench_41_blocklist.json (v4.1.0 canary + task IDs)",
+                "work/contamination_blocklists/swebench_verified_blocklist.json (20 instance IDs)"
+              ],
+              "tier_a_1254_items_head_to_head": {
+                "gpqa_diamond_n198": {"base": "70.71% (140/198, 44 trunc, 3130 tok)", "v61_off": "75.25% (149/198, 39 trunc, 3100 tok, 93.7% on completed)", "delta": "+4.54% (+9)", "union": "155/198 (78.3%)"},
+                "aime_2026_n30": {"base": "66.67% (20/30, 8 trunc, 6222 tok)", "v61_off": "73.33% (22/30, 7 trunc, 5941 tok, 95.7% on completed)", "delta": "+6.66% (+2)", "union": "24/30 (80.0%)"},
+                "mmlu_pro_n280_14domains": {"base": "79.29% (222/280, 19 trunc, 933 tok)", "v61_off": "81.07% (227/280, 16 trunc, 922 tok)", "delta": "+1.78% (+5)", "union": "231/280 (82.5%)"},
+                "ifeval_n541": {"base": "78.93% strict / 82.26% loose / 87.05% loose_inst", "v61_off": "76.89% strict / 81.15% loose / 86.45% loose_inst", "delta": "-2.04% strict (-1.11% loose)", "union": "466/541 (86.1%)"},
+                "livecodebench_v6_2025_n175": {"base": "46.86% (82/175, E42/M28/H12, 79 trunc)", "v61_off": "41.14% (72/175, E39/M26/H7, 84 trunc, 79.1% on completed)", "delta": "-5.72% (-10)", "union": "89/175 (50.9%)"},
+                "aime_2025_n30": {"base": "83.33% (25/30, 5 trunc, 5730 tok)", "v61_off": "63.33% (19/30, 9 trunc, 6147 tok, 90.5% on completed)", "delta": "-20.00% (-6)", "union": "25/30 (83.3%)"},
+                "overall_micro_1254": {"base": "73.05% (916/1254)", "v61_off": "72.17% (905/1254)", "delta": "-0.88%"},
+                "overall_macro_6suites": {"base": "70.97%", "v61_off": "68.50%", "delta": "-2.47%"}
+              },
+              "tier_b_containerized_agents": {
+                "terminal_bench_4_1_v410_n14_7domains": {
+                  "v61_off": "0/14 strict reward (0 build errors, 0 OOM, 14/14 2-container RewardKit verified)",
+                  "notable_partial_passes": [
+                    "mvcc-lsm-compaction (Software, 14 artifacts): 11/15 official tests passed",
+                    "vpp-loss-divergence (ML, NeMo/Megatron dict artifacts): 4/5 official tests passed",
+                    "takens-embedding-lean (Science, Lean 4 proof): 5/9 official tests passed"
+                  ],
+                  "diagnosed_bottlenecks": "7/14 tasks hit max_turns=30 cap on 2-7h expert tasks; 3 tasks exited early at turns 2-3 on planning-only turns without tool calls"
+                },
+                "swebench_verified_n20_12repos": {
+                  "base": "2/20 (10.0%, patch_applied=5, passed flasks-5014 & sklearn-15100; 13 empty_patch + 2 matplotlib image pull errs)",
+                  "v61_off": "1/20 (5.0%, patch_applied=4, passed sklearn-15100; 14 empty_patch + 2 matplotlib image pull errs)",
+                  "diagnosed_bottleneck": "Legacy Gemma text-prompt SWE harness caused 13-14/20 empty_patch on both models; upgrading to native multi-turn OpenAI tool_calls will unlock real SWE-bench ceiling"
+                }
+              }
             }
           }
         }
